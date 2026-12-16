@@ -75,25 +75,24 @@ enum
    VID_SMOOTH_NEAREST  = VID_FILTER_NEAREST,
    VID_SMOOTH_BILINEAR = VID_FILTER_BILINEAR,
    VID_SMOOTH_SHARP    = VID_FILTER_SHARP,
-   /* SCALE2X (EPX; psp/scale2x.h): the picture doubled with edge-aware
-    * interpolation, then downscaled to the screen -- linear at Fit and
-    * Stretch, nearest at 2x.  The Media Engine draws the 2x picture when it
-    * is up; the CPU does it otherwise.  Appended: an older build reads it as
-    * bilinear (vid_filter_join), never as the LCD grid its number would mean
-    * as a legacy filter. */
-   VID_SMOOTH_SCALE2X  = 3,
-   /* The Scale2x family's other two kernels (psp/scale2x.h): EPX with the
-    * 90-degree corner guard, and the square unsharp mask.  Appended like
-    * SCALE2X: an older build reads them as bilinear. */
-   VID_SMOOTH_SCALE2X_SHARP = 4,
-   VID_SMOOTH_CRISP2X       = 5,
-   VID_SMOOTH_MODES    = 6
+   /* THE 2x FAMILY (psp/scale2x.h): the picture is doubled with an edge-aware
+    * kernel, then drawn at the screen's size -- linear at Fit and Stretch,
+    * nearest at 2x.  The Media Engine draws the 2x picture when it is up; the
+    * CPU does it otherwise.  Appended: an older build reads each as bilinear
+    * (vid_filter_join), never as the LCD grid its number would mean as a
+    * legacy filter. */
+   VID_SMOOTH_SCALE2X_SHARP = 3,   /* EPX with the 90-degree corner guard  */
+   VID_SMOOTH_CRISP2X      = 4,    /* square 2x2, gentle unsharp mask      */
+   VID_SMOOTH_REVERSE_AA   = 5,    /* directional anti-aliasing, 5x5 cross */
+   VID_SMOOTH_DDT2X       = 6,     /* distance-directed interpolation     */
+   VID_SMOOTH_MODES       = 7
 };
-/* The smoothing values drawn through a Scale2x kernel: the picture is
- * doubled first, then scaled to the screen. */
+/* psp_config.smooth_alt: the Smoothing hotkey cycles every mode. */
+#define VID_SMOOTH_ALT_CYCLE (-1)
+/* The smoothing values drawn through a 2x kernel. */
 static inline int vid_smooth_uses_2x(int smooth)
 {
-   return smooth >= VID_SMOOTH_SCALE2X && smooth < VID_SMOOTH_MODES;
+   return smooth >= VID_SMOOTH_SCALE2X_SHARP && smooth < VID_SMOOTH_MODES;
 }
 /* Screen effects.  Every mask's period is ONE GAME PIXEL at every scale
  * (video_psp.c "GRID FILTERS"); what cannot line up at a scale is not drawn

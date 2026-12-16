@@ -395,19 +395,22 @@ int main(void)
          vid_filter_split(f, &sm, &fx);
          assert(!vid_smooth_uses_2x(sm));
       }
-      assert(vid_smooth_uses_2x(VID_SMOOTH_SCALE2X));
+      assert(!vid_smooth_uses_2x(VID_SMOOTH_SHARP));
       assert(vid_smooth_uses_2x(VID_SMOOTH_SCALE2X_SHARP));
       assert(vid_smooth_uses_2x(VID_SMOOTH_CRISP2X));
-      assert(!vid_smooth_uses_2x(VID_SMOOTH_SHARP));
+      assert(vid_smooth_uses_2x(VID_SMOOTH_REVERSE_AA));
+      assert(vid_smooth_uses_2x(VID_SMOOTH_DDT2X));
       assert(!vid_smooth_uses_2x(VID_SMOOTH_MODES));
-      assert(vid_filter_join(VID_SMOOTH_SCALE2X, VID_FX_NONE) ==
+      assert(vid_filter_join(VID_SMOOTH_SCALE2X_SHARP, VID_FX_NONE) ==
              VID_FILTER_BILINEAR);
-      assert(vid_filter_join(VID_SMOOTH_SCALE2X, VID_FX_DOT) ==
+      assert(vid_filter_join(VID_SMOOTH_DDT2X, VID_FX_DOT) ==
              VID_FILTER_DOT);
-      assert(strcmp(vid_smooth_name(VID_SMOOTH_SCALE2X), "scale2x") == 0);
       assert(strcmp(vid_smooth_name(VID_SMOOTH_SCALE2X_SHARP),
                     "scale2x sharp") == 0);
       assert(strcmp(vid_smooth_name(VID_SMOOTH_CRISP2X), "crisp 2x") == 0);
+      assert(strcmp(vid_smooth_name(VID_SMOOTH_REVERSE_AA),
+                    "reverse-aa 2x") == 0);
+      assert(strcmp(vid_smooth_name(VID_SMOOTH_DDT2X), "ddt 2x") == 0);
       assert(!vid_fx_offered(VID_FX_RGB, 0) && vid_fx_offered(VID_FX_RGB, 1));
       assert(!vid_fx_offered(VID_FX_RGB_VIVID, 0));
       assert(vid_fx_offered(VID_FX_VINTAGE, 0) && vid_fx_offered(VID_FX_LCD, 0));
@@ -419,10 +422,7 @@ int main(void)
     * carrying each through the smoothed presets like sharp. */
    {
       int sm;
-      vid_set_look(VID_SCALE_FIT, VID_SMOOTH_SCALE2X, VID_FX_NONE);
-      assert(g_filter == VID_SMOOTH_SCALE2X && g_smooth == VID_SMOOTH_SCALE2X);
-      assert(vid_filter() == VID_FILTER_BILINEAR);   /* what an older build reads */
-      for (sm = VID_SMOOTH_SCALE2X; sm < VID_SMOOTH_MODES; sm++)
+      for (sm = VID_SMOOTH_SCALE2X_SHARP; sm < VID_SMOOTH_MODES; sm++)
       {
          char want[40];
          vid_set_look(VID_SCALE_FIT, sm, VID_FX_NONE);
@@ -448,8 +448,8 @@ int main(void)
          assert(picture_filter(240, &g) == GU_NEAREST);
       }
    }
-   puts("PASS scale2x rows: three kernels named, join to bilinear, cycle like "
-        "sharp");
+   puts("PASS scale2x rows: four 2x kernels named, join to bilinear, cycle "
+        "like sharp");
 
    /* VINTAGE: the LCD grid's shape at 0x15, and its tone even at 1x. */
    {

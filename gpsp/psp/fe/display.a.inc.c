@@ -219,6 +219,10 @@ int psp_clock_actual(void)
  * renderer's two 1 KiB palette copies are this frontend array, so the core's
  * own .bss is unchanged (docs/LAYOUT-PINNING.md). */
 static u16 g_vc_work[1024] __attribute__((aligned(64)));
+/* The Smoothing hotkey's B side (loop.inc.c): 1 while the alternate mode is
+ * shown.  Every display apply -- a menu change, a preset, a scale change --
+ * puts the saved look back in force, so it starts over at A. */
+static int g_smooth_alt_on;
 #ifdef GPSP_PERF_RIG
 static int g_h_smooth = -1, g_h_effect = -1, g_h_color = -1, g_h_scale = -1;
 #endif
@@ -238,6 +242,7 @@ void psp_display_apply(const char *why)
       color = g_h_color;
 #endif
    vid_set_look(scale, sm, fx);
+   g_smooth_alt_on = 0;
    video_color_set((u32)color, gba_cc_lut, g_vc_work);
    fe_evt("display_apply why=%s console=%s scale=%s smooth=%s effect=%s "
           "color=%d", why, pcfg_console_tag(pcfg_display_console()),

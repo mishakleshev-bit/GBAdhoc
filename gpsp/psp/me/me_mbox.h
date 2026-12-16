@@ -181,17 +181,19 @@ typedef struct me_render_desc
 #define ME_COLOR_LUT_BYTES (32768u * 2u)
 /* The Scale2x contract: the source is the renderer's own 240x160 frame, the
  * destination a (2*240+1) x (2*160+1) picture at this pitch (see scale2x.h
- * for the +1 edge copies).  scale2x_en names the kernel (psp/scale2x.h);
- * an older module reads any nonzero value as plain EPX, so a newer EBOOT
- * with an older PRX still gets a smooth 2x picture. */
+ * for the +1 edge copies).  scale2x_en names the kernel (ME_SCALE2X_*);
+ * a module older than this set reads any nonzero value as "draw a 2x
+ * picture" and runs its own single kernel, so a newer EBOOT with an older
+ * PRX still gets a smooth 2x picture. */
 #define ME_SCALE2X_MAGIC 0x53325831u   /* "S2X1" */
 #define ME_SCALE2X_W     240u
 #define ME_SCALE2X_H     160u
 #define ME_SCALE2X_PITCH 512u
 #define ME_SCALE2X_OFF   0u
-#define ME_SCALE2X_EPX   1u            /* scale2x_rgb565        */
-#define ME_SCALE2X_SHARP 2u            /* scale2x_sharp_rgb565  */
-#define ME_SCALE2X_CRISP 3u            /* crisp2x_rgb565        */
+#define ME_SCALE2X_SHARP 1u            /* scale2x_sharp_rgb565  */
+#define ME_SCALE2X_CRISP 2u            /* crisp2x_rgb565        */
+#define ME_SCALE2X_RAA   3u            /* reverse_aa2x_rgb565   */
+#define ME_SCALE2X_DDT   4u            /* ddt2x_rgb565          */
 
 typedef struct me_mbox
 {

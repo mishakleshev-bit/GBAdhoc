@@ -338,6 +338,13 @@ void pcfg_load_doc(const char *ini_path, fe_ini_doc *doc)
    if (g_pcfg.scale < 0 || g_pcfg.scale >= VID_SCALE_MODES)
       g_pcfg.scale = VID_SCALE_1X;
    g_pcfg.filter = pcfg_filter_clamp(g_pcfg.filter);
+   /* The Smoothing hotkey's A/B target: -1 = cycle all, else a smoothing
+    * mode. */
+   g_pcfg.smooth_alt = (int)fe_ini_get_int(cfg_path, "smooth_alt",
+                                           VID_SMOOTH_ALT_CYCLE);
+   if (g_pcfg.smooth_alt < VID_SMOOTH_ALT_CYCLE ||
+       g_pcfg.smooth_alt >= VID_SMOOTH_MODES)
+      g_pcfg.smooth_alt = VID_SMOOTH_ALT_CYCLE;
    g_pcfg.loading_art =
       (int)fe_ini_get_int(cfg_path, "loading_art", 1) ? 1 : 0;
    g_pcfg.gbc_color_correction =
@@ -411,6 +418,8 @@ static int pcfg_validate(const char *when)
    PCFG_CHK(core_phase,           0, 3, 2);
    PCFG_CHK(blit_mode,            0, VID_BLIT_MODES - 1, VID_BLIT_CACHED);
    PCFG_CHK(gu_defer,             0, 1, 0);
+   PCFG_CHK(smooth_alt, VID_SMOOTH_ALT_CYCLE, VID_SMOOTH_MODES - 1,
+            VID_SMOOTH_ALT_CYCLE);
    PCFG_CHK(net_session_fps_force, 0, 1, 0);
    PCFG_CHK(nd_rto_min_us,        0, 2000000, 50000);
    PCFG_CHK(standby,              0, 3, 1);   /* ON: see me_standby_down */
@@ -650,6 +659,7 @@ void pcfg_save(void)
    fe_ini_set_int(cfg_path, "core_phase", g_pcfg.core_phase);
    fe_ini_set_int(cfg_path, "blit_mode", g_pcfg.blit_mode);
    fe_ini_set_int(cfg_path, "gu_defer", g_pcfg.gu_defer);
+   fe_ini_set_int(cfg_path, "smooth_alt", g_pcfg.smooth_alt);
    fe_ini_set_int(cfg_path, "net_session_fps_force",
                   g_pcfg.net_session_fps_force);
    fe_ini_set_int(cfg_path, "nd_rto_min_us", g_pcfg.nd_rto_min_us);

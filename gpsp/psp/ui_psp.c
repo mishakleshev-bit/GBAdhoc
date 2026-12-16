@@ -1935,7 +1935,7 @@ static void cht_page_reset(void);
 /* The category's rows are contiguous and in page order: this enum IS the
  * layout.  SET_CHANNEL is no config.ini key: it is the PSP's own Ad hoc
  * channel setting (adhoc_ch_*), the Wireless screen's row. */
-enum { SET_SCALE, SET_FILTER, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
+enum { SET_SCALE, SET_FILTER, SET_SMOOTH_ALT, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
        SET_VOLUME, SET_FPS, SET_CPUCLK, SET_THEME, SET_SHELL,
 #ifdef REWIND
        SET_REWIND, SET_REWIND_MB,
@@ -2002,7 +2002,8 @@ static char s_ol_row[] = "Online";
 #endif
 static const char *const set_label[SET_COUNT]
    __attribute__((section(".text.ui_tables"))) = {
-   "Video scale", "Smoothing", "Screen effect", "Colour", "Ambient bars",
+   "Video scale", "Smoothing", "Smoothing hotkey", "Screen effect", "Colour",
+   "Ambient bars",
    "Volume", "FPS counter", "CPU clock", "Theme", "Menu style",
 #ifdef REWIND
    "Rewind", "Rewind length",
@@ -2474,6 +2475,15 @@ static void settings_adjust(int id, int dir)
                             VID_SMOOTH_MODES, g_pcfg.effect, g_pcfg.color);
       psp_display_apply("menu_smooth");
       break;
+   case SET_SMOOTH_ALT:
+   {
+      /* The Smoothing hotkey's target: cycle all (-1) or one mode, wrapping
+       * both ways.  Read by the shortcut, saved with the rest of the page. */
+      int n = VID_SMOOTH_MODES + 1, v = g_pcfg.smooth_alt + 1;
+      g_pcfg.smooth_alt = (v + (dir < 0 ? -1 : 1) + n) % n - 1;
+      fe_evt("smooth_alt mode=%d", g_pcfg.smooth_alt);
+      break;
+   }
    case SET_EFFECT:
    {
       /* Screen effect: only the ones this console offers (vid_fx_offered;
@@ -2746,6 +2756,10 @@ static const char *set_value(int id, char *v, size_t n)
       s = g_pcfg.scale == VID_SCALE_INT2 ? "sharp (2x)"
                                          : vid_smooth_name(g_pcfg.smooth);
       break;
+   case SET_SMOOTH_ALT:
+      s = g_pcfg.smooth_alt < 0 ? "cycle all"
+                               : vid_smooth_name(g_pcfg.smooth_alt);
+      break;
    case SET_EFFECT:
    {
       /* What the effect does at THIS scale (vid_fx_state): the grids are off
@@ -2857,15 +2871,20 @@ static const char *set_info(int id, char *f, size_t n)
    case SET_FILTER:
       return g_pcfg.smooth == VID_SMOOTH_SHARP
                 ? "Sharp bilinear: crisp square pixels, no shimmer."
-             : g_pcfg.smooth == VID_SMOOTH_SCALE2X
-                ? "Scale2x: smooths edges without blurring."
              : g_pcfg.smooth == VID_SMOOTH_SCALE2X_SHARP
                 ? "Scale2x sharp: keeps square corners, smooths diagonals."
              : g_pcfg.smooth == VID_SMOOTH_CRISP2X
                 ? "Crisp 2x: a gentle edge boost, square pixels."
+             : g_pcfg.smooth == VID_SMOOTH_REVERSE_AA
+                ? "Reverse-AA 2x: blends along edges, not across them."
+             : g_pcfg.smooth == VID_SMOOTH_DDT2X
+                ? "DDT 2x: follows the edge between two diagonals."
              : g_pcfg.smooth == VID_SMOOTH_BILINEAR
                 ? "Bilinear: soft, blended pixels."
                 : "Nearest: hard pixels, exactly as drawn.";
+   case SET_SMOOTH_ALT:
+      return "Smoothing hotkey: toggle between Smoothing and this "
+             "mode, or cycle all.";
    case SET_EFFECT:
       return g_pcfg.effect == VID_FX_RGB || g_pcfg.effect == VID_FX_RGB_VIVID
                 ? "Red, green and blue stripes per pixel. Needs Stretch."

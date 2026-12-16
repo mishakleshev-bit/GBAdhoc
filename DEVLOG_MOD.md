@@ -311,3 +311,75 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`; новых страниц нет, три анкера перезаписаны `write` (`size frame_loop` 22276→22380, `pace_frame` 0x03c8→0x03e8, `netpacket_iface` 0x1f28→0x1f38); аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 130 268 B (как в Шаге 1) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 1.2 — scale2x sharp, crisp 2x, reverse-AA 2x, DDT 2x и шорткат Smoothing
+
+### Ядра (`gpsp/psp/scale2x.h`)
+
+- Классический EPX (`scale2x_rgb565`) удалён. Теперь четыре ядра:
+  `scale2x_sharp_rgb565` (EPX с защитой прямых углов 90°),
+  `crisp2x_rgb565` (ровный квадрат 2x2 + деликатный unsharp mask),
+  `reverse_aa2x_rgb565` (направленный AA по кресту 5x5) и
+  `ddt2x_rgb565` (distance-directed interpolation по ячейке 2x2).
+- Общий контракт: проверки аргументов, последовательная запись в некэшируемую
+  RAM ME (верхняя строка пары идёт прямо в `dst`, нижняя копится в
+  L1-кэшированном `row1[256]` и сливается одним проходом; при `src_w > 256`
+  простой фолбэк с чередованием), затем `+1` столбец и `+1` нижняя строка из
+  `row1`, а не обратным чтением некэшируемой памяти.
+- Fast-path'ы: crisp — плоское окружение не распаковывает каналы;
+  reverse-AA — при отсутствии вертикального и горизонтального края (или
+  центре 0/max) внешнее кольцо 5x5 не читается; DDT — равные углы ячейки
+  дают ровный блок. Все они побитово эквивалентны полным формулам (эталоны
+  в тесте).
+- `SCALE2X_ATTR`: в `video_psp.c` ядра и `scale2x_pick()` уходят в
+  `.text.fe_cold2` (`noinline`, `Os`) после всех пинов; на Media Engine
+  атрибут пуст, `psp-g++ -O2` решает сам (он не инлайнит ядра в
+  `me_render_run`, кадр стека `me_render_run` остался 64 B).
+
+### ME-протокол
+
+- `me_render_desc` не менялся (68 B), `ME_MBOX_VERSION` не менялся.
+  `scale2x_en` — код ядра: `ME_SCALE2X_OFF/SHARP/CRISP/RAA/DDT` (0..4);
+  старый модуль читает любое ненулевое значение как «рисовать 2x».
+- `me_render_glue.cc` диспатчит код на четыре ядра.
+
+### Видеослой и настройки
+
+- `VID_SMOOTH_SCALE2X_SHARP = 3`, `VID_SMOOTH_CRISP2X = 4`,
+  `VID_SMOOTH_REVERSE_AA = 5`, `VID_SMOOTH_DDT2X = 6`,
+  `VID_SMOOTH_MODES = 7`, `VID_SMOOTH_ALT_CYCLE (-1)`;
+  `vid_smooth_uses_2x()` = 3..6. `join` отдаёт bilinear (или grid), split
+  никогда не выдаёт 2x-режимы. Имена: `scale2x sharp`, `crisp 2x`,
+  `reverse-aa 2x`, `ddt 2x`; Triangle называет пресеты ими же.
+- CPU-фолбэк `vid_draw_frame` прогоняет нужное ядро в sharp-target.
+- `smooth_alt` в `psp_config` (CONFIG.INI `smooth_alt`, -1 = цикл всех,
+  иначе конкретный режим), строка Display → «Smoothing hotkey» сразу после
+  Smoothing с подсказкой про A/B/цикл.
+
+### Шорткат Smoothing (A/B)
+
+- `CTL_SC_SMOOTH` (`bind_smooth`, по умолчанию не назначен),
+  `CTL_FIRE_SMOOTH`; строка есть в Settings → Controls.
+- `smooth_alt < 0`: цикл `g_pcfg.smooth` через `pcfg_display_set_rows` +
+  `psp_display_apply` + `pcfg_display_save`, Scale не трогается.
+- `smooth_alt >= 0`: `g_smooth_alt_on` инвертируется, `vid_set_look(scale,
+  target, effect)` показывает A (сохранённый look) или B (выбранный режим)
+  без записи `g_pcfg.smooth` и профиля; любой `psp_display_apply`
+  сбрасывает флаг в A.
+- Тосты: `osd_toast_drop()` перед каждым `osd_toast(...)`, чтобы текст
+  менялся мгновенно: `Smoothing: <имя>` или `Smoothing [A]/[B]: <имя>`.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `test_scale2x` (4 ядра против наивных эталонов, 1x1/2x2/3x3/240x160/260x4, +1 края, канарейки, ASan/UBSan) | PASS |
+| `video_buffers` (весь набор) | PASS |
+| `ctl_map` (4 варианта таблицы) | PASS |
+| `test_ctl_chips`, `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `1d26225b6961d2e3387c19029543692469fa2a7f70da335bbf2eeceab4e4b91f` |
+| `gbadhoc_me.prx` | 166 134 B, SHA256 `399bacc97c3ed7f76226b7e26b2a9089ca0d98fed44810881eafb805dca59df2` |
+| `gpsp_adhoc.elf` | 7 594 336 B, md5 `1eca34bf52d57816b2922be4cdfccebf` |
+| `layout.lock` | `release:ok`, без `--spend-page`; три анкера перезаписаны `write` (`size frame_loop` 22380→22556, `pace_frame` 0x03e8→0x03f8, `netpacket_iface` 0x1f38→0x1f58); аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 122 076 B (было 11 130 268; −8 192 — рост образа, не страница пина) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

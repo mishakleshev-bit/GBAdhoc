@@ -263,17 +263,21 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
       u16 *dst = (u16 *)(d->scale2x_out | 0x40000000u);
       switch (d->scale2x_en)
       {
-      case ME_SCALE2X_EPX:
-         scale2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
-                        dst, d->scale2x_pitch);
-         break;
       case ME_SCALE2X_SHARP:
          scale2x_sharp_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
                               GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
          break;
       case ME_SCALE2X_CRISP:
-         crisp2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
-                        dst, d->scale2x_pitch);
+         crisp2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
+                        GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+         break;
+      case ME_SCALE2X_RAA:
+         reverse_aa2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
+                            GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+         break;
+      case ME_SCALE2X_DDT:
+         ddt2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
+                      GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
          break;
       }
    }

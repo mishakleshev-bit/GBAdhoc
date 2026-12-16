@@ -503,6 +503,11 @@ typedef struct
     * when absent: main_psp.c (net_start_np) owns the default.  Last, so no
     * field the per-frame code reads moves. */
    int  gblink_copies_cfg;
+   /* The Smoothing hotkey's A/B target (CONFIG.INI `smooth_alt`):
+    * VID_SMOOTH_ALT_CYCLE (-1, default) = the key cycles every smoothing
+    * mode; 0..VID_SMOOTH_MODES-1 = the key toggles between this mode and
+    * the Settings one, leaving the saved Smoothing row alone.  Appended. */
+   int  smooth_alt;
 } psp_config;
 
 /* Bounds for `net_session_fps` (ADR-0033), in hundredths of a frame/second.

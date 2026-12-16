@@ -9,7 +9,14 @@
 #include <string.h>
 
 #include "video_psp.h"
-#include "scale2x.h"     /* the shared EPX kernel (also compiled into the ME) */
+/* The 2x kernels and their CPU fallback are cold code: pinned into the
+ * frontend's cold tail so they cannot crowd the layout pins, and compiled
+ * for size.  The Media Engine build leaves SCALE2X_ATTR empty (scale2x.h) and
+ * gets them inlined at -O2. */
+#if defined(__PSP__) || defined(GPSP_PLAYABLE)
+#define SCALE2X_ATTR __attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
+#endif
+#include "scale2x.h"     /* the shared 2x kernels (also compiled into the ME) */
 #include "me/me_mbox.h"  /* ME_SCALE2X_PITCH: the 2x stage's stride */
 #include "font_8x16.h"
 #include "font_ui.h"
@@ -561,9 +568,10 @@ int vid_fx(void)         { return g_fx; }
 const char *vid_smooth_name(int smooth)
 {
    return smooth == VID_SMOOTH_SHARP ? "sharp bilinear"
-        : smooth == VID_SMOOTH_SCALE2X ? "scale2x"
         : smooth == VID_SMOOTH_SCALE2X_SHARP ? "scale2x sharp"
         : smooth == VID_SMOOTH_CRISP2X ? "crisp 2x"
+        : smooth == VID_SMOOTH_REVERSE_AA ? "reverse-aa 2x"
+        : smooth == VID_SMOOTH_DDT2X ? "ddt 2x"
         : smooth == VID_SMOOTH_BILINEAR ? "bilinear" : "nearest";
 }
 
@@ -1076,21 +1084,24 @@ static void game_draw(const uint16_t *tex, unsigned w, const vid_geo *g,
    grid_draw(w, g);
 }
 
-/* The CPU half of the Scale2x family: the current look's kernel, a staged
- * 1x picture (STAGE_STRIDE) into the sharp target (SHARP_STRIDE). */
-static void scale2x_pick(const uint16_t *src, unsigned w, unsigned h,
-                         uint16_t *dst)
+/* The CPU half of the 2x family: the current look's kernel, a staged 1x
+ * picture (STAGE_STRIDE) into the sharp target (SHARP_STRIDE). */
+SCALE2X_ATTR static void scale2x_pick(const uint16_t *src, unsigned w,
+                                     unsigned h, uint16_t *dst)
 {
    switch (g_filter)
    {
-   case VID_SMOOTH_SCALE2X_SHARP:
-      scale2x_sharp_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
-      break;
    case VID_SMOOTH_CRISP2X:
       crisp2x_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
       break;
+   case VID_SMOOTH_REVERSE_AA:
+      reverse_aa2x_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
+      break;
+   case VID_SMOOTH_DDT2X:
+      ddt2x_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
+      break;
    default:
-      scale2x_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
+      scale2x_sharp_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
       break;
    }
 }

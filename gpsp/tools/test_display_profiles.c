@@ -223,7 +223,7 @@ int main(void)
        * each saves beside filter = 1 (bilinear), so an older build reads
        * bilinear -- not the LCD grid that legacy 3 means -- and this build
        * keeps the row. */
-      for (sm = VID_SMOOTH_SCALE2X; sm < VID_SMOOTH_MODES; sm++)
+      for (sm = VID_SMOOTH_SCALE2X_SHARP; sm < VID_SMOOTH_MODES; sm++)
       {
          pcfg_display_select(FE_CONSOLE_GBA);
          pcfg_display_set_rows(sm, VID_FX_NONE, 0);
