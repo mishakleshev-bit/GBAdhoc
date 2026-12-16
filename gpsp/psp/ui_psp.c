@@ -2859,6 +2859,10 @@ static const char *set_info(int id, char *f, size_t n)
                 ? "Sharp bilinear: crisp square pixels, no shimmer."
              : g_pcfg.smooth == VID_SMOOTH_SCALE2X
                 ? "Scale2x: smooths edges without blurring."
+             : g_pcfg.smooth == VID_SMOOTH_SCALE2X_SHARP
+                ? "Scale2x sharp: keeps square corners, smooths diagonals."
+             : g_pcfg.smooth == VID_SMOOTH_CRISP2X
+                ? "Crisp 2x: a gentle edge boost, square pixels."
              : g_pcfg.smooth == VID_SMOOTH_BILINEAR
                 ? "Bilinear: soft, blended pixels."
                 : "Nearest: hard pixels, exactly as drawn.";
@@ -3237,6 +3241,7 @@ static const ctl_row CTL_ROWS[] = {
    { CR_TURBO, 0, -1, "Turbo buttons", NULL },
    { CR_ACT, 1, CTL_SC_FF, NULL, NULL },
    { CR_ACT, 1, CTL_SC_VIDEO, NULL, NULL },
+   { CR_ACT, 1, CTL_SC_SMOOTH, NULL, NULL },
    { CR_ACT, 1, CTL_SC_SAVE, NULL, NULL },
    { CR_ACT, 1, CTL_SC_LOAD, NULL, NULL },
    { CR_ACT, 1, CTL_SC_SHOT, NULL, NULL },

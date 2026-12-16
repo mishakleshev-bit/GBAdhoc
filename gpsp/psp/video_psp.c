@@ -533,9 +533,12 @@ void vid_set_look(int scale, int smooth, int fx)
 {
    if (scale >= 0 && scale < VID_SCALE_MODES)
       g_scale = scale;
-   g_filter = smooth == VID_SMOOTH_SHARP ? VID_FILTER_SHARP
-            : smooth == VID_SMOOTH_SCALE2X ? VID_SMOOTH_SCALE2X
-            : smooth ? VID_FILTER_BILINEAR : VID_FILTER_NEAREST;
+   if (smooth == VID_SMOOTH_SHARP)
+      g_filter = VID_FILTER_SHARP;
+   else if (vid_smooth_uses_2x(smooth))
+      g_filter = smooth;               /* 3..5: the 2x kernels */
+   else
+      g_filter = smooth ? VID_FILTER_BILINEAR : VID_FILTER_NEAREST;
    if (g_filter != VID_FILTER_NEAREST)
       g_smooth = g_filter;
    g_fx = fx > 0 && fx < VID_FX_MODES ? fx : VID_FX_NONE;
@@ -559,6 +562,8 @@ const char *vid_smooth_name(int smooth)
 {
    return smooth == VID_SMOOTH_SHARP ? "sharp bilinear"
         : smooth == VID_SMOOTH_SCALE2X ? "scale2x"
+        : smooth == VID_SMOOTH_SCALE2X_SHARP ? "scale2x sharp"
+        : smooth == VID_SMOOTH_CRISP2X ? "crisp 2x"
         : smooth == VID_SMOOTH_BILINEAR ? "bilinear" : "nearest";
 }
 
@@ -614,11 +619,8 @@ const char *vid_cycle_preset(void)
    static const char *const sharp_name[5] = {
       "1x", "fit", "fit sharp", "stretch", "stretch sharp"
    };
-   static const char *const s2x_name[5] = {
-      "1x", "fit", "fit scale2x", "stretch", "stretch scale2x"
-   };
-   const char *const *names = g_smooth == VID_FILTER_SHARP ? sharp_name
-                           : g_smooth == VID_SMOOTH_SCALE2X ? s2x_name : NULL;
+   static char sname[32];
+   const char *base;
    int i;
    for (i = 0; i < 5; i++)
       if (preset[i].s == g_scale &&
@@ -627,15 +629,28 @@ const char *vid_cycle_preset(void)
    i = (i + 1) % 5;
    g_scale  = preset[i].s;
    g_filter = preset[i].f ? g_smooth : VID_FILTER_NEAREST;
+   base = preset[i].name;
+   if (preset[i].f)
+   {
+      /* The smoothed presets are named after the smoothing they will use. */
+      if (g_smooth == VID_FILTER_SHARP)
+         base = sharp_name[i];
+      else if (vid_smooth_uses_2x(g_smooth))
+      {
+         snprintf(sname, sizeof(sname), "%s %s",
+                  preset[i].s == VID_SCALE_FIT ? "fit" : "stretch",
+                  vid_smooth_name(g_smooth));
+         base = sname;
+      }
+   }
    if (g_fx != VID_FX_NONE)
    {
       /* The effect stays on through the cycle: say so ("fit, LCD grid"). */
       static char name[48];
-      snprintf(name, sizeof(name), "%s, %s",
-               names ? names[i] : preset[i].name, vid_fx_name(g_fx));
+      snprintf(name, sizeof(name), "%s, %s", base, vid_fx_name(g_fx));
       return name;
    }
-   return names ? names[i] : preset[i].name;
+   return base;
 }
 
 static void dest_geo(unsigned w, unsigned h, vid_geo *g)
@@ -676,14 +691,15 @@ static void dest_geo(unsigned w, unsigned h, vid_geo *g)
 }
 
 /* GU filter for the game picture: 2x is nearest whatever the setting says.
- * Scale2x is a downscale at Fit/Stretch, so its 1x fallback (no 2x stage, the
- * CPU path without a target, the menu snapshot) is linear there too. */
+ * The Scale2x family is a downscale at Fit/Stretch, so its 1x fallback (no
+ * 2x stage, the CPU path without a target, the menu snapshot) is linear
+ * there too. */
 static int game_filter(void)
 {
    if (g_scale == VID_SCALE_INT2)
       return GU_NEAREST;
    return g_filter == VID_FILTER_BILINEAR || g_filter == VID_FILTER_SHARP ||
-          g_filter == VID_SMOOTH_SCALE2X
+          vid_smooth_uses_2x(g_filter)
       ? GU_LINEAR : GU_NEAREST;
 }
 
@@ -1060,6 +1076,25 @@ static void game_draw(const uint16_t *tex, unsigned w, const vid_geo *g,
    grid_draw(w, g);
 }
 
+/* The CPU half of the Scale2x family: the current look's kernel, a staged
+ * 1x picture (STAGE_STRIDE) into the sharp target (SHARP_STRIDE). */
+static void scale2x_pick(const uint16_t *src, unsigned w, unsigned h,
+                         uint16_t *dst)
+{
+   switch (g_filter)
+   {
+   case VID_SMOOTH_SCALE2X_SHARP:
+      scale2x_sharp_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
+      break;
+   case VID_SMOOTH_CRISP2X:
+      crisp2x_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
+      break;
+   default:
+      scale2x_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
+      break;
+   }
+}
+
 void vid_draw_frame(const uint16_t *pix, unsigned w, unsigned h,
                     size_t pitch_bytes)
 {
@@ -1084,11 +1119,12 @@ void vid_draw_frame(const uint16_t *pix, unsigned w, unsigned h,
    if (d > g_stage_us_max)
       g_stage_us_max = d;
 
-   /* SCALE2X, CPU fallback (psp/scale2x.h): double the staged picture into
-    * the sharp target and draw that.  The target is VRAM written through the
-    * uncached alias, but a deferred GE list may still be reading it from the
-    * last frame -- drain it first.  No target, or too small: draw 1x. */
-   if (g_filter == VID_SMOOTH_SCALE2X && g_scale != VID_SCALE_1X)
+   /* The Scale2x family, CPU fallback (psp/scale2x.h): double the staged
+    * picture into the sharp target with the look's kernel and draw that.
+    * The target is VRAM written through the uncached alias, but a deferred
+    * GE list may still be reading it from the last frame -- drain it first.
+    * No target, or too small: draw 1x. */
+   if (vid_smooth_uses_2x(g_filter) && g_scale != VID_SCALE_1X)
    {
       rt2x = sharp_target();
       if (rt2x && (2u * w + 1 > SHARP_STRIDE || 2u * h + 1 > SHARP_ROWS))
@@ -1096,7 +1132,7 @@ void vid_draw_frame(const uint16_t *pix, unsigned w, unsigned h,
       if (rt2x)
       {
          vid_gu_flush();
-         scale2x_rgb565(fb_staging, w, h, STAGE_STRIDE, rt2x, SHARP_STRIDE);
+         scale2x_pick(fb_staging, w, h, rt2x);
       }
    }
 

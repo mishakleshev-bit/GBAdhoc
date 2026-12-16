@@ -49,13 +49,10 @@ static int g_mer_stage_2x_frame[2];
 static void *g_mer_stage_2x[2] = { &g_mer_stage_2x_frame[0],
                                   &g_mer_stage_2x_frame[1] };
 static int g_mer_stage_2x_valid[2];
-static int vid_smooth(void) { return 0; }
-static int vid_scale_mode(void) { return 0; }
+static unsigned mer_2x_mode(void) { return 0; }
 static void vid_draw_prestaged_2x(const void *a, unsigned b, unsigned c,
                                   const void *d)
 { (void)a; (void)b; (void)c; (void)d; assert(!"2x drawn with the look off"); }
-#define VID_SMOOTH_SCALE2X 3
-#define VID_SCALE_1X 0
 static unsigned char vram_clean[96];
 static unsigned now, done_at, latency, posts, watchdogs, blits;
 static int teardown;

@@ -82,6 +82,7 @@ static void me_rend_teardown(const char *why)
 }
 
 static int me_rend_init(void);   /* defined below */
+static unsigned mer_2x_mode(void);   /* defined below (the 2x present) */
 
 /* ---- RENDERER ENTRY POINTS FOR THE LIFECYCLE -----------------------------
  * The wireless session has talked to the engine through me_rend_suspend() /

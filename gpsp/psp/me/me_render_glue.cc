@@ -254,11 +254,28 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
     * written, into the host's 512-pitch buffer.  AFTER the write-out, so
     * `out`, its checksum and every reader of them are untouched; the ME
     * writes uncached, so no cache op is needed here, and the GE samples the
-    * result as a texture. */
+    * result as a texture.  scale2x_en names the kernel; an unknown code is
+    * ignored rather than guessed. */
    if (d->scale2x_magic == ME_SCALE2X_MAGIC && d->scale2x_en &&
        d->scale2x_out && !(d->scale2x_out & 3u) &&
        d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)
-      scale2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
-                     (u16 *)(d->scale2x_out | 0x40000000u), d->scale2x_pitch);
+   {
+      u16 *dst = (u16 *)(d->scale2x_out | 0x40000000u);
+      switch (d->scale2x_en)
+      {
+      case ME_SCALE2X_EPX:
+         scale2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
+                        dst, d->scale2x_pitch);
+         break;
+      case ME_SCALE2X_SHARP:
+         scale2x_sharp_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
+                              GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+         break;
+      case ME_SCALE2X_CRISP:
+         crisp2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
+                        dst, d->scale2x_pitch);
+         break;
+      }
+   }
    return sum;
 }

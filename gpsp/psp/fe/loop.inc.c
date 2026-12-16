@@ -933,6 +933,21 @@ void frame_loop(loop_t *L, const session_ctx *S)
          osd_toast("Video: %s", name);
       }
 
+      /* ---- Smoothing shortcut: cycle the Smoothing row, keep the scale --- */
+      /* The same rows-and-profile path as Settings and the Triangle preset,
+       * with Scale deliberately untouched: the picture's size stays while
+       * the filter changes, so the look can be compared without re-framing.
+       * Unbound by default (ctl_map.h CTL_SC_SMOOTH). */
+      if (ctl_fired & CTL_FIRE_SMOOTH)
+      {
+         pcfg_display_set_rows((g_pcfg.smooth + 1) % VID_SMOOTH_MODES,
+                               g_pcfg.effect, g_pcfg.color);
+         psp_display_apply("shortcut_smooth");
+         pcfg_display_save();
+         fe_evt("smooth_mode smooth=%d filter=%d", g_pcfg.smooth, g_pcfg.filter);
+         osd_toast("Smoothing: %s", vid_smooth_name(g_pcfg.smooth));
+      }
+
       /* ---- fast-forward (plan §4.4) ---------------------------------- */
       {
          int want_ff;

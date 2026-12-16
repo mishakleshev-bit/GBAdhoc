@@ -82,8 +82,19 @@ enum
     * bilinear (vid_filter_join), never as the LCD grid its number would mean
     * as a legacy filter. */
    VID_SMOOTH_SCALE2X  = 3,
-   VID_SMOOTH_MODES    = 4
+   /* The Scale2x family's other two kernels (psp/scale2x.h): EPX with the
+    * 90-degree corner guard, and the square unsharp mask.  Appended like
+    * SCALE2X: an older build reads them as bilinear. */
+   VID_SMOOTH_SCALE2X_SHARP = 4,
+   VID_SMOOTH_CRISP2X       = 5,
+   VID_SMOOTH_MODES    = 6
 };
+/* The smoothing values drawn through a Scale2x kernel: the picture is
+ * doubled first, then scaled to the screen. */
+static inline int vid_smooth_uses_2x(int smooth)
+{
+   return smooth >= VID_SMOOTH_SCALE2X && smooth < VID_SMOOTH_MODES;
+}
 /* Screen effects.  Every mask's period is ONE GAME PIXEL at every scale
  * (video_psp.c "GRID FILTERS"); what cannot line up at a scale is not drawn
  * there (vid_fx_state).  The values are CONFIG.INI's `effect_<console>`:
@@ -133,9 +144,10 @@ static inline int vid_filter_join(int smooth, int fx)
       return VID_FILTER_LCD;
    if (fx == VID_FX_DOT)  return VID_FILTER_DOT;
    if (fx == VID_FX_SCAN) return VID_FILTER_SCAN;
-   /* Scale2x has no legacy number of its own: 3 there is the LCD grid, so an
-    * older build must read bilinear -- the closest look it can draw. */
-   if (smooth == VID_SMOOTH_SCALE2X)
+   /* The Scale2x family has no legacy number of its own: 3 there is the LCD
+    * grid, so an older build must read bilinear -- the closest look it can
+    * draw. */
+   if (vid_smooth_uses_2x(smooth))
       return VID_FILTER_BILINEAR;
    return smooth >= 0 && smooth < VID_SMOOTH_MODES ? smooth
                                                    : VID_FILTER_NEAREST;

@@ -885,8 +885,8 @@ def suites(env: Env, baseline: Path | None):
           "-DGPSP_CATCH_SELFTEST -DGBADHOC_MGIFT -Ifrontend-common -Ipsp "
           "-o /tmp/t_ctl_map_rel tools/tests/test_ctl_map.c psp/ctl_map.c "
           "psp/config_psp.c frontend-common/fe_util.c && /tmp/t_ctl_map_rel && "
-          # The REWIND flavour of the table (rewind the last shortcut, the
-          # turbo rows after it): test_turbo_rewind only -- the rest of the
+          # The REWIND flavour of the table (its shortcut set, then the
+          # turbo rows): test_turbo_rewind only -- the rest of the
           # file restates 3.0's defaults, which REWIND changes.
           "gcc -std=gnu99 -O1 -g -Wall -Wextra -Werror -DREWIND "
           "-DGBADHOC_MGIFT -fsanitize=address,undefined -Ifrontend-common -Ipsp "

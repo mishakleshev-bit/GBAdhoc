@@ -73,6 +73,9 @@ static const ctl_action_info INFO[CTL_ACTIONS] = {
     * pause screen, not a rewind. */
    { "bind_rewind",       "Rewind",         CTL_TRIANGLE, 0,         CTL_F_YIELD },
 #endif
+   /* Appended after every existing shortcut: unbound by default, and it
+    * yields so a longer chord that contains it still wins. */
+   { "bind_smooth",       "Smoothing",      0,            0,         CTL_F_YIELD },
    /* Turbo buttons: unbound, and LAST (ctl_map.h).  retro_id is the game
     * button the pulse presses. */
    { "bind_turbo_a",      "Turbo A",        0,            RJ_A,      CTL_F_TURBO },
@@ -1024,6 +1027,9 @@ unsigned ctl_shortcuts(const ctl_map *m, unsigned pad, unsigned pad_new)
          f |= CTL_FIRE_REWIND_PRESS;
    }
 #endif
+   if (ctl_edge(pad, pad_new, m->bind[CTL_SC_SMOOTH]) &&
+       !ctl_yields(m, CTL_SC_SMOOTH, pad))
+      f |= CTL_FIRE_SMOOTH;
    return f;
 }
 

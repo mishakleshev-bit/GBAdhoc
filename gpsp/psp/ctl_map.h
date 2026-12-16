@@ -93,11 +93,16 @@ enum
     * preset" (that one starts on AUTO: main_psp.c lets the rewind button
     * cycle the preset when rewind is switched off or cannot be used, so
     * Triangle is never a dead button -- unless the player set Video preset
-    * to none: ctl_map.video_off, ctl_video_auto()).  The LAST SHORTCUT: an
-    * existing CONFIG.INI that binds Triangle to something else keeps that.
-    * (The turbo rows after it have no default, so they cannot contest it.) */
+    * to none: ctl_map.video_off, ctl_video_auto()).  The last DEFAULT:
+    * an existing CONFIG.INI that binds Triangle to something else keeps
+    * that.  (The rows after it -- Smoothing, then the turbo buttons --
+    * have no default, so they cannot contest it.) */
    CTL_SC_REWIND,
 #endif
+   /* Cycle the Smoothing row alone (Scale is untouched): the quick way to
+    * compare the filters in game.  Unbound by default; appended so every
+    * existing CONFIG.INI resolves its bindings exactly as before. */
+   CTL_SC_SMOOTH,
    /* One past the last shortcut.  The longer-chord scan (ctl_yields) stops
     * here: the rows below are not shortcuts and never take part in it. */
    CTL_SC_END,
@@ -395,6 +400,7 @@ int  ctl_yields(const ctl_map *m, int a, unsigned pad);
 #define CTL_FIRE_REWIND    0x100u   /* level, while held                    */
 #define CTL_FIRE_REWIND_PRESS 0x200u /* its press edge                      */
 #endif
+#define CTL_FIRE_SMOOTH    0x400u   /* the Smoothing shortcut's press       */
 unsigned ctl_shortcuts(const ctl_map *m, unsigned pad, unsigned pad_new);
 
 /* ---- turbo buttons (docs/CONTROL-REMAP.md section 13) --------------------

@@ -250,3 +250,64 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok` (77 записей, 0 отличий) |
 | PSP-1000 boot heap | 11 130 268 B (было 11 146 652; −16 384 = две страницы) |
 | `psp-fixup-imports` | чисто (EBOOT и ME PRX) |
+
+## Шаг 1.1 — scale2x sharp, crisp 2x и шорткат Smoothing
+
+### Новые ядра (`gpsp/psp/scale2x.h`)
+
+- `scale2x_rgb565` не тронута.
+- `scale2x_sharp_rgb565` — EPX с защитой прямых углов 90°. Для пикселя E и
+  окна 3x3 (`A B C / D E F / G H I`, с клампингом) при `B != H && D != F`:
+  `E0 = (D == B && !(A == B && C == B && G == D)) ? D : E` и так же для
+  E1/E2/E3. Выпуклый и вогнутый углы рамки, блока и буквы остаются
+  квадратными, настоящие 45° диагонали (залитые и 1-px) сглаживаются.
+- `crisp2x_rgb565` — каждый пиксель становится ровным квадратом 2x2 (0 %
+  скругления углов), цвет `E + (lap >> 4)`, где `lap = 4*E - B - D - F - H`
+  по каждому 5/6/5-полю отдельно, с клампом в диапазон поля. Арифметический
+  сдвиг: без деления, переполнение канала невозможно.
+- Обе пишут пары 32-битными словами и дублируют +1 столбец/строку, как
+  `scale2x_rgb565`.
+
+### ME-протокол
+
+- `me_render_desc` по размеру не менялся (68 B), `ME_MBOX_VERSION` не
+  менялся. `scale2x_en` теперь код режима: `ME_SCALE2X_OFF/EPX/SHARP/CRISP`
+  (0..3); старый модуль читает 2/3 как «включено» и рисует EPX (плавная
+  деградация).
+- `me_render_glue.cc` диспатчит код на три ядра.
+
+### Хост ME и видеослой
+
+- `g_mer_stage_2x_valid[]` хранит КОД ядра (0..3), а не флаг: смена режима
+  между post и present даёт 1x на один кадр, а не чужую картинку.
+- `mer_2x_mode()` называет ядро по текущему look; `me_rend_fill_desc`
+  передаёт его в desc, `me_rend_present` рисует 2x только при совпадении.
+- `VID_SMOOTH_SCALE2X_SHARP = 4`, `VID_SMOOTH_CRISP2X = 5`,
+  `VID_SMOOTH_MODES = 6`, `vid_smooth_uses_2x()`; имена `scale2x sharp` и
+  `crisp 2x`; join → bilinear, split не выдаёт 3..5; Triangle называет
+  пресеты `fit scale2x sharp` / `stretch crisp 2x` и т.п.
+- CPU fallback `vid_draw_frame` прогоняет нужное ядро в sharp-target.
+
+### Шорткат Smoothing
+
+- `CTL_SC_SMOOTH` добавлен последним шорткатом (перед `CTL_SC_END`),
+  ключ `bind_smooth`, по умолчанию не назначен; бит `CTL_FIRE_SMOOTH`.
+- В игровом цикле шорткат циклит только `g_pcfg.smooth` (Scale не
+  меняется), применяет через `pcfg_display_set_rows` + `psp_display_apply`,
+  сохраняет профиль и показывает toast `Smoothing: <имя>`.
+- Строка Smoothing есть в Settings → Controls (`CTL_ROWS`), биндится как
+  любой шорткат.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| Хост-тесты `video_buffers` (вкл. `test_scale2x` с тремя ядрами) | все PASS |
+| `ctl_map` (4 варианта таблицы) | PASS |
+| `test_ctl_chips`, `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 407 869 B, SHA256 `dc430fa4857ef822b0f7959d86a2d6a0fd6272bc63333afb0ce1f2f8b9d9f853` |
+| `gbadhoc_me.prx` | 161 470 B, SHA256 `845c24c636bf86f7b3cf0021598ce5c96ba7c7439988312c6780f5d32f0e5cf2` |
+| `gpsp_adhoc.elf` | 7 576 716 B, md5 `4c733b28fe50d599ef1eb08cc7a67221` |
+| `layout.lock` | `release:ok`; новых страниц нет, три анкера перезаписаны `write` (`size frame_loop` 22276→22380, `pace_frame` 0x03c8→0x03e8, `netpacket_iface` 0x1f28→0x1f38); аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 130 268 B (как в Шаге 1) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

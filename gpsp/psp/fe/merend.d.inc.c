@@ -372,17 +372,16 @@ static void me_rend_fill_desc(int out)
     * stage has a 2x buffer.  The stage may be a rewind slot (the engine draws
     * straight into the rewind's windows while it records) -- the 2x is then
     * made from that same frame, and the rewind's OWN replay/show paths still
-    * present 1x.  The flag recorded per stage is what presentation trusts
-    * later; every repoint or rebuild clears it. */
+    * present 1x.  `scale2x_en` names the kernel and the per-stage flag keeps
+    * that code, so a look changed between post and present falls back to 1x
+    * instead of showing another kernel's picture. */
    {
-      int sx = g_mer_stage_2x[out] != NULL &&
-               vid_smooth() == VID_SMOOTH_SCALE2X &&
-               vid_scale_mode() != VID_SCALE_1X;
+      unsigned mode = g_mer_stage_2x[out] ? mer_2x_mode() : ME_SCALE2X_OFF;
       g_mer_desc->scale2x_magic = ME_SCALE2X_MAGIC;
-      g_mer_desc->scale2x_en    = (unsigned)sx;
-      g_mer_desc->scale2x_out   = sx ? (unsigned)g_mer_stage_2x[out] : 0u;
+      g_mer_desc->scale2x_en    = mode;
+      g_mer_desc->scale2x_out   = mode ? (unsigned)g_mer_stage_2x[out] : 0u;
       g_mer_desc->scale2x_pitch = MER_STAGE2X_PITCH;
-      g_mer_stage_2x_valid[out] = sx;
+      g_mer_stage_2x_valid[out] = (int)mode;
    }
    g_mer_stage_mode[out] = video_color_mode;
    g_mer_stage_cap[out]  = (unsigned)g_mer_cur;
@@ -394,6 +393,22 @@ static void me_rend_fill_desc(int out)
  * emulated rate so a frameskipped or ME-outrun measurement can never read as
  * if every frame were being produced. */
 static unsigned g_fps_drawn;
+
+/* The 2x kernel this frame's look asks for (ME_SCALE2X_*), or OFF: the
+ * smoothing is one of the Scale2x family and the scale is not 1x.  The host
+ * and the ME name the kernel through one code, so a stage's 2x picture is
+ * only ever presented for the kernel that made it. */
+static unsigned mer_2x_mode(void)
+{
+   if (vid_scale_mode() == VID_SCALE_1X || !vid_smooth_uses_2x(vid_smooth()))
+      return ME_SCALE2X_OFF;
+   switch (vid_smooth())
+   {
+   case VID_SMOOTH_SCALE2X_SHARP: return ME_SCALE2X_SHARP;
+   case VID_SMOOTH_CRISP2X:       return ME_SCALE2X_CRISP;
+   default:                      return ME_SCALE2X_EPX;
+   }
+}
 
 /* Loop-top presentation for Media Engine mode (ADR-0082). */
 /* @extract:begin ff:me_rend_present */
@@ -412,13 +427,15 @@ static __attribute__((noinline)) void me_rend_present(void)
       g_bb_new = 1;
       g_bb_pvc = g_mer_stage_pvc[g_mer_ready];
    }
-   if (g_mer_stage_2x_valid[g_mer_ready] && g_mer_stage_2x[g_mer_ready] &&
-       vid_smooth() == VID_SMOOTH_SCALE2X &&
-       vid_scale_mode() != VID_SCALE_1X)
-      vid_draw_prestaged_2x(g_mer_stage_2x[g_mer_ready], 240, 160,
-                            g_mer_stage[g_mer_ready]);
-   else
-      vid_draw_prestaged(g_mer_stage[g_mer_ready], 240, 160);
+   {
+      unsigned mode = mer_2x_mode();
+      if (g_mer_stage_2x[g_mer_ready] && mode &&
+          g_mer_stage_2x_valid[g_mer_ready] == (int)mode)
+         vid_draw_prestaged_2x(g_mer_stage_2x[g_mer_ready], 240, 160,
+                               g_mer_stage[g_mer_ready]);
+      else
+         vid_draw_prestaged(g_mer_stage[g_mer_ready], 240, 160);
+   }
    g_mer_last_presented = g_mer_ready;
    g_drew = 1;
 }

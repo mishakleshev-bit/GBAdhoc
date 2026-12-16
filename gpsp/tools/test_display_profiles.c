@@ -180,7 +180,7 @@ int main(void)
       static const int sm_of[6] = { 0, 1, 2, 0, 0, 0 };
       static const int fx_of[6] = { 0, 0, 0, VID_FX_LCD, VID_FX_DOT,
                                     VID_FX_SCAN };
-      int f;
+      int f, sm;
       for (f = 0; f < 6; f++)
       {
          char t[64];
@@ -219,22 +219,26 @@ int main(void)
       assert(g_pdisp[FE_CONSOLE_GBA].smooth == VID_SMOOTH_BILINEAR);
       assert(g_pdisp[FE_CONSOLE_GBA].effect == VID_FX_NONE);
       assert(g_pdisp[FE_CONSOLE_GBA].color == 2);     /* untouched key */
-      /* Scale2x (smooth 3) has no legacy number of its own: it saves beside
-       * filter = 1 (bilinear), so an older build reads bilinear -- not the
-       * LCD grid that legacy 3 means -- and this build keeps the row. */
-      pcfg_display_select(FE_CONSOLE_GBA);
-      pcfg_display_set_rows(VID_SMOOTH_SCALE2X, VID_FX_NONE, 0);
-      assert(g_pcfg.filter == VID_FILTER_BILINEAR);
-      assert(pcfg_display_save() == 0);
-      assert(key("smooth_gba") == 3 && key("filter_gba") == 1);
-      pcfg_load(path);
-      assert(g_pdisp[FE_CONSOLE_GBA].smooth == VID_SMOOTH_SCALE2X);
-      assert(g_pdisp[FE_CONSOLE_GBA].filter == VID_FILTER_BILINEAR);
-      /* An older build shows bilinear and rewrites filter = 1 only: the row
-       * still joins to it, so it is kept. */
-      fe_ini_set_int(path, "filter_gba", 1);
-      pcfg_load(path);
-      assert(g_pdisp[FE_CONSOLE_GBA].smooth == VID_SMOOTH_SCALE2X);
+      /* The Scale2x family (smooth 3..5) has no legacy number of its own:
+       * each saves beside filter = 1 (bilinear), so an older build reads
+       * bilinear -- not the LCD grid that legacy 3 means -- and this build
+       * keeps the row. */
+      for (sm = VID_SMOOTH_SCALE2X; sm < VID_SMOOTH_MODES; sm++)
+      {
+         pcfg_display_select(FE_CONSOLE_GBA);
+         pcfg_display_set_rows(sm, VID_FX_NONE, 0);
+         assert(g_pcfg.filter == VID_FILTER_BILINEAR);
+         assert(pcfg_display_save() == 0);
+         assert(key("smooth_gba") == sm && key("filter_gba") == 1);
+         pcfg_load(path);
+         assert(g_pdisp[FE_CONSOLE_GBA].smooth == sm);
+         assert(g_pdisp[FE_CONSOLE_GBA].filter == VID_FILTER_BILINEAR);
+         /* An older build shows bilinear and rewrites filter = 1 only: the
+          * row still joins to it, so it is kept. */
+         fe_ini_set_int(path, "filter_gba", 1);
+         pcfg_load(path);
+         assert(g_pdisp[FE_CONSOLE_GBA].smooth == sm);
+      }
       /* A legacy 3 (the LCD grid, no rows) is still the grid, not scale2x. */
       write_file("filter_gba = 3\n");
       pcfg_load(path);
