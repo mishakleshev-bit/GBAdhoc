@@ -2857,6 +2857,8 @@ static const char *set_info(int id, char *f, size_t n)
    case SET_FILTER:
       return g_pcfg.smooth == VID_SMOOTH_SHARP
                 ? "Sharp bilinear: crisp square pixels, no shimmer."
+             : g_pcfg.smooth == VID_SMOOTH_SCALE2X
+                ? "Scale2x: smooths edges without blurring."
              : g_pcfg.smooth == VID_SMOOTH_BILINEAR
                 ? "Bilinear: soft, blended pixels."
                 : "Nearest: hard pixels, exactly as drawn.";

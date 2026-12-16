@@ -9,6 +9,8 @@
 #include <string.h>
 
 #include "video_psp.h"
+#include "scale2x.h"     /* the shared EPX kernel (also compiled into the ME) */
+#include "me/me_mbox.h"  /* ME_SCALE2X_PITCH: the 2x stage's stride */
 #include "font_8x16.h"
 #include "font_ui.h"
 #include "logo_ui.h"
@@ -162,6 +164,13 @@ static void amb_glow_sample(const uint16_t *src, int stride, unsigned w,
  * its render target sits above their texture in VRAM. */
 static int  sharp_draw(const uint16_t *tex, unsigned w, const vid_geo *g);
 static int  picture_filter(unsigned w, const vid_geo *g);
+/* Scale2x (psp/scale2x.h), defined after sharp: the CPU fallback doubles into
+ * the sharp target, the ME path is handed its 2x stage ready-made. */
+static uint16_t *sharp_target(void);
+static int  vid_2x_filter(void);
+static void draw_2x_tex(const uint16_t *tex, unsigned w, const vid_geo *g,
+                        int filt);
+static void present_2x(const uint16_t *tex, unsigned w, const vid_geo *g);
 
 /* Staging buffer for the GE texture upload.
  *
@@ -196,6 +205,12 @@ static int  picture_filter(unsigned w, const vid_geo *g);
 #define STAGE_STRIDE 256
 #define STAGE_ROWS   161
 #define STAGE_BYTES  (STAGE_STRIDE * STAGE_ROWS * 2)
+/* The sharp bilinear render target (and the CPU Scale2x's), defined in its
+ * VRAM section below; its shape is needed early for the Scale2x capacity
+ * check. */
+#define SHARP_STRIDE 512          /* render-target and texture row, texels */
+#define SHARP_ROWS   336          /* >= 2 x 160 + 1 (GBA) and 2 x 144 + 1   */
+#define SHARP_BYTES  (SHARP_STRIDE * SHARP_ROWS * 2)
 /* Modes 0 and 1 only, taken when one is asked for: the default (VRAM) never
  * touches RAM, and 82 KiB of image comes off the PSP-1000's ROM cache. */
 static uint16_t *fb_staging_ram;
@@ -519,6 +534,7 @@ void vid_set_look(int scale, int smooth, int fx)
    if (scale >= 0 && scale < VID_SCALE_MODES)
       g_scale = scale;
    g_filter = smooth == VID_SMOOTH_SHARP ? VID_FILTER_SHARP
+            : smooth == VID_SMOOTH_SCALE2X ? VID_SMOOTH_SCALE2X
             : smooth ? VID_FILTER_BILINEAR : VID_FILTER_NEAREST;
    if (g_filter != VID_FILTER_NEAREST)
       g_smooth = g_filter;
@@ -542,6 +558,7 @@ int vid_fx(void)         { return g_fx; }
 const char *vid_smooth_name(int smooth)
 {
    return smooth == VID_SMOOTH_SHARP ? "sharp bilinear"
+        : smooth == VID_SMOOTH_SCALE2X ? "scale2x"
         : smooth == VID_SMOOTH_BILINEAR ? "bilinear" : "nearest";
 }
 
@@ -597,6 +614,11 @@ const char *vid_cycle_preset(void)
    static const char *const sharp_name[5] = {
       "1x", "fit", "fit sharp", "stretch", "stretch sharp"
    };
+   static const char *const s2x_name[5] = {
+      "1x", "fit", "fit scale2x", "stretch", "stretch scale2x"
+   };
+   const char *const *names = g_smooth == VID_FILTER_SHARP ? sharp_name
+                           : g_smooth == VID_SMOOTH_SCALE2X ? s2x_name : NULL;
    int i;
    for (i = 0; i < 5; i++)
       if (preset[i].s == g_scale &&
@@ -610,11 +632,10 @@ const char *vid_cycle_preset(void)
       /* The effect stays on through the cycle: say so ("fit, LCD grid"). */
       static char name[48];
       snprintf(name, sizeof(name), "%s, %s",
-               g_smooth == VID_FILTER_SHARP ? sharp_name[i] : preset[i].name,
-               vid_fx_name(g_fx));
+               names ? names[i] : preset[i].name, vid_fx_name(g_fx));
       return name;
    }
-   return g_smooth == VID_FILTER_SHARP ? sharp_name[i] : preset[i].name;
+   return names ? names[i] : preset[i].name;
 }
 
 static void dest_geo(unsigned w, unsigned h, vid_geo *g)
@@ -654,12 +675,15 @@ static void dest_geo(unsigned w, unsigned h, vid_geo *g)
    g->oy = (VID_SCR_H - g->dh) / 2;
 }
 
-/* GU filter for the game picture: 2x is nearest whatever the setting says. */
+/* GU filter for the game picture: 2x is nearest whatever the setting says.
+ * Scale2x is a downscale at Fit/Stretch, so its 1x fallback (no 2x stage, the
+ * CPU path without a target, the menu snapshot) is linear there too. */
 static int game_filter(void)
 {
    if (g_scale == VID_SCALE_INT2)
       return GU_NEAREST;
-   return g_filter == VID_FILTER_BILINEAR || g_filter == VID_FILTER_SHARP
+   return g_filter == VID_FILTER_BILINEAR || g_filter == VID_FILTER_SHARP ||
+          g_filter == VID_SMOOTH_SCALE2X
       ? GU_LINEAR : GU_NEAREST;
 }
 
@@ -1042,6 +1066,7 @@ void vid_draw_frame(const uint16_t *pix, unsigned w, unsigned h,
    int filt;
    unsigned t0, t1, t2, t3, d;
    vid_geo g;
+   uint16_t *rt2x = NULL;
 
    dest_geo(w, h, &g);
    filt = picture_filter(w, &g);
@@ -1059,10 +1084,28 @@ void vid_draw_frame(const uint16_t *pix, unsigned w, unsigned h,
    if (d > g_stage_us_max)
       g_stage_us_max = d;
 
+   /* SCALE2X, CPU fallback (psp/scale2x.h): double the staged picture into
+    * the sharp target and draw that.  The target is VRAM written through the
+    * uncached alias, but a deferred GE list may still be reading it from the
+    * last frame -- drain it first.  No target, or too small: draw 1x. */
+   if (g_filter == VID_SMOOTH_SCALE2X && g_scale != VID_SCALE_1X)
+   {
+      rt2x = sharp_target();
+      if (rt2x && (2u * w + 1 > SHARP_STRIDE || 2u * h + 1 > SHARP_ROWS))
+         rt2x = NULL;
+      if (rt2x)
+      {
+         vid_gu_flush();
+         scale2x_rgb565(fb_staging, w, h, STAGE_STRIDE, rt2x, SHARP_STRIDE);
+      }
+   }
+
    sceGuStart(GU_DIRECT, gu_next_list());
    VID_GU_TARGET();
    VID_FB_FILLED();
-   if (!sharp_draw(fb_staging, w, &g))
+   if (rt2x)
+      present_2x(rt2x, w, &g);
+   else if (!sharp_draw(fb_staging, w, &g))
       game_draw(fb_staging, w, &g, filt);
 
    /* ADR-0038: bracket the sync SEPARATELY.  Everything above this point is
@@ -1139,6 +1182,50 @@ void vid_draw_prestaged(const uint16_t *staged, unsigned w, unsigned h)
     * `staged` behind the D-cache: read it uncached. */
    amb_glow_sample(VID_UNCACHED(staged), STAGE_STRIDE, w, g.sy0,
                    g.sy0 + g.sh, 1);
+}
+
+/* The Media Engine already made the 2x picture (me_mbox.h SCALE2X): draw it
+ * where the 1x stage would have gone.  Same list, same telemetry, same glow
+ * source as vid_draw_prestaged -- only the texture and its source rect
+ * differ. */
+void vid_draw_prestaged_2x(const uint16_t *staged_2x, unsigned w, unsigned h,
+                           const uint16_t *staged_1x)
+{
+   unsigned t1, t2, t3, d;
+   vid_geo g;
+
+   if (!staged_2x)
+   {
+      if (staged_1x)
+         vid_draw_prestaged(staged_1x, w, h);
+      return;
+   }
+   dest_geo(w, h, &g);
+   t1 = sceKernelGetSystemTimeLow();
+
+   sceGuStart(GU_DIRECT, gu_next_list());
+   VID_GU_TARGET();
+   VID_FB_FILLED();
+   present_2x(staged_2x, w, &g);
+
+   t2 = sceKernelGetSystemTimeLow();
+   gu_end_list();
+   t3 = sceKernelGetSystemTimeLow();
+   if (!g_gu_defer)
+   {
+      d = t3 - t2;
+      g_wait_us_tot += d;
+      if (d > g_wait_us_max)
+         g_wait_us_max = d;
+   }
+   d = t3 - t1;
+   g_gu_us_tot += d;
+   if (d > g_gu_us_max)
+      g_gu_us_max = d;
+   g_blit_frames++;
+   if (staged_1x)
+      amb_glow_sample(VID_UNCACHED(staged_1x), STAGE_STRIDE, w, g.sy0,
+                      g.sy0 + g.sh, 1);
 }
 
 /* ---------------------------------------------------------------- overlay */
@@ -2459,10 +2546,6 @@ int vid_ambient_bake_cover(const uint16_t *src, int stride, int w, int h)
  * picture covers everything else.  That pays back part of pass 1's fill.
  * ======================================================================== */
 
-#define SHARP_STRIDE 512          /* render-target and texture row, texels */
-#define SHARP_ROWS   336          /* >= 2 x 160 + 1 (GBA) and 2 x 144 + 1   */
-#define SHARP_BYTES  (SHARP_STRIDE * SHARP_ROWS * 2)
-
 /* GE drawing-region commands (pspsdk's private drawRegion uses these). */
 #define GE_CMD_REGION1 21
 #define GE_CMD_REGION2 22
@@ -2634,6 +2717,66 @@ static int sharp_draw(const uint16_t *tex, unsigned w, const vid_geo *g)
     * which sit where the source pixels do whatever drew them. */
    grid_draw(w, g);
    return 1;
+}
+
+/* ===========================================================================
+ * SCALE2X (psp/scale2x.h)
+ *
+ * The picture doubled with edge-aware interpolation (EPX), then drawn at the
+ * destination size: GU_LINEAR at Fit and Stretch -- the 480x320 2x picture is
+ * larger than either, so this is a downscale, and the EPX edges survive it
+ * without the crawl of a plain nearest scale -- GU_NEAREST at 2x, where the
+ * screen shows the middle 272 rows of the 320 at 1:1.
+ *
+ * On the Media Engine the 2x stage comes ready-made from the ME
+ * (vid_draw_prestaged_2x).  With the CPU renderer the picture is doubled
+ * here into the sharp bilinear target (512 x SHARP_ROWS, VRAM), which is
+ * idle whenever sharp is not the look.
+ * ======================================================================== */
+
+static int vid_2x_filter(void)
+{
+   return g_scale == VID_SCALE_INT2 ? GU_NEAREST : GU_LINEAR;
+}
+
+/* A 2x picture, 512 pitch, at the destination geometry g. */
+static void draw_2x_tex(const uint16_t *tex, unsigned w, const vid_geo *g,
+                        int filt)
+{
+   int x, tw = 2 * (int)w, v0 = 2 * g->sy0, v1 = 2 * (g->sy0 + g->sh);
+
+   sceGuDisable(GU_BLEND);
+   sceGuEnable(GU_TEXTURE_2D);
+   sceGuTexMode(GU_PSM_5650, 0, 0, GU_FALSE);
+   sceGuTexImage(0, 512, 512, ME_SCALE2X_PITCH, tex);
+   sceGuTexFilter(filt, filt);
+   sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
+   sceGuTexFlush();        /* the 2x texels were rewritten behind the cache */
+   /* 64-texel strips, as sharp_draw resamples its target: consecutive strips
+    * share exact dest boundaries. */
+   for (x = 0; x < tw; x += 64)
+   {
+      int sw = (tw - x < 64) ? tw - x : 64;
+      int dx0 = g->ox + x * g->dw / tw;
+      int dx1 = g->ox + (x + sw) * g->dw / tw;
+      vtx_t *v = (vtx_t *)sceGuGetMemory(2 * sizeof(vtx_t));
+      v[0].u = (short)x;        v[0].v = (short)v0;
+      v[0].x = (short)dx0;      v[0].y = (short)g->oy;           v[0].z = 0;
+      v[1].u = (short)(x + sw); v[1].v = (short)v1;
+      v[1].x = (short)dx1;      v[1].y = (short)(g->oy + g->dh); v[1].z = 0;
+      sceGuDrawArray(GU_SPRITES,
+                     GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
+                     2, 0, v);
+   }
+}
+
+/* Background, 2x picture, effect -- inside an open list. */
+static void present_2x(const uint16_t *tex, unsigned w, const vid_geo *g)
+{
+   if (!amb_draw_bg(g))
+      sceGuClear(GU_COLOR_BUFFER_BIT);
+   draw_2x_tex(tex, w, g, vid_2x_filter());
+   grid_draw(w, g);
 }
 
 /* ===========================================================================

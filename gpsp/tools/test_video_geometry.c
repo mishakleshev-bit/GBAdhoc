@@ -382,15 +382,55 @@ int main(void)
             int j = vid_filter_join(sm, fx);
             assert(j >= 0 && j < VID_FILTER_MODES);
             /* An older build shows the grid when there is one, else the
-             * smoothing. */
-            assert(fx == VID_FX_NONE ? j == sm : j >= VID_FILTER_LCD);
+             * smoothing.  Scale2x has no legacy number of its own (3 there
+             * is the LCD grid), so an older build reads it as bilinear. */
+            assert(fx != VID_FX_NONE ? j >= VID_FILTER_LCD
+                 : sm == VID_SMOOTH_SCALE2X ? j == VID_FILTER_BILINEAR
+                 : j == sm);
          }
+      /* Scale2x is a row value of its own: no legacy filter splits to it. */
+      for (f = 0; f < VID_FILTER_MODES; f++)
+      {
+         vid_filter_split(f, &sm, &fx);
+         assert(sm != VID_SMOOTH_SCALE2X);
+      }
+      assert(vid_filter_join(VID_SMOOTH_SCALE2X, VID_FX_NONE) ==
+             VID_FILTER_BILINEAR);
+      assert(vid_filter_join(VID_SMOOTH_SCALE2X, VID_FX_DOT) ==
+             VID_FILTER_DOT);
+      assert(strcmp(vid_smooth_name(VID_SMOOTH_SCALE2X), "scale2x") == 0);
       assert(!vid_fx_offered(VID_FX_RGB, 0) && vid_fx_offered(VID_FX_RGB, 1));
       assert(!vid_fx_offered(VID_FX_RGB_VIVID, 0));
       assert(vid_fx_offered(VID_FX_VINTAGE, 0) && vid_fx_offered(VID_FX_LCD, 0));
       assert(!vid_fx_offered(VID_FX_MODES, 1) && !vid_fx_offered(-1, 1));
    }
    puts("PASS filters v2 rows: 0..5 split and join exactly");
+
+   /* SCALE2X: the fourth smoothing row, its own name, and TRIANGLE's cycle
+    * carrying it through the smoothed presets like sharp. */
+   {
+      vid_set_look(VID_SCALE_FIT, VID_SMOOTH_SCALE2X, VID_FX_NONE);
+      assert(g_filter == VID_SMOOTH_SCALE2X && g_smooth == VID_SMOOTH_SCALE2X);
+      assert(vid_filter() == VID_FILTER_BILINEAR);   /* what an older build reads */
+      assert(strcmp(vid_smooth_name(VID_SMOOTH_SCALE2X), "scale2x") == 0);
+      assert(strcmp(vid_cycle_preset(), "stretch") == 0);
+      assert(strcmp(vid_cycle_preset(), "stretch scale2x") == 0);
+      assert(strcmp(vid_cycle_preset(), "1x") == 0);
+      assert(strcmp(vid_cycle_preset(), "fit") == 0);
+      assert(strcmp(vid_cycle_preset(), "fit scale2x") == 0);
+      assert(g_filter == VID_SMOOTH_SCALE2X);
+      /* The 1x fallback filter: linear at Fit, nearest at 2x. */
+      {
+         vid_geo g;
+         g_scale = VID_SCALE_FIT;
+         dest_geo(240, 160, &g);
+         assert(picture_filter(240, &g) == GU_LINEAR);
+         g_scale = VID_SCALE_INT2;
+         dest_geo(240, 160, &g);
+         assert(picture_filter(240, &g) == GU_NEAREST);
+      }
+   }
+   puts("PASS scale2x row: named, joins to bilinear, cycles like sharp");
 
    /* VINTAGE: the LCD grid's shape at 0x15, and its tone even at 1x. */
    {

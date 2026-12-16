@@ -75,7 +75,14 @@ enum
    VID_SMOOTH_NEAREST  = VID_FILTER_NEAREST,
    VID_SMOOTH_BILINEAR = VID_FILTER_BILINEAR,
    VID_SMOOTH_SHARP    = VID_FILTER_SHARP,
-   VID_SMOOTH_MODES    = 3
+   /* SCALE2X (EPX; psp/scale2x.h): the picture doubled with edge-aware
+    * interpolation, then downscaled to the screen -- linear at Fit and
+    * Stretch, nearest at 2x.  The Media Engine draws the 2x picture when it
+    * is up; the CPU does it otherwise.  Appended: an older build reads it as
+    * bilinear (vid_filter_join), never as the LCD grid its number would mean
+    * as a legacy filter. */
+   VID_SMOOTH_SCALE2X  = 3,
+   VID_SMOOTH_MODES    = 4
 };
 /* Screen effects.  Every mask's period is ONE GAME PIXEL at every scale
  * (video_psp.c "GRID FILTERS"); what cannot line up at a scale is not drawn
@@ -126,6 +133,10 @@ static inline int vid_filter_join(int smooth, int fx)
       return VID_FILTER_LCD;
    if (fx == VID_FX_DOT)  return VID_FILTER_DOT;
    if (fx == VID_FX_SCAN) return VID_FILTER_SCAN;
+   /* Scale2x has no legacy number of its own: 3 there is the LCD grid, so an
+    * older build must read bilinear -- the closest look it can draw. */
+   if (smooth == VID_SMOOTH_SCALE2X)
+      return VID_FILTER_BILINEAR;
    return smooth >= 0 && smooth < VID_SMOOTH_MODES ? smooth
                                                    : VID_FILTER_NEAREST;
 }
@@ -174,6 +185,15 @@ void vid_draw_frame(const uint16_t *pix, unsigned w, unsigned h,
  * vid_draw_frame with the CPU copy removed.  `staged` must be coherent
  * in RAM (ME writes it uncached). */
 void vid_draw_prestaged(const uint16_t *staged, unsigned w, unsigned h);
+
+/* The Scale2x present: `staged_2x` is the ME's 512-pitch EPX picture of the
+ * same frame (me_mbox.h SCALE2X), `staged_1x` the 256-pitch 1x stage it was
+ * made from (for the ambient glow), or NULL.  Draws the 2x picture at the
+ * current scale/filter geometry -- GU_LINEAR at Fit/Stretch, GU_NEAREST at
+ * 2x -- with the screen effect over it.  Falls back to vid_draw_prestaged
+ * when staged_2x is NULL. */
+void vid_draw_prestaged_2x(const uint16_t *staged_2x, unsigned w, unsigned h,
+                           const uint16_t *staged_1x);
 
 /* ---- staging-buffer placement (ADR-0034, settled by hardware) ------------
  * The blit costs ~2.5 ms/frame on hardware and unlike the rest of the frame

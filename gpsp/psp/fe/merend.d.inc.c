@@ -72,6 +72,8 @@ static void me_rend_suspend(void)
       free(g_mer_cap[i]);   g_mer_cap[i]   = NULL;
       free(g_mer_stage[i]); g_mer_stage[i] = NULL;
    }
+   g_mer_stage_2x[0] = g_mer_stage_2x[1] = NULL;
+   g_mer_stage_2x_valid[0] = g_mer_stage_2x_valid[1] = 0;
    free(g_mer_desc); g_mer_desc = NULL;
 }
 /* @extract:end fn:me_rend_suspend */
@@ -100,6 +102,8 @@ static void me_rend_resume(void)
          free(g_mer_cap[i]);   g_mer_cap[i]   = NULL;
          free(g_mer_stage[i]); g_mer_stage[i] = NULL;
       }
+      g_mer_stage_2x[0] = g_mer_stage_2x[1] = NULL;
+      g_mer_stage_2x_valid[0] = g_mer_stage_2x_valid[1] = 0;
       free(g_mer_desc); g_mer_desc = NULL;
       g_mer_heap_pending_drain = 0;
    }
@@ -148,6 +152,23 @@ static int me_rend_init(void)
                me_vram_shadow = (u8 *)p;            p += 1024 * 96;
             }
 #endif
+            /* THE 2x STAGES (psp/scale2x.h), below the engine's boundary:
+             * both or none -- one alone would alternate 1x and 2x frames.
+             * They are optional like the log: no room means the frontend
+             * never asks for 2x and presents 1x. */
+            p = (p + 63u) & ~63u;
+            {
+               unsigned limit = (unsigned)vbase + (unsigned)vsize;
+#ifdef REWIND
+               if (limit > (unsigned)vbase + PSP_VM_ENGINE_BYTES)
+                  limit = (unsigned)vbase + PSP_VM_ENGINE_BYTES;
+#endif
+               if (p + 2u * MER_STAGE2X_BYTES <= limit)
+               {
+                  g_mer_stage_2x[0] = (uint16_t *)p; p += MER_STAGE2X_BYTES;
+                  g_mer_stage_2x[1] = (uint16_t *)p; p += MER_STAGE2X_BYTES;
+               }
+            }
             fe_evt("me_rend vmem base=%08x size=%d",
                    (unsigned)vbase, vsize);
 #ifdef REWIND
@@ -213,6 +234,18 @@ static int me_rend_init(void)
    memset(g_mer_stage[1], 0, MER_STAGE_PITCH * 161 * 2);
    sceKernelDcacheWritebackInvalidateRange(g_mer_stage[0], MER_STAGE_PITCH*161*2);
    sceKernelDcacheWritebackInvalidateRange(g_mer_stage[1], MER_STAGE_PITCH*161*2);
+   /* The 2x stages are the ME's, written uncached: the memset's dirty lines
+    * must be dropped, not written back over the ME's picture later.  A stage
+    * without a buffer (heap fallback, no pool room) is simply never asked
+    * for 2x. */
+   for (i = 0; i < 2; i++)
+      if (g_mer_stage_2x[i])
+      {
+         memset(g_mer_stage_2x[i], 0, MER_STAGE2X_BYTES);
+         sceKernelDcacheWritebackInvalidateRange(g_mer_stage_2x[i],
+                                                 MER_STAGE2X_BYTES);
+      }
+   g_mer_stage_2x_valid[0] = g_mer_stage_2x_valid[1] = 0;
    /* The work area is the ME's from here on (see g_mer_work).  This CPU has
     * not written it, but its cache may still hold lines for the range from
     * whoever had the memory before -- heap blocks certainly, the pool
@@ -239,9 +272,10 @@ static int me_rend_init(void)
    g_rw_flush_posts = 32;       /* (see g_rw_flush_posts) */
 #endif
    g_me_rend = 1;
-   fe_evt("me_rend on stage_bytes=%u cap_bytes=%u",
+   fe_evt("me_rend on stage_bytes=%u cap_bytes=%u stage2x=%d",
           (unsigned)(MER_STAGE_PITCH * 161 * 2) * 2,
-          (unsigned)sizeof(me_capture_frame) * 2);
+          (unsigned)sizeof(me_capture_frame) * 2,
+          g_mer_stage_2x[0] ? 1 : 0);
    return 0;
 }
 
@@ -333,6 +367,23 @@ static void me_rend_fill_desc(int out)
    g_mer_desc->color_magic = ME_COLOR_MAGIC;
    g_mer_desc->color_mode  = video_color_mode;
    g_mer_desc->color_lut   = (unsigned)video_color_lut;
+   /* SCALE2X (me_mbox.h): the ME draws the 2x picture of this frame beside
+    * the 1x one when the look asks for it, the scale gives it room, and this
+    * stage has a 2x buffer.  The stage may be a rewind slot (the engine draws
+    * straight into the rewind's windows while it records) -- the 2x is then
+    * made from that same frame, and the rewind's OWN replay/show paths still
+    * present 1x.  The flag recorded per stage is what presentation trusts
+    * later; every repoint or rebuild clears it. */
+   {
+      int sx = g_mer_stage_2x[out] != NULL &&
+               vid_smooth() == VID_SMOOTH_SCALE2X &&
+               vid_scale_mode() != VID_SCALE_1X;
+      g_mer_desc->scale2x_magic = ME_SCALE2X_MAGIC;
+      g_mer_desc->scale2x_en    = (unsigned)sx;
+      g_mer_desc->scale2x_out   = sx ? (unsigned)g_mer_stage_2x[out] : 0u;
+      g_mer_desc->scale2x_pitch = MER_STAGE2X_PITCH;
+      g_mer_stage_2x_valid[out] = sx;
+   }
    g_mer_stage_mode[out] = video_color_mode;
    g_mer_stage_cap[out]  = (unsigned)g_mer_cur;
    sceKernelDcacheWritebackRange(g_mer_desc, sizeof(*g_mer_desc));
@@ -361,7 +412,13 @@ static __attribute__((noinline)) void me_rend_present(void)
       g_bb_new = 1;
       g_bb_pvc = g_mer_stage_pvc[g_mer_ready];
    }
-   vid_draw_prestaged(g_mer_stage[g_mer_ready], 240, 160);
+   if (g_mer_stage_2x_valid[g_mer_ready] && g_mer_stage_2x[g_mer_ready] &&
+       vid_smooth() == VID_SMOOTH_SCALE2X &&
+       vid_scale_mode() != VID_SCALE_1X)
+      vid_draw_prestaged_2x(g_mer_stage_2x[g_mer_ready], 240, 160,
+                            g_mer_stage[g_mer_ready]);
+   else
+      vid_draw_prestaged(g_mer_stage[g_mer_ready], 240, 160);
    g_mer_last_presented = g_mer_ready;
    g_drew = 1;
 }

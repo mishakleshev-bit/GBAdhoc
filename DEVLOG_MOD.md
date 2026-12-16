@@ -149,3 +149,104 @@ docker run --rm -v "C:\Users\user\Desktop\Vibecoding\GBAdhoc-PSP\GBAdhoc:/build"
 - В коммит включены только `.gitattributes` и `DEVLOG_MOD.md`; исходный код
   эмулятора не изменялся.
 - Ветка `psp-visual-mod` запушена в `origin`.
+
+## Шаг 1 — Scale2x (EPX) на Media Engine + libgu downscale
+
+### Идея
+
+`Scale2x (EPX)` удваивает картинку по правилам «диагональ достраивается,
+плоская область не трогается», поэтому края остаются краями без размытия
+линейного фильтра. 2x-картинка (480x320 для GBA) рисуется на экран как
+текстура: `GU_NEAREST` в режиме 2x (кадр 1:1, средние 272 строки из 320),
+`GU_LINEAR` в Fit/Stretch (это downscale, и EPX-края в нём не «плывут»).
+Работает и на Media Engine (ME рисует 2x рядом с обычным 1x-кадром), и на
+CPU (дублирование в sharp-target в VRAM).
+
+### Файлы
+
+- `gpsp/psp/scale2x.h` (новый) — общее ядро EPX: `static inline
+  scale2x_rgb565(src, src_w, src_h, src_pitch, dst, dst_pitch)` без
+  PSP-зависимостей (годится и для ME на C++, и для `video_psp.c`, и для
+  хост-теста). Пары пикселей — одним 32-битным словом (`sw` на MIPS);
+  в конце каждой строки дублируется столбец `2*w`, после последней
+  строки — строка `2*h` вместе с краем, чтобы билинейный тап за краем
+  читал край картинки, а не мусор.
+- `gpsp/psp/me/me_mbox.h` — в конец `me_render_desc` добавлены
+  `scale2x_magic/en/out/pitch` (`ME_SCALE2X_MAGIC 0x53325831 "S2X1"`,
+  `ME_SCALE2X_W/H/PITCH`); `ME_MBOX_VERSION` не менялся, дескриптор 68 B
+  (было 52) при лимите 128.
+- `gpsp/psp/me/me_render_glue.cc` — после штатной 1x-записи в `d->out`
+  (не тронута: Rewind, скриншоты, glow и checksum работают как раньше)
+  вызывается `scale2x_rgb565(me_out, 240, 160, GBA_SCREEN_PITCH, ...)` при
+  валидных magic/en/out/pitch; `static_assert(sizeof(me_render_desc) <= 128)`.
+- `gpsp/psp/fe/merend.{a,b,c,d}.inc.c` (через cutlist/replay) — два
+  2x-буфера `512 x 321 x 2` (по 328 704 B, 64B-aligned) и
+  `g_mer_stage_2x_valid[2]`; выделяются последними из volatile pool под
+  границей движка, при init обнуляются и сбрасываются из D-cache, при
+  teardown/suspend/resume/drop инвалидируются. `me_rend_fill_desc()` пишет
+  поля `scale2x_*` и валидность стадии, `me_rend_present()` рисует 2x,
+  когда стадия валидна и режим активен, иначе 1x. Во время записи rewind
+  движок рисует прямо в окна rewind, поэтому 2x делается и для таких
+  кадров (иначе Scale2x был бы выключен при включённом Rewind); экраны
+  показа/переигровки rewind остаются 1x.
+- `gpsp/psp/fe/display.c.inc.c` — `me_rend_redraw()` (превью цвета)
+  явно гасит `scale2x_*` и сбрасывает валидность записываемой стадии.
+- `gpsp/psp/fe/rewind.inc.c` — при переуказании стадии на окно rewind
+  (`psp_rewind_show_end`) её 2x-валидность сбрасывается.
+- `gpsp/psp/video_psp.h/.c` — `VID_SMOOTH_SCALE2X = 3`,
+  `VID_SMOOTH_MODES = 4`, имя `scale2x`; `vid_filter_join(3, 0) =
+  VID_FILTER_BILINEAR` (старая сборка читает bilinear, не LCD grid),
+  `vid_filter_split()` никогда не выдаёт 3 в smooth; новая
+  `vid_draw_prestaged_2x()` (512-pitch текстура, полосы по 64 тексела,
+  источник `u=0..2w`, `v=2*sy0..2*(sy0+sh)`, `grid_draw` поверх, glow из
+  1x-буфера); CPU-fallback в `vid_draw_frame()` через sharp-target.
+- `gpsp/psp/ui_psp.c` — значение `scale2x` и подсказка
+  «Scale2x: smooths edges without blurring.»; строка Smoothing
+  по-прежнему недоступна в режиме 2x.
+- `gpsp/tools/test_scale2x.c` (новый), `test_video_geometry.c`,
+  `test_display_profiles.c`, `test_lowlat_policy.c`, `test_ff_pipeline.c`,
+  `tests/test_psp_runtime.py`, `tests/test_sleep_holds.py`,
+  `run_host_tests.py` — тесты и их заглушки.
+- `gpsp/tools/refactor/cutlist.txt`, `gpsp/psp/fe/README.md` —
+  регенерированы; `gpsp/docs/REWIND.md` §10.5 — новые числа пула.
+
+### CONFIG.INI
+
+`smooth_gba/gb/gbc = 3` пишется рядом с legacy `filter_*`; новый build
+читает старый файл как раньше (0..5 через split), старая сборка читает
+`smooth=3` как bilinear (join), а `filter=3` из старого файла остаётся LCD
+grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scale2x` /
+`stretch scale2x` и не ломает пять прежних пресетов.
+
+### Память volatile pool
+
+`PSP_VM_ENGINE_BYTES` поднят с 1 MiB до 1.5 MiB (`24 * 64 KiB`). Худший
+случай карва движка теперь 1 539 840 B: desc 128 + 2 захвата 46 208 +
+2 стадии 164 864 + 2 2x-стадии 657 408 + work area 278 016 + midframe log
+294 912 + shadow 98 304. 2x-стадии выкариваются последними: если места
+меньше, они не выделяются (`g_mer_stage_2x[i] = NULL`) и фронтенд рисует
+1x. Rewind теперь получает 2.5 MiB пула вместо 3 MiB; при 2 MiB истории
+недостающее уходит в heap, как и раньше для больших колец; пересечения нет
+(`psp_rewind_pool_check`).
+
+### Сборка и layout
+
+- Release-сборка закреплённым `pspdev` digest; layout.lock: две страницы
+  PSP-1000 heap — pin `fe_common` (+8 KiB всем последующим) и pin `ro`
+  (+8 KiB), затем два проверяемых анкера (`pace_frame`, `netpacket_iface`)
+  перезаписаны штатной `layout_lock.py write release` (аппаратный A/B
+  перемещения в этой задаче не проводился).
+- `psp-fixup-imports`: без предупреждений для EBOOT и ME PRX.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| Хост-тесты `video_buffers` (вкл. новый `test_scale2x`) | все PASS, 0 FAIL |
+| Frontend-тесты (`test_psp_runtime`, `test_sleep_holds`, `test_sleep_quiesce`, `test_lowlat_policy`, `run_ff_tests`) | все PASS |
+| `EBOOT.PBP` | 3 407 869 B, SHA256 `27c9c3cc7a40905c1d8dcad3b1aa4c4ab0c76e94f2c089229a05ba765b4cf782` |
+| `gbadhoc_me.prx` | 160 238 B, SHA256 `9d8f3a6085c6222b742e77f1ea41203a696e034b68a0662cd8fab385c7a4892d` |
+| `gpsp_adhoc.elf` | 7 565 960 B, md5 `4a4203a819dcfb27cc321a38151c49c2` |
+| `layout.lock` | `release:ok` (77 записей, 0 отличий) |
+| PSP-1000 boot heap | 11 130 268 B (было 11 146 652; −16 384 = две страницы) |
+| `psp-fixup-imports` | чисто (EBOOT и ME PRX) |

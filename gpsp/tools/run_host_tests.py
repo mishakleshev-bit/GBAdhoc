@@ -637,6 +637,10 @@ def suites(env: Env, baseline: Path | None):
           "-ffunction-sections -fdata-sections "
           "-I%s -Ifrontend-common -Ipsp tools/test_video_geometry.c "
           "-Wl,--gc-sections -o /tmp/t_vgeo565 && /tmp/t_vgeo565 && "
+          # Scale2x: the shared EPX kernel (psp/scale2x.h) -- exact rules,
+          # edge clamping, the +1 edge copies, canaries.
+          "gcc -std=gnu99 -w tools/test_scale2x.c -o /tmp/t_s2x && "
+          "/tmp/t_s2x && "
           # Filters v2's Colour row: the model video.cc and the ME run
           # (video_color.h) against gba_cc_lut, both pixel orders; and the
           # three-row config mapping (it also rides in the ff suite, whose

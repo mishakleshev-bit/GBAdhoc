@@ -44,6 +44,18 @@ static int mer_rewind_busy(void) { return 0; }
 static int cap[2], stage[2];
 static int *g_mer_cap[2] = {&cap[0], &cap[1]}, *me_capture_buf;
 static int *g_mer_stage[2] = {&stage[0], &stage[1]};
+/* the Scale2x present (psp/scale2x.h): off in this test */
+static int g_mer_stage_2x_frame[2];
+static void *g_mer_stage_2x[2] = { &g_mer_stage_2x_frame[0],
+                                  &g_mer_stage_2x_frame[1] };
+static int g_mer_stage_2x_valid[2];
+static int vid_smooth(void) { return 0; }
+static int vid_scale_mode(void) { return 0; }
+static void vid_draw_prestaged_2x(const void *a, unsigned b, unsigned c,
+                                  const void *d)
+{ (void)a; (void)b; (void)c; (void)d; assert(!"2x drawn with the look off"); }
+#define VID_SMOOTH_SCALE2X 3
+#define VID_SCALE_1X 0
 static unsigned char vram_clean[96];
 static unsigned now, done_at, latency, posts, watchdogs, blits;
 static int teardown;

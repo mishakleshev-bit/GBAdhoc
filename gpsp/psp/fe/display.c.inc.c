@@ -66,6 +66,14 @@ static int me_rend_redraw(unsigned mode, uint16_t *out, unsigned *sum)
    g_mer_desc->color_magic = ME_COLOR_MAGIC;
    g_mer_desc->color_mode  = mode;
    g_mer_desc->color_lut   = (unsigned)gba_cc_lut;
+   /* A redraw is a 1x colour preview into a stage the screen is not showing:
+    * it must never write a 2x stage (the ME would render a picture nobody
+    * tracks), and the stage it does write no longer holds its 2x picture. */
+   g_mer_desc->scale2x_magic = 0u;
+   g_mer_desc->scale2x_en    = 0u;
+   g_mer_desc->scale2x_out   = 0u;
+   g_mer_desc->scale2x_pitch = 0u;
+   g_mer_stage_2x_valid[st ^ 1] = 0;
    sceKernelDcacheWritebackRange(g_mer_desc, sizeof(*g_mer_desc));
    if (me_host_post_render((unsigned)ME_UNCACHED(g_mer_desc)) != 0)
       return -1;

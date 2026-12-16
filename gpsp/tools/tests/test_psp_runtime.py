@@ -63,9 +63,11 @@ static int g_io_run, g_io_sema, log_calls, save_calls, free_calls;
 static int g_io_log, g_io_sram;   /* io_thread_start latches these (r1-B4) */
 static int loaded, healthy, idle, sync_ok, sync_calls;
 static unsigned clock_us;
-static void *g_mer_work, *g_mer_cap[2], *g_mer_stage[2], *g_mer_desc;
+static void *g_mer_work, *g_mer_cap[2], *g_mer_stage[2], *g_mer_desc,
+            *g_mer_stage_2x[2];
 static int g_mer_vmem, g_me_rend, g_mer_heap_pending_drain;
 static int g_mer_ready, g_mer_pending, g_mer_last_presented;
+static int g_mer_stage_2x_valid[2];
 static int unlock_calls;
 static int g_pwr_had_host, g_pwr_slept, ring_r, ring_w, blank_calls;
 #include <string.h>

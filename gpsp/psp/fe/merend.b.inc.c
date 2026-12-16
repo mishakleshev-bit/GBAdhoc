@@ -5,6 +5,22 @@ static me_capture_frame *g_mer_cap[2];
  * had capture 0 overwrite the start of capture 1 on hardware only. */
 #define MER_CAP_BYTES ((int)((sizeof(me_capture_frame) + 63u) & ~63u))
 static uint16_t *g_mer_stage[2];
+/* THE 2x STAGE (psp/scale2x.h; me_mbox.h SCALE2X).  The Scale2x (EPX) picture
+ * the ME writes beside the 1x stage: 512 x 321 RGB565 (the +1 edge column and
+ * row included), 64-byte aligned.  It is carved from the volatile pool only,
+ * and only when both fit below PSP_VM_ENGINE_BYTES: the main heap has no
+ * margin for it.  A stage without one presents 1x.
+ *   valid[i]  stage i's 2x buffer holds THAT stage's picture.  Cleared
+ *             whenever the stage is repointed (rewind), rebuilt, or handed
+ *             to a post that did not draw 2x. */
+#define MER_STAGE2X_PITCH 512
+#define MER_STAGE2X_ROWS  321
+#define MER_STAGE2X_BYTES (MER_STAGE2X_PITCH * MER_STAGE2X_ROWS * 2)
+static uint16_t *g_mer_stage_2x[2];
+static int       g_mer_stage_2x_valid[2];
+/* me_rend_init carves 128 bytes for the desc (me_mbox.h): the appended
+ * Scale2x fields must keep it inside. */
+typedef char mer_desc_fits[(sizeof(me_render_desc) <= 128) ? 1 : -1];
 #ifdef REWIND
 /* THE REWIND'S PICTURES ARE THE ENGINE'S OWN OUTPUT (docs/REWIND.md, 10.6).
  * A stage is 256 x 161 pixels, and so is a slot of the rewind's picture
@@ -48,18 +64,22 @@ static int g_mer_vmem;
 #ifdef REWIND
 /* THE POOL HAS A SECOND TENANT IN A REWIND BUILD (docs/REWIND.md, "memory").
  *
- * The engine carves its buffers from the START of the 4 MiB pool upwards and
- * uses well under a megabyte.  The rewind (its reference image, its ring, its
- * buffers) lives at the END, carved downwards by fe_host.  The boundary is
- * fixed: the first PSP_VM_ENGINE_BYTES belong to the engine, whatever it uses
- * of them, and me_rend_init checks that it stayed inside (psp_rewind_pool_check
- * takes the rewind out of the pool if it ever did not).
+ * The engine carves its buffers from the START of the 4 MiB pool upwards:
+ * the desc, the two captures, the two stages, the two 2x stages, the
+ * renderer's work area and the mid-frame log, 1,539,840 bytes at worst.  The
+ * rewind (its reference image, its ring, its buffers) lives at the END,
+ * carved downwards by fe_host.  The boundary is fixed: the first
+ * PSP_VM_ENGINE_BYTES belong to the engine, whatever it uses of them, and
+ * me_rend_init checks that it stayed inside (psp_rewind_pool_check takes the
+ * rewind out of the pool if it ever did not).  The 2x stages are the LAST
+ * thing carved, so a future engine that grows eats their margin, not the
+ * rewind's part.
  *
  * One lock, taken by whichever tenant comes first (vm_lock is idempotent) and
  * given back only on the way into a sleep, by me_rend_release_vmem, after the
  * rewind has been told to let go.  The pool does not survive a sleep: the
  * rewind's history starts again after a wake. */
-#define PSP_VM_ENGINE_BYTES (1024 * 1024)
+#define PSP_VM_ENGINE_BYTES (24 * 64 * 1024)   /* 1.5 MiB; see above */
 static void *g_vm_base;
 static int   g_vm_size, g_vm_locked;
 static unsigned g_vm_eng_top;            /* end of what the engine carved */

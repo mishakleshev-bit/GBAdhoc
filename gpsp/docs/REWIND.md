@@ -609,11 +609,12 @@ that readout.
 ### 10.5 Memory on the PSP
 
 `rewind_vmem`: everything is carved from the END of the 4 MiB volatile pool
-downwards (`fe_host_rewind_set_pool`); the engine keeps the first megabyte
-(`PSP_VM_ENGINE_BYTES`) and `EVT vmem engine_top=... ok` confirms it stayed
-inside. At 2 MiB of history with no pictures kept the rewind reserves
-3,129,536 of the 3,145,728 bytes above the boundary: 16 KiB to spare. A larger ring goes to the heap on its own
-(reserved before the cartridge loads); the rest stays in the pool.
+downwards (`fe_host_rewind_set_pool`); the engine keeps the first 1.5 MiB
+(`PSP_VM_ENGINE_BYTES`: its buffers, the ME's two Scale2x stages and the
+mid-frame log) and `EVT vmem engine_top=... ok` confirms it stayed inside.
+At 2 MiB of history with no pictures kept the rewind asks for 3,129,536
+bytes; 2,621,440 of them fit above the boundary and the rest comes from the
+heap on its own (reserved before the cartridge loads).
 
 The pool does not survive a sleep. `me_rend_release_vmem` calls
 `fe_host_rewind_suspend` first (history dropped, no pointer into the pool

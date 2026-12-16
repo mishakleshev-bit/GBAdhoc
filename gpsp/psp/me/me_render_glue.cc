@@ -24,6 +24,7 @@ extern "C" {
                               * me_capture_frame (video.h), GBA_SCREEN_PITCH */
 }
 #include "me_mbox.h"
+#include "../scale2x.h"     /* the shared EPX kernel (host tests run it too) */
 
 /* Must match gba_memory.h -- the ME does not include it. */
 #define VRAM_DIRTY_SHIFT 10
@@ -49,6 +50,10 @@ static_assert(5 * 160 * 128 == ME_WORK_OBJ_BYTES && 1024 * 96 == ME_WORK_VRAM_BY
 static_assert((ME_WORK_BYTES & 63u) == 0 && (ME_WORK_OBJ_OFF & 63u) == 0 &&
               (ME_WORK_OUT_OFF & 63u) == 0,
               "the work area must be whole 64-byte cache lines");
+/* The desc is handed over in 128 bytes of the host's carve: the appended
+ * Scale2x fields must keep it inside. */
+static_assert(sizeof(me_render_desc) <= 128,
+              "me_render_desc outgrew the 128 bytes me_rend_init carves");
 
 /* The work area this module last brought to a known state, and the host's
  * generation for it.  Module .bss, so zero -- "none" -- after every load; the
@@ -245,5 +250,15 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
          src += (GBA_SCREEN_PITCH * 2u) / 4u;
       }
    }
+   /* SCALE2X (me_mbox.h, psp/scale2x.h): the 2x picture of the frame just
+    * written, into the host's 512-pitch buffer.  AFTER the write-out, so
+    * `out`, its checksum and every reader of them are untouched; the ME
+    * writes uncached, so no cache op is needed here, and the GE samples the
+    * result as a texture. */
+   if (d->scale2x_magic == ME_SCALE2X_MAGIC && d->scale2x_en &&
+       d->scale2x_out && !(d->scale2x_out & 3u) &&
+       d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)
+      scale2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
+                     (u16 *)(d->scale2x_out | 0x40000000u), d->scale2x_pitch);
    return sum;
 }

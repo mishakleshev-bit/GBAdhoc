@@ -165,6 +165,7 @@ static void psp_rewind_show_end(void)
       if (r != g_mer_pending)
       {
          g_mer_stage[r] = (uint16_t *)g_rw_show;
+         g_mer_stage_2x_valid[r] = 0;   /* that stage is a 1x slot now */
          g_mer_ready = r;
          g_mer_last_presented = -1;
       }

@@ -163,9 +163,28 @@ typedef struct me_render_desc
    volatile unsigned int color_magic;  /* ME_COLOR_MAGIC: the two below hold */
    volatile unsigned int color_mode;   /* VIDEO_COLOR_* (0 = native)        */
    volatile unsigned int color_lut;    /* gba_cc_lut, for VIDEO_COLOR_GBA   */
+   /* SCALE2X (psp/scale2x.h).  APPENDED and guarded by its own magic, for
+    * the same reason as the colour fields above: either half can meet an
+    * older other.  The ME renders the 240x160 frame as it always did (out,
+    * checksum) and then, when asked, writes the Scale2x(EPX) 2x picture of
+    * it to scale2x_out -- 512-pixel pitch, 321 rows: the GE draws that with
+    * a linear or nearest downscale instead of the 1x texture.  An older
+    * module reads none of these; this module driven by an older EBOOT finds
+    * no ME_SCALE2X_MAGIC and skips the pass. */
+   volatile unsigned int scale2x_magic;  /* ME_SCALE2X_MAGIC              */
+   volatile unsigned int scale2x_en;     /* 1 = write the 2x picture       */
+   volatile unsigned int scale2x_out;    /* 512 x 321 RGB565, 64B aligned  */
+   volatile unsigned int scale2x_pitch;  /* output stride in pixels       */
 } me_render_desc;
 #define ME_COLOR_MAGIC 0x434F4C31u     /* "COL1" */
 #define ME_COLOR_LUT_BYTES (32768u * 2u)
+/* The Scale2x contract: the source is the renderer's own 240x160 frame, the
+ * destination a (2*240+1) x (2*160+1) picture at this pitch (see scale2x.h
+ * for the +1 edge copies). */
+#define ME_SCALE2X_MAGIC 0x53325831u   /* "S2X1" */
+#define ME_SCALE2X_W     240u
+#define ME_SCALE2X_H     160u
+#define ME_SCALE2X_PITCH 512u
 
 typedef struct me_mbox
 {
