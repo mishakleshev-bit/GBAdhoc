@@ -12,9 +12,12 @@
 /* The 2x kernels and their CPU fallback are cold code: pinned into the
  * frontend's cold tail so they cannot crowd the layout pins, and compiled
  * for size.  The Media Engine build leaves SCALE2X_ATTR empty (scale2x.h) and
- * gets them inlined at -O2. */
+ * gets them inlined at -O2.  No `noinline` here: GCC warns when an inline
+ * function is given it (the warning gate fails the build); the kernels are
+ * small and -Os, and even if one is inlined it lands in the cold tail with
+ * scale2x_pick, which IS noinline. */
 #if defined(__PSP__) || defined(GPSP_PLAYABLE)
-#define SCALE2X_ATTR __attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
+#define SCALE2X_ATTR __attribute__((section(".text.fe_cold2"), optimize("Os")))
 #endif
 #include "scale2x.h"     /* the shared 2x kernels (also compiled into the ME) */
 #include "me/me_mbox.h"  /* ME_SCALE2X_PITCH: the 2x stage's stride */
@@ -1085,8 +1088,9 @@ static void game_draw(const uint16_t *tex, unsigned w, const vid_geo *g,
 
 /* The CPU half of the 2x family: the current look's kernel, a staged 1x
  * picture (STAGE_STRIDE) into the sharp target (SHARP_STRIDE). */
-SCALE2X_ATTR static void scale2x_pick(const uint16_t *src, unsigned w,
-                                     unsigned h, uint16_t *dst)
+SCALE2X_ATTR __attribute__((noinline))
+static void scale2x_pick(const uint16_t *src, unsigned w, unsigned h,
+                         uint16_t *dst)
 {
    switch (g_filter)
    {

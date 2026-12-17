@@ -19,13 +19,10 @@
  * than 256 falls back to interleaved direct writes.
  *
  * SCALE2X_ME_CACHE (the Media Engine only, set by me_render_glue.cc) replaces
- * that for SHARP and CRISP with cached rows: each output row is claimed
- * dirty-exclusive (cache 0x18), written in place, and written back line by
- * line (cache 0x1b), so the ME never pays an uncached read-modify-write and
- * the mailbox is published only after the flushes (the glue's `sync`).
- * reverse-AA keeps the row1 order even there: its 5x5 cross wants five
- * input rows resident in the ME's 16 KiB D-cache, and claiming a 2x row
- * pair would evict them.
+ * that with cached rows: each output row is claimed dirty-exclusive
+ * (cache 0x18), written in place, and written back line by line
+ * (cache 0x1b), so the ME never pays an uncached read-modify-write and the
+ * mailbox is published only after the flushes (the glue's `sync`).
  *
  * SCALE2X_ATTR lets the includer place the kernels: video_psp.c pins them into
  * its cold tail (so the CPU fallback's code does not crowd the frontend pins),
@@ -40,8 +37,30 @@
 #define SCALE2X_ATTR
 #endif
 
+/* Hot helpers: on the ME (SCALE2X_ME_CACHE) they are forced inline at -O2;
+ * elsewhere they keep the includer's placement (video_psp.c pins them into
+ * its cold tail). */
+#ifdef SCALE2X_ME_CACHE
+#define S2X_HOT_INLINE static inline __attribute__((always_inline))
+#else
+#define S2X_HOT_INLINE SCALE2X_ATTR static inline
+#endif
+
 /* The cached row1 is 256 pixels: every GBA / GB picture is at most 240 wide. */
 #define SCALE2X_ROW1 256
+
+/* Branchless on Allegrex (subu + max). */
+S2X_HOT_INLINE int s2x_abs(int v)
+{
+   int neg = -v;
+   return v > neg ? v : neg;
+}
+
+/* Signed min/max: Allegrex max + min, no branches. */
+S2X_HOT_INLINE int s2x_clamp(int v, int lo, int hi)
+{
+   return v < lo ? lo : (v > hi ? hi : v);
+}
 
 #ifdef SCALE2X_ME_CACHE
 /* The ME's destination is CACHED memory here (me_render_glue.cc): one whole
@@ -66,16 +85,6 @@ SCALE2X_ATTR static inline void s2x_flush_row(void *row, unsigned bytes)
 }
 #endif /* SCALE2X_ME_CACHE */
 
-SCALE2X_ATTR static inline int s2x_abs(int v)
-{
-   return v < 0 ? -v : v;
-}
-
-SCALE2X_ATTR static inline int s2x_clamp(int v, int lo, int hi)
-{
-   return v < lo ? lo : (v > hi ? hi : v);
-}
-
 /* ------------------------------------------------------------------------
  * SCALE2X SHARP: EPX with a 90-degree corner guard.
  *
@@ -92,6 +101,60 @@ SCALE2X_ATTR static inline int s2x_clamp(int v, int lo, int hi)
  * 45-degree diagonals -- filled or one pixel wide -- have no such run and
  * are smoothed.
  * ---------------------------------------------------------------------- */
+/* One output pixel pair of SCALE2X SHARP: E's 2x2 block, packed as
+ * (E0,E1) | (E2,E3) << 32.  D E F come from the caller (the middle of a row
+ * slides them); the diagonals are read only in the branch that needs them.
+ *
+ * Within b != h && d != f, the equalities can pair only OPPOSITE corners:
+ * (d==b, h==f) or (d==h, b==f).  The branches below are therefore mutually
+ * exclusive and each loads exactly the diagonals its tests read. */
+S2X_HOT_INLINE unsigned long long s2x_sharp_px(const uint16_t *rb,
+                                               const uint16_t *rh,
+                                               unsigned xm, unsigned x,
+                                               unsigned xp,
+                                               uint16_t d, uint16_t e,
+                                               uint16_t f)
+{
+   uint16_t b = rb[x], h = rh[x];
+   uint16_t e0 = e, e1 = e, e2 = e, e3 = e;
+
+   if (b != h && d != f)
+   {
+      if (d == b)
+      {
+         uint16_t a = rb[xm], c = rb[xp], g = rh[xm];
+         e0 = (a == b && c == b && g == d) ? e : d;
+         if (h == f)
+         {
+            uint16_t i = rh[xp];
+            e3 = (i == h && c == f && g == h) ? e : f;
+         }
+      }
+      else if (d == h)
+      {
+         uint16_t g = rh[xm], a = rb[xm], i = rh[xp];
+         e2 = (g == h && a == d && i == h) ? e : d;
+         if (b == f)
+         {
+            uint16_t c = rb[xp];
+            e1 = (c == b && a == b && i == f) ? e : f;
+         }
+      }
+      else if (b == f)
+      {
+         uint16_t c = rb[xp], a = rb[xm], i = rh[xp];
+         e1 = (c == b && a == b && i == f) ? e : f;
+      }
+      else if (h == f)
+      {
+         uint16_t i = rh[xp], c = rb[xp], g = rh[xm];
+         e3 = (i == h && c == f && g == h) ? e : f;
+      }
+   }
+   return (unsigned long long)e0 | ((unsigned long long)e1 << 16) |
+          ((unsigned long long)e2 << 32) | ((unsigned long long)e3 << 48);
+}
+
 SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
                                                     unsigned src_w,
                                                     unsigned src_h,
@@ -128,31 +191,37 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
 #else
       uint32_t *o1w = small ? row1 : (uint32_t *)r1;
 #endif
-      uint16_t e1_last = 0, e3_last = 0;
+      unsigned long long pp;
+      uint16_t e1_last = 0, e3_last = 0, d, e;
 
-      for (x = 0; x < src_w; x++)
+      /* x = 0: D clamps to E. */
+      e = re[0];
+      pp = s2x_sharp_px(rb, rh, 0, 0, src_w > 1 ? 1 : 0, e, e,
+                        src_w > 1 ? re[1] : e);
+      o0[0] = (uint32_t)pp;
+      o1w[0] = (uint32_t)(pp >> 32);
+      e1_last = (uint16_t)(pp >> 16);
+      e3_last = (uint16_t)(pp >> 48);
+      if (src_w > 1)
       {
-         unsigned xm = x ? x - 1 : 0, xp = x + 1 < src_w ? x + 1 : x;
-         uint16_t e = re[x], b = rb[x], h = rh[x];
-         uint16_t d = re[xm], f = re[xp];
-         uint16_t e0, e1, e2, e3;
-
-         if (b != h && d != f)
+         /* Middle: no bounds checks; D slides from the previous E. */
+         d = e;
+         for (x = 1; x + 1 < src_w; x++)
          {
-            /* The diagonals are only needed here. */
-            uint16_t a = rb[xm], c = rb[xp], g = rh[xm], i = rh[xp];
-            e0 = (d == b && !(a == b && c == b && g == d)) ? d : e;
-            e1 = (b == f && !(c == b && a == b && i == f)) ? f : e;
-            e2 = (d == h && !(g == h && a == d && i == h)) ? d : e;
-            e3 = (h == f && !(i == h && c == f && g == h)) ? f : e;
+            e = re[x];
+            pp = s2x_sharp_px(rb, rh, x - 1, x, x + 1, d, e, re[x + 1]);
+            o0[x] = (uint32_t)pp;
+            o1w[x] = (uint32_t)(pp >> 32);
+            d = e;
          }
-         else
-            e0 = e1 = e2 = e3 = e;
-
-         o0[x] = (uint32_t)e0 | ((uint32_t)e1 << 16);
-         o1w[x] = (uint32_t)e2 | ((uint32_t)e3 << 16);
-         e1_last = e1;
-         e3_last = e3;
+         /* x = src_w - 1: F clamps to E. */
+         x = src_w - 1;
+         e = re[x];
+         pp = s2x_sharp_px(rb, rh, x - 1, x, x, re[x - 1], e, e);
+         o0[x] = (uint32_t)pp;
+         o1w[x] = (uint32_t)(pp >> 32);
+         e1_last = (uint16_t)(pp >> 16);
+         e3_last = (uint16_t)(pp >> 48);
       }
       r0[2 * src_w] = e1_last;
 #ifndef SCALE2X_ME_CACHE
@@ -214,32 +283,29 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
  * at 7 for 5 bits, 15 for 6).  Fields are 5-6-5, not colours, so the kernel
  * is the same in either pixel order.
  * ---------------------------------------------------------------------- */
-SCALE2X_ATTR static inline unsigned crisp2x_ch(unsigned e, unsigned b,
-                                               unsigned d, unsigned f,
-                                               unsigned h, unsigned sh,
-                                               unsigned mask)
+S2X_HOT_INLINE uint32_t crisp2x_px(uint16_t e, uint16_t b, uint16_t d,
+                                    uint16_t f, uint16_t h)
 {
-   int ev  = (int)((e >> sh) & mask);
-   int lap = 4 * ev - (int)((b >> sh) & mask) - (int)((d >> sh) & mask) -
-             (int)((f >> sh) & mask) - (int)((h >> sh) & mask);
-   int v   = ev + (lap >> 4);
-   if (v < 0)
-      v = 0;
-   else if ((unsigned)v > mask)
-      v = (int)mask;
-   return (unsigned)v << sh;
-}
-
-SCALE2X_ATTR static inline uint32_t crisp2x_px(uint16_t e, uint16_t b,
-                                               uint16_t d, uint16_t f,
-                                               uint16_t h)
-{
+   uint32_t rb_sum;
+   int g_sum, eb, eg, er, vb, vg, vr;
    unsigned s;
+
    /* Flat neighbourhood: nothing to unpack. */
    if (((b ^ e) | (d ^ e) | (f ^ e) | (h ^ e)) == 0)
       return (uint32_t)e | ((uint32_t)e << 16);
-   s = crisp2x_ch(e, b, d, f, h, 0, 31) | crisp2x_ch(e, b, d, f, h, 5, 63) |
-       crisp2x_ch(e, b, d, f, h, 11, 31);
+   /* SWAR: the 5-bit fields (B low, R high) sum without carrying into each
+    * other (4 * 31 = 124 fits 7 bits), the 6-bit G field in place. */
+   rb_sum = (uint32_t)(b & 0xF81Fu) + (uint32_t)(d & 0xF81Fu) +
+            (uint32_t)(f & 0xF81Fu) + (uint32_t)(h & 0xF81Fu);
+   g_sum  = (int)(((b & 0x07E0u) + (d & 0x07E0u) + (f & 0x07E0u) +
+                   (h & 0x07E0u)) >> 5);
+   eb = (int)(e & 31u);
+   eg = (int)((e >> 5) & 63u);
+   er = (int)(e >> 11);
+   vb = s2x_clamp(eb + ((4 * eb - (int)(rb_sum & 0x7Fu)) >> 4), 0, 31);
+   vg = s2x_clamp(eg + ((4 * eg - g_sum) >> 4), 0, 63);
+   vr = s2x_clamp(er + ((4 * er - (int)(rb_sum >> 11)) >> 4), 0, 31);
+   s  = (unsigned)vb | ((unsigned)vg << 5) | ((unsigned)vr << 11);
    return (uint32_t)s | ((uint32_t)s << 16);
 }
 
@@ -285,7 +351,6 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
       /* x = 0: D clamps to E. */
       p_last = crisp2x_px(re[0], rb[0], re[0],
                           src_w > 1 ? re[1] : re[0], rh[0]);
-      s_last = (uint16_t)p_last;
       o0[0] = p_last;
       o1w[0] = p_last;
       /* Middle: no bounds checks, D E F as sliding values. */
@@ -295,7 +360,6 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
          {
             uint16_t e = re[x];
             p_last = crisp2x_px(e, rb[x], d, re[x + 1], rh[x]);
-            s_last = (uint16_t)p_last;
             o0[x] = p_last;
             o1w[x] = p_last;
             d = e;
@@ -306,10 +370,10 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
       {
          x = src_w - 1;
          p_last = crisp2x_px(re[x], rb[x], re[x - 1], re[x], rh[x]);
-         s_last = (uint16_t)p_last;
          o0[x] = p_last;
          o1w[x] = p_last;
       }
+      s_last = (uint16_t)p_last;   /* the last written pair */
       r0[2 * src_w] = s_last;
 #ifndef SCALE2X_ME_CACHE
       if (small)
@@ -371,31 +435,30 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
  * a centre at 0 / max -- the full formula gives the centre back there, and
  * the outer ring is not even read.
  * ---------------------------------------------------------------------- */
-SCALE2X_ATTR static inline void raa_ch(unsigned *o,
-                                       int ev, int bv, int b1v, int hv,
-                                       int h1v, int dv, int d1v, int fv,
-                                       int f1v, int do_v, int do_h,
-                                       unsigned sh, unsigned mask)
+S2X_HOT_INLINE unsigned long long raa_ch(int ev, int bv, int b1v, int hv,
+                                         int h1v, int dv, int d1v, int fv,
+                                         int f1v, int do_v, int do_h,
+                                         unsigned sh, unsigned mask)
 {
    int m_e = ev < (int)mask - ev ? ev : (int)mask - ev;
-   int t16 = 0, s16 = 0;
+   int t16 = 0, s16 = 0, e0, e1, e2, e3;
 
-   if (do_v && m_e > 0)
+   /* A zero neighbour distance already forces the limit to 0, and a centre
+    * at 0 / max has none: skip the arithmetic, not just the clamp. */
+   if (do_v && m_e > 0 && ev != bv && ev != hv)
    {
-      int m = m_e, lim;
-      int dv1 = s2x_abs(ev - bv), dv2 = s2x_abs(hv - ev);
-      if (dv1 < m) m = dv1;
-      if (dv2 < m) m = dv2;
+      int m = m_e, lim, v1 = s2x_abs(ev - bv), v2 = s2x_abs(hv - ev);
+      if (v1 < m) m = v1;
+      if (v2 < m) m = v2;
       lim = m << 4;
       t16 = s2x_clamp(7 * (hv - bv) - 3 * ((bv - b1v) + (h1v - hv)),
                       -lim, lim);
    }
-   if (do_h && m_e > 0)
+   if (do_h && m_e > 0 && ev != dv && ev != fv)
    {
-      int m = m_e, lim;
-      int dh1 = s2x_abs(ev - dv), dh2 = s2x_abs(fv - ev);
-      if (dh1 < m) m = dh1;
-      if (dh2 < m) m = dh2;
+      int m = m_e, lim, v1 = s2x_abs(ev - dv), v2 = s2x_abs(fv - ev);
+      if (v1 < m) m = v1;
+      if (v2 < m) m = v2;
       lim = m << 4;
       s16 = s2x_clamp(7 * (fv - dv) - 3 * ((dv - d1v) + (f1v - fv)),
                       -lim, lim);
@@ -404,20 +467,15 @@ SCALE2X_ATTR static inline void raa_ch(unsigned *o,
    {
       /* Nothing to correct: the four outputs are the centre. */
       unsigned v = (unsigned)ev << sh;
-      o[0] |= v;
-      o[1] |= v;
-      o[2] |= v;
-      o[3] |= v;
-      return;
+      unsigned long long q = (unsigned long long)(v | (v << 16));
+      return q | (q << 32);
    }
-   o[0] |= (unsigned)s2x_clamp((32 * ev - s16 - t16 + 16) >> 5, 0,
-                              (int)mask) << sh;
-   o[1] |= (unsigned)s2x_clamp((32 * ev + s16 - t16 + 16) >> 5, 0,
-                              (int)mask) << sh;
-   o[2] |= (unsigned)s2x_clamp((32 * ev - s16 + t16 + 16) >> 5, 0,
-                              (int)mask) << sh;
-   o[3] |= (unsigned)s2x_clamp((32 * ev + s16 + t16 + 16) >> 5, 0,
-                              (int)mask) << sh;
+   e0 = s2x_clamp((32 * ev - s16 - t16 + 16) >> 5, 0, (int)mask) << sh;
+   e1 = s2x_clamp((32 * ev + s16 - t16 + 16) >> 5, 0, (int)mask) << sh;
+   e2 = s2x_clamp((32 * ev - s16 + t16 + 16) >> 5, 0, (int)mask) << sh;
+   e3 = s2x_clamp((32 * ev + s16 + t16 + 16) >> 5, 0, (int)mask) << sh;
+   return (unsigned long long)((unsigned)e0 | ((unsigned)e1 << 16)) |
+          ((unsigned long long)((unsigned)e2 | ((unsigned)e3 << 16)) << 32);
 }
 
 SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
@@ -441,64 +499,76 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
       const uint16_t *rb = src + (y ? y - 1 : 0) * src_pitch_px;
       const uint16_t *re = src + y * src_pitch_px;
       const uint16_t *rh = src + (y + 1 < src_h ? y + 1 : y) * src_pitch_px;
+      /* The cross's outer rows, clamped once per row, not per pixel. */
+      const uint16_t *rb1 = src + (y > 1 ? y - 2 : 0) * src_pitch_px;
+      const uint16_t *rh1 = src + (y + 2 < src_h ? y + 2 : src_h - 1) *
+                            src_pitch_px;
       uint16_t *r0 = dst + (2 * y) * dst_pitch_px;
       uint16_t *r1 = dst + (2 * y + 1) * dst_pitch_px;
       uint32_t *o0 = (uint32_t *)r0;
+#ifdef SCALE2X_ME_CACHE
+      uint32_t *o1w = (uint32_t *)r1;
+      unsigned row_bytes = (2 * src_w + 1) * sizeof(uint16_t);
+      s2x_claim_row(r0, row_bytes);
+      s2x_claim_row(r1, row_bytes);
+#else
       uint32_t *o1w = small ? row1 : (uint32_t *)r1;
+#endif
+      unsigned long long pp;
       uint16_t e1_last = 0, e3_last = 0;
 
       for (x = 0; x < src_w; x++)
       {
          unsigned xm = x ? x - 1 : 0, xp = x + 1 < src_w ? x + 1 : x;
+         unsigned x2m = x > 1 ? x - 2 : 0;
+         unsigned x2p = x + 2 < src_w ? x + 2 : src_w - 1;
          uint16_t e = re[x], b = rb[x], h = rh[x];
          uint16_t d = re[xm], f = re[xp];
          int do_v = b != e && h != e, do_h = d != e && f != e;
-         uint32_t p0, p1;
-         uint16_t e1, e3;
 
          if ((!do_v && !do_h) || e == 0x0000u || e == 0xFFFFu)
          {
-            p0 = p1 = (uint32_t)e | ((uint32_t)e << 16);
-            e1 = e3 = e;
+            unsigned v = e | ((unsigned)e << 16);
+            pp = (unsigned long long)v;
+            pp |= pp << 32;
          }
          else
          {
             uint16_t b1 = 0, h1 = 0, d1 = 0, f1 = 0;
-            unsigned o[4] = { 0, 0, 0, 0 };
             if (do_v)
             {
-               b1 = src[(y > 1 ? y - 2 : 0) * src_pitch_px + x];
-               h1 = src[(y + 2 < src_h ? y + 2 : src_h - 1) * src_pitch_px + x];
+               b1 = rb1[x];
+               h1 = rh1[x];
             }
             if (do_h)
             {
-               d1 = re[x > 1 ? x - 2 : 0];
-               f1 = re[x + 2 < src_w ? x + 2 : src_w - 1];
+               d1 = re[x2m];
+               f1 = re[x2p];
             }
-            raa_ch(o, e & 31, b & 31, b1 & 31, h & 31, h1 & 31, d & 31,
-                   d1 & 31, f & 31, f1 & 31, do_v, do_h, 0, 31);
-            raa_ch(o, (e >> 5) & 63, (b >> 5) & 63, (b1 >> 5) & 63,
-                   (h >> 5) & 63, (h1 >> 5) & 63, (d >> 5) & 63,
-                   (d1 >> 5) & 63, (f >> 5) & 63, (f1 >> 5) & 63, do_v, do_h,
-                   5, 63);
-            raa_ch(o, e >> 11, b >> 11, b1 >> 11, h >> 11, h1 >> 11, d >> 11,
-                   d1 >> 11, f >> 11, f1 >> 11, do_v, do_h, 11, 31);
-            p0 = o[0] | (o[1] << 16);
-            p1 = o[2] | (o[3] << 16);
-            e1 = (uint16_t)o[1];
-            e3 = (uint16_t)o[3];
+            pp  = raa_ch(e & 31, b & 31, b1 & 31, h & 31, h1 & 31, d & 31,
+                         d1 & 31, f & 31, f1 & 31, do_v, do_h, 0, 31);
+            pp |= raa_ch((e >> 5) & 63, (b >> 5) & 63, (b1 >> 5) & 63,
+                         (h >> 5) & 63, (h1 >> 5) & 63, (d >> 5) & 63,
+                         (d1 >> 5) & 63, (f >> 5) & 63, (f1 >> 5) & 63,
+                         do_v, do_h, 5, 63);
+            pp |= raa_ch(e >> 11, b >> 11, b1 >> 11, h >> 11, h1 >> 11,
+                         d >> 11, d1 >> 11, f >> 11, f1 >> 11, do_v, do_h,
+                         11, 31);
          }
-         o0[x] = p0;
-         o1w[x] = p1;
-         e1_last = e1;
-         e3_last = e3;
+         o0[x] = (uint32_t)pp;
+         o1w[x] = (uint32_t)(pp >> 32);
+         e1_last = (uint16_t)(pp >> 16);
+         e3_last = (uint16_t)(pp >> 48);
       }
       r0[2 * src_w] = e1_last;
+#ifndef SCALE2X_ME_CACHE
       if (small)
          for (x = 0; x < src_w; x++)
             ((uint32_t *)r1)[x] = row1[x];
+#endif
       r1[2 * src_w] = e3_last;
 
+#ifndef SCALE2X_ME_CACHE
       if (y + 1 == src_h)
       {
          uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
@@ -517,6 +587,21 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
             edge[2 * src_w] = ((uint16_t *)lastr)[2 * src_w];
          }
       }
+#else
+      if (y + 1 == src_h)
+      {
+         uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
+         uint32_t *eo = (uint32_t *)edge, *l1 = (uint32_t *)r1;
+         s2x_claim_row(edge, row_bytes);
+         for (x = 0; x < src_w; x++)
+            eo[x] = l1[x];
+         edge[2 * src_w] = r1[2 * src_w];
+      }
+      s2x_flush_row(r0, row_bytes);
+      s2x_flush_row(r1, row_bytes);
+      if (y + 1 == src_h)
+         s2x_flush_row((uint16_t *)dst + (2 * src_h) * dst_pitch_px, row_bytes);
+#endif
    }
 }
 

@@ -24,12 +24,9 @@ extern "C" {
                               * me_capture_frame (video.h), GBA_SCREEN_PITCH */
 }
 #include "me_mbox.h"
-/* SHARP and CRISP write their 2x rows CACHED on the engine (scale2x.h
- * SCALE2X_ME_CACHE): each output row is claimed, written and written back
- * line by line, instead of paying uncached read-modify-write through the bus.
- * reverse-AA is deliberately NOT cached: its 5x5 cross wants five input rows
- * resident in the ME's 16 KiB D-cache, and claiming a 2x row pair would evict
- * them. */
+/* The 2x buffer is written CACHED on the engine (scale2x.h SCALE2X_ME_CACHE):
+ * each output row is claimed, written and written back line by line, instead
+ * of paying uncached read-modify-write through the bus. */
 #ifdef __mips__
 #define SCALE2X_ME_CACHE
 #endif
@@ -300,36 +297,31 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    mb->prof_phase = (seq << 4) | 4u;   /* the 1x write-out is done */
    /* SCALE2X (me_mbox.h, psp/scale2x.h): the 2x picture of the frame just
     * written, into the host's 512-pitch buffer.  AFTER the write-out, so
-    * `out`, its checksum and every reader of them are untouched.  SHARP and
-    * CRISP write it through the ME's D-CACHE (SCALE2X_ME_CACHE): the kernels
-    * claim each line, write it and write it back.  reverse-AA writes uncached
-    * on purpose (its 5x5 cross wants the input rows in the 16 KiB D-cache).
-    * The `sync` below retires every writeback before the mailbox can say the
-    * render is done.  The GE samples the result as a texture.  scale2x_en
-    * names the kernel; an unknown code is ignored rather than guessed. */
+    * `out`, its checksum and every reader of them are untouched.  The buffer
+    * is written through the ME's D-CACHE (SCALE2X_ME_CACHE): the kernels
+    * claim each line, write it and write it back; the `sync` below retires
+    * every writeback before the mailbox can say the render is done.  The
+    * GE samples the result as a texture.  scale2x_en names the kernel; an
+    * unknown code is ignored rather than guessed. */
    if (d->scale2x_magic == ME_SCALE2X_MAGIC && d->scale2x_en &&
        d->scale2x_out && !(d->scale2x_out & 63u) &&
        !(d->scale2x_pitch & 31u) &&
        d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)
    {
+      u16 *dst = (u16 *)(d->scale2x_out & ~0x40000000u);
       switch (d->scale2x_en)
       {
       case ME_SCALE2X_SHARP:
          scale2x_sharp_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
-                              GBA_SCREEN_PITCH,
-                              (u16 *)(d->scale2x_out & ~0x40000000u),
-                              d->scale2x_pitch);
+                              GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
          break;
       case ME_SCALE2X_CRISP:
          crisp2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
-                        (u16 *)(d->scale2x_out & ~0x40000000u),
-                        d->scale2x_pitch);
+                        dst, d->scale2x_pitch);
          break;
       case ME_SCALE2X_RAA:
          reverse_aa2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
-                             GBA_SCREEN_PITCH,
-                             (u16 *)(d->scale2x_out | 0x40000000u),
-                             d->scale2x_pitch);
+                             GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
          break;
       }
 #ifdef __mips__
