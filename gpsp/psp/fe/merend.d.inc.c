@@ -410,6 +410,103 @@ static unsigned mer_2x_mode(void)
    }
 }
 
+/* What the FPS chip appends: "  ME snap/ppu/out/2x ms", or "". */
+static const char *mer_prof_text(void)
+{
+   return mer_prof_txt;
+}
+
+/* ONE RENDER, TIMED FROM THIS CPU (diagnostic).  Called after a render is
+ * posted, at most once every two seconds, and only while the FPS chip is on.
+ * The ME stamps its phase boundaries into the mailbox; this polls them (with
+ * a hard 100 ms ceiling, so it can never hang a frame) and turns the
+ * transitions into the four phase times.  The chip shows the last one; the
+ * ring keeps it for me_prof.csv. */
+static void mer_prof_sample(void)
+{
+   unsigned now = (unsigned)sceKernelGetSystemTimeLow();
+   unsigned seq, t0, t_mark;
+   unsigned snap = 0, ppu = 0, out = 0, x2 = 0, total = 0, seen = 0;
+
+   if (!g_pcfg.show_fps || !g_mer_desc)
+      return;
+   if (mer_prof_at && now - mer_prof_at < 2000000u)
+      return;
+   mer_prof_at = now ? now : 1u;      /* 0 means "never sampled" */
+
+   seq = me_host_cmd_seq();
+   t0 = t_mark = (unsigned)sceKernelGetSystemTimeLow();
+   for (;;)
+   {
+      unsigned p, ph;
+      now = (unsigned)sceKernelGetSystemTimeLow();
+      p = me_host_prof_phase();
+      ph = (p >> 4) == seq ? (p & 0xFu) : 0u;
+      if (ph > seen)
+      {
+         seen = ph;
+         if (ph >= 2 && !snap) { snap = now - t0;     t_mark = now; }
+         if (ph >= 3 && !ppu)  { ppu  = now - t_mark; t_mark = now; }
+         if (ph >= 4 && !out)  { out  = now - t_mark; t_mark = now; }
+         if (ph >= 5)         { x2 = now - t_mark; total = now - t0; break; }
+      }
+      if (me_host_idle())   /* done (or refused) without a phase 5 */
+      {
+         x2 = now - t_mark;
+         total = now - t0;
+         break;
+      }
+      if (now - t0 >= 100000u)
+         break;
+   }
+   snprintf(mer_prof_txt, sizeof(mer_prof_txt),
+            "  ME %u.%u/%u.%u/%u.%u/%u.%u", snap / 1000, (snap / 100) % 10,
+            ppu / 1000, (ppu / 100) % 10, out / 1000, (out / 100) % 10,
+            x2 / 1000, (x2 / 100) % 10);
+   {
+      struct mer_prof_rec *r = &mer_prof_log[mer_prof_wr];
+      r->mode      = (unsigned)vid_smooth();
+      r->drawn_fps = mer_prof_drawn;
+      r->snap_us   = snap;
+      r->ppu_us    = ppu;
+      r->out_us    = out;
+      r->x2_us     = x2;
+      r->total_us  = total;
+      mer_prof_wr = (mer_prof_wr + 1) & 63u;
+      if (mer_prof_n < 64)
+         mer_prof_n++;
+   }
+}
+
+/* Write the ring to me_prof.csv beside the EBOOT.  Cold and called only where
+ * play is not running (the engine's teardown): file I/O has no place in a
+ * frame.  The header goes in when the file is new. */
+__attribute__((section(".text.fe_cold2"), noinline))
+static void mer_prof_flush_csv(void)
+{
+   char path[256];
+   FILE *fp;
+   unsigned i, k;
+
+   if (!mer_prof_n)
+      return;
+   snprintf(path, sizeof(path), "%s/me_prof.csv", g_dir_base);
+   fp = fopen(path, "a");
+   if (!fp)
+      return;
+   if (ftell(fp) == 0)
+      fputs("mode,drawn_fps,snap_us,ppu_us,out_us,x2_us,total_us\n", fp);
+   k = mer_prof_n == 64 ? mer_prof_wr : 0;   /* the oldest record */
+   for (i = 0; i < mer_prof_n; i++)
+   {
+      const struct mer_prof_rec *r = &mer_prof_log[(k + i) & 63u];
+      fprintf(fp, "%u,%u,%u,%u,%u,%u,%u\n", r->mode, r->drawn_fps,
+              r->snap_us, r->ppu_us, r->out_us, r->x2_us, r->total_us);
+   }
+   fclose(fp);
+   mer_prof_n = mer_prof_wr = 0;
+}
+
 /* Loop-top presentation for Media Engine mode (ADR-0082). */
 /* @extract:begin ff:me_rend_present */
 /* @extract:begin lowlat:me_rend_present */
@@ -595,6 +692,9 @@ static void me_rend_frame(int emulated)
       me_rend_fill_desc(out);
       if (me_host_post_render((unsigned)ME_UNCACHED(g_mer_desc)) == 0)
       {
+         /* Diagnostic: once per two seconds, time this render's phases from
+          * this CPU (the ME has no usable clock).  Bounded at 100 ms. */
+         mer_prof_sample();
          /* 3. Hand the capture buffer over and resume: wait for the ME to
           * finish reading the live arrays before emulation is allowed to
           * write them again.  (The 98 KiB input shadows that skipped this

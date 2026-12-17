@@ -364,6 +364,17 @@ int me_host_idle(void)
    return g_mb && g_mb->done_seq == g_mb->cmd_seq;
 }
 
+/* Diagnostic phase marker (me_mbox.h prof_phase) and the seq it belongs to. */
+unsigned me_host_prof_phase(void)
+{
+   return g_mb ? g_mb->prof_phase : 0u;
+}
+
+unsigned me_host_cmd_seq(void)
+{
+   return g_mb ? g_mb->cmd_seq : 0u;
+}
+
 /* v2 (ME_CMD_RENDER): true once the ME has finished copying the live core
  * arrays for the posted render — emulation may then resume in parallel. */
 int me_host_input_done(void)

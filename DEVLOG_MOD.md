@@ -523,3 +523,38 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; `size frame_loop` и `pace_frame` перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 122 076 B (без изменений) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 1.6 — пофазный профайлер ME по часам основного CPU и me_prof.csv
+
+- `me_mbox.h`: в конец `me_mbox` добавлен `prof_phase` (`(seq << 4) | phase`,
+  1..5), ME пишет его НЕКЭШИРУЕМО; паддинг до 128 B держит вторую кэш-линию
+  ящика только за ним. `ME_MBOX_VERSION = 3` и `me_render_desc` (68 B) не
+  менялись. ME-таймеров нет (`0xBC600000` / `mfc0 $9` не используются).
+- `me_render_glue.cc`: маркеры на границах фаз (1 старт снимка, 2 конец
+  снимка перед `me_replay_lines`, 3 конец реплея, 4 конец 1x-записи, 5 конец
+  2x/sync).
+- `me_host.h/.c`: `me_host_prof_phase()` и `me_host_cmd_seq()` (0, если ME
+  выключен).
+- Frontend: раз в 2 с (и только при включённом FPS-чипе) после успешного
+  post основной CPU опрашивает маркеры (жёсткий таймаут 100 мс, чтобы
+  никогда не зависнуть) и меряет snap/ppu/out/2x через
+  `sceKernelGetSystemTimeLow()`; строка `  ME s/p/o/x ms` дописывается в
+  FPS-чип, последний drawn fps сохраняется для лога.
+- Записи копятся в кольце на 64; при teardown (не в игре) холодная
+  `mer_prof_flush_csv()` (`.text.fe_cold2`) дописывает их в
+  `<base_dir>/me_prof.csv` с заголовком
+  `mode,drawn_fps,snap_us,ppu_us,out_us,x2_us,total_us`.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (весь набор) | PASS |
+| `test_psp_runtime`, `test_sleep_holds`, `test_sleep_quiesce` | PASS |
+| `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `c03d42671da293f86b800df8f649fe217956ac524fb24adb5268ae84370ee47c` |
+| `gbadhoc_me.prx` | 164 518 B, SHA256 `837053780ff71e1c76bfe68a4f29ea104ab9c37a9035c1077901bfdd5aa4f922` |
+| `gpsp_adhoc.elf` | 7 592 636 B, md5 `5356dc34628d92430286ac6c95721b6d` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `size frame_loop` и `pace_frame` перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 113 884 B (было 11 122 076; −8 192 — рост образа, не страница пина) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

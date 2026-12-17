@@ -77,6 +77,7 @@ static void me_rend_teardown(const char *why)
    me_capture_mode = 0;                  /* core renders on the CPU again */
    me_capture_buf  = NULL;
    g_mer_pending = g_mer_ready = g_mer_last_presented = -1;
+   mer_prof_flush_csv();   /* the diagnostic ring, beside the EBOOT */
    fe_evt("me_rend off reason=%s frames=%u drops=%u", why,
           merend_tel.frames, merend_tel.drops);
 }

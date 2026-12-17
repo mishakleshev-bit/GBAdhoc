@@ -227,6 +227,17 @@ typedef struct me_mbox
                                        * the host never hangs on it; it reads
                                        * this at retire and falls back to the
                                        * main CPU.  0 = never (seq starts at 1) */
+   /* --- PHASE PROFILE (diagnostic) -------------------------------------- */
+   /* (seq << 4) | phase, 1..5, written UNCACHED by the ME at each boundary of
+    * me_render_run: 1 the snapshot starts, 2 it is done (input_seq is out),
+    * 3 me_replay_lines done, 4 the 1x write-out done, 5 the 2x pass done.
+    * The MAIN CPU times the transitions with sceKernelGetSystemTimeLow():
+    * the ME has no usable clock (COP0 $9 and 0xBC600000 do not tick there).
+    * The mailbox is one 64-byte line before this field; the padding keeps
+    * this second line the mailbox's alone, so an uncached marker write can
+    * never land beside another .bss object. */
+   volatile unsigned int prof_phase;
+   volatile unsigned int prof_pad[15]; /* to 128 bytes: two whole lines */
 } me_mbox;
 
 /* Uncached alias helper — valid for user main-RAM pointers on both cores. */
