@@ -73,6 +73,7 @@ static void me_rend_teardown(const char *why)
    /* No 2x picture can be believed after this: the stages keep their buffers
     * (a re-init reuses them), but nothing says they hold a frame. */
    g_mer_stage_2x_valid[0] = g_mer_stage_2x_valid[1] = 0;
+   g_mer_stage_1x_valid[0] = g_mer_stage_1x_valid[1] = 0;
    g_mer_full_copy = 1;   /* eDRAM mirror is now stale; rebuild it in full */
    me_capture_mode = 0;                  /* core renders on the CPU again */
    me_capture_buf  = NULL;
@@ -116,6 +117,9 @@ static int me_rend_presenting(const uint16_t **src, unsigned *pitch_px)
 {
    if (!g_me_rend || g_mer_ready < 0)
       return 0;
+   /* A stage drawn only at 2x has no 1x picture yet: make one, this once. */
+   if (!g_mer_stage_1x_valid[g_mer_ready])
+      mer_stage_1x_from_2x(g_mer_ready);
    *src      = g_mer_stage[g_mer_ready];
    /* The ME writes the stage UNCACHED, but every caller here (vhash,
     * screenshot, state thumbnail, wake overlay) reads it through this CPU's
@@ -200,6 +204,7 @@ static int me_rend_drop_vmem(void)
    g_mer_stage[0] = g_mer_stage[1] = NULL;
    g_mer_stage_2x[0] = g_mer_stage_2x[1] = NULL;
    g_mer_stage_2x_valid[0] = g_mer_stage_2x_valid[1] = 0;
+   g_mer_stage_1x_valid[0] = g_mer_stage_1x_valid[1] = 0;
 #ifdef REWIND
    g_mer_stage_own[0] = g_mer_stage_own[1] = NULL;
 #endif

@@ -18,6 +18,12 @@ static uint16_t *g_mer_stage[2];
 #define MER_STAGE2X_BYTES (MER_STAGE2X_PITCH * MER_STAGE2X_ROWS * 2)
 static uint16_t *g_mer_stage_2x[2];
 static int       g_mer_stage_2x_valid[2];
+/* 1 = stage i's 1x buffer holds that stage's picture.  A frame drawn only at
+ * 2x (the host asked for out = 0) leaves it 0; whatever needs the 1x picture
+ * again -- a menu, a screenshot, a look switched back -- rebuilds it from the
+ * 2x stage with mer_stage_1x_from_2x(). */
+static int       g_mer_stage_1x_valid[2];
+static void      mer_stage_1x_from_2x(int st);   /* defined below */
 /* me_rend_init carves 128 bytes for the desc (me_mbox.h): the appended
  * Scale2x fields must keep it inside. */
 typedef char mer_desc_fits[(sizeof(me_render_desc) <= 128) ? 1 : -1];

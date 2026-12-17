@@ -654,3 +654,50 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; перезаписан анкер `pace_frame` (0x0740 -> 0x07ac); аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 113 884 B (без изменений) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 1.9 — гибрид ME 1x + GE 2x для crisp, пропуск 1x-копии для sharp/RAA
+
+- `scale2x.h`: `crisp2x_val()` (общая SWAR-формула) и `crisp1x_rgb565()`:
+  crisp-цвет в 1x-строку; на ME запись кэшируемая (`cache 0x18/0x1b`, claim
+  только целых линий, flush всех затронутых — padding 8-й линии сохраняется),
+  нечётная ширина обрабатывается отдельным 16-битным хвостом.
+- `me_render_glue.cc`: `me_run_crisp1x()` (noinline) для `ME_SCALE2X_CRISP`:
+  гибридный проход вместо 1x-копии + 2x-ядра; 2x-буфер не трогается
+  (`scale2x_out` может быть 0). Для `SHARP`/`RAA` с `d->out == 0` (хост
+  просит кадр только в 2x) 1x-копия пропускается, `sum = 0`, сразу 2x-ядро.
+- Host (`merend.*`): `g_mer_stage_1x_valid[2]`; `fill_desc` отдаёт `out = 0`
+  для sharp/RAA на собственной стадии (не rewind-слот), для crisp передаёт
+  `en = CRISP`, `out = stage`, `scale2x_out = 0`. При `!1x_valid` холодный
+  `mer_stage_1x_from_2x()` (`.text.fe_cold2`, noinline) восстанавливает 1x из
+  2x — в `me_rend_presenting()` и в `me_rend_present()` перед 1x-показом.
+- `video_psp.c`: `sharp_draw()` обслуживает и `VID_SMOOTH_CRISP2X` (GE
+  nearest-2x в sharp-target + linear на экран; при 2x прямой nearest):
+  2x2-блоки crisp однородны, поэтому это в точности его 2x-картинка без
+  307 КБ записи в 2x-буфер. CPU-fallback crisp остаётся на `crisp2x_rgb565`.
+- `test_scale2x.c`: `crisp1x_rgb565` против `crisp2x_rgb565` в каждой
+  `(2x, 2y)`, проверка `out_sum` и нетронутого padding'а (1x1, 5x4, 17x7,
+  240x160, случайные палитры, ASan/UBSan).
+
+### psp-objdump (ME PRX, SP)
+
+| функция | размер | кадр | lw/sw от `$sp` в горячем цикле | jal в цикле | min/max |
+|---|---:|---:|---:|---:|---:|
+| `me_render_run` | 2 420 B | 80 B | 0 | 8-9 в общем цикле рендера (не пиксельные) | 0 |
+| `me_run_scale2x_sharp` | 1 392 B | 56 B | 0 | 0 | 0 |
+| `me_run_crisp2x` | 1 432 B | 96 B | 0 | 0 | 18 |
+| `me_run_crisp1x` | 964 B | 72 B | 0 | 0 | 12 |
+| `me_run_reverse_aa2x` | 8 152 B | 264 B | 0 | 0 | 171 |
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `test_scale2x` (+ crisp1x), `video_buffers` (весь набор) | PASS |
+| `test_psp_runtime`, `test_sleep_holds`, `test_sleep_quiesce` | PASS |
+| `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `c531b01f3f13cbba6abcd818a441720a40622eb02bc44b8f1c24524b7b131896` |
+| `gbadhoc_me.prx` | 172 502 B, SHA256 `3e11c58b59636709377b1c1d67542964c73b4e21e3a9737e2b8e3e57fccbe227` |
+| `gpsp_adhoc.elf` | 7 598 324 B, md5 `0dc04b66e1f14085aa9eca32d0a16a22` |
+| `layout.lock` | `release:ok`, без `--spend-page`; перезаписаны `size frame_loop` (22656 -> 22616) и `pace_frame` (0x07ac -> 0x08bc); аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 113 884 B (без изменений) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

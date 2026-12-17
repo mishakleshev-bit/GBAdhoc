@@ -167,6 +167,54 @@ static void ref_raa(const uint16_t *s, unsigned w, unsigned h, unsigned sp,
       d[(2 * h) * dp + x] = d[(2 * h - 1) * dp + x];
 }
 
+static unsigned rnd(void);
+
+/* crisp 1x is crisp 2x's top-left texel of every block: the hybrid writer
+ * must agree with the 2x kernel pixel for pixel, sum what it wrote, and leave
+ * the stride padding alone. */
+static void crisp1x_matches(void)
+{
+   unsigned w, h, sp, dp, x, y, i, n;
+   for (n = 0; n < 4; n++)
+   {
+      unsigned palette = n < 2 ? 3 + n * 2 : 0x10000, sum = 0, want = 0;
+      w = n == 0 ? 1 : n == 1 ? 5 : n == 2 ? 17 : 240;
+      h = n == 0 ? 1 : n == 1 ? 4 : n == 2 ? 7 : 160;
+      sp = w + (n & 1);
+      dp = (w + 5) & ~1u;   /* even: the pair stores are 32-bit */
+      {
+         uint16_t *s  = (uint16_t *)malloc(sp * h * sizeof(uint16_t));
+         uint16_t *d1 = (uint16_t *)malloc(dp * h * sizeof(uint16_t));
+         uint16_t *d2 = (uint16_t *)malloc(512u * (2 * h + 1) *
+                                           sizeof(uint16_t));
+         assert(s && d1 && d2);
+         for (i = 0; i < sp * h; i++)
+            s[i] = palette == 0x10000 ? (uint16_t)rnd()
+                                     : (uint16_t)(rnd() % palette);
+         for (i = 0; i < dp * h; i++)
+            d1[i] = CANARY;
+         crisp2x_rgb565(s, w, h, sp, d2, 512);
+         crisp1x_rgb565(s, w, h, sp, d1, dp, &sum);
+         for (y = 0; y < h; y++)
+         {
+            for (x = 0; x < w; x++)
+               assert(d1[y * dp + x] == d2[(2 * y) * 512 + 2 * x]);
+            for (x = 0; x + 1 < w; x += 2)
+               want += (unsigned)d2[(2 * y) * 512 + 2 * x] |
+                       ((unsigned)d2[(2 * y) * 512 + 2 * x + 2] << 16);
+            if (w & 1u)
+               want += d1[y * dp + w - 1];
+            for (x = w; x < dp; x++)
+               assert(d1[y * dp + x] == CANARY);
+         }
+         assert(sum == want);
+         free(s);
+         free(d1);
+         free(d2);
+      }
+   }
+}
+
 /* One picture through both, with canaries around the written region. */
 static void compare(s2x_fn kern, s2x_fn ref, const char *name, const uint16_t *s,
                     unsigned w, unsigned h, unsigned sp, unsigned dp)
@@ -347,6 +395,7 @@ int main(void)
 {
    sharp_corners();
    crisp_cases();
+   crisp1x_matches();
    guards();
    random_pictures();
    printf("test_scale2x: PASS\n");

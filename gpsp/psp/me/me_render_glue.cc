@@ -128,6 +128,16 @@ static __attribute__((noinline)) void me_run_reverse_aa2x(const u16 *src,
                        dst_pitch);
 }
 
+/* The hybrid crisp pass: the crisp 1x picture into `out`; the GE doubles it,
+ * so no 2x buffer is written at all. */
+static __attribute__((noinline)) void me_run_crisp1x(const u16 *src, u16 *dst,
+                                                     unsigned dst_pitch,
+                                                     unsigned *sum)
+{
+   crisp1x_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH, dst,
+                  dst_pitch, sum);
+}
+
 /* ME_CMD_RENDER entry (called from me_dispatch with the command's seq).
  * Returns an additive checksum of the output frame. */
 extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
@@ -137,8 +147,20 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    unsigned int sum = 0;
    unsigned int work, fresh;
 
+   int crisp = d->scale2x_magic == ME_SCALE2X_MAGIC &&
+               d->scale2x_en == ME_SCALE2X_CRISP;
+   /* A frame the host wants only at 2x: the 1x stage is not written (and may
+    * not even be named).  Same conditions the 2x block below re-checks. */
+   int want_2x_only = d->scale2x_magic == ME_SCALE2X_MAGIC &&
+                      (d->scale2x_en == ME_SCALE2X_SHARP ||
+                       d->scale2x_en == ME_SCALE2X_RAA) &&
+                      d->scale2x_out && !(d->scale2x_out & 63u) &&
+                      !(d->scale2x_pitch & 31u) &&
+                      d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1;
+
    me_inv((unsigned int)d, sizeof(*d));
-   if (!d->vram || !d->capture || !d->out || !d->out_pitch)
+   if (!d->vram || !d->capture || (!d->out && !want_2x_only) ||
+       (!d->out_pitch && !want_2x_only))
    {
       mb->input_seq = seq;           /* never leave the host waiting */
       return 0;
@@ -273,18 +295,39 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    me_replay_lines(cap, NULL, 1);
    mb->prof_phase = (seq << 4) | 3u;   /* the replay is done */
 
-   /* Pitched write-out: 240-pixel rows at out_pitch stride.
-    *
-    * On the ME the staging buffer is cached memory, so each row is written
-    * through the D-cache: the 7 whole 64-byte lines the 480-byte row covers
-    * are claimed first (Create Dirty Exclusive: allocated without a fetch
-    * from RAM, since every byte of them is overwritten), then copied, then
-    * written back and invalidated -- the 8th line too, but WITHOUT a claim:
-    * the row's last 32 bytes share it with 32 bytes of stride padding the
-    * next row does not own, and a claim would throw them away.  The sync
-    * below retires every writeback before the mailbox can say the render is
-    * done.  Unaligned (or non-MIPS) destinations keep the plain uncached
-    * loop. */
+   /* The 1x side.  Three shapes:
+    *  - no d->out: the host wants this frame only at 2x, so nothing to write
+    *    (the 2x kernel below reads me_out directly);
+    *  - crisp: the hybrid pass, crisp's own 1x row writer, so the 2x buffer
+    *    is never touched (the GE doubles the picture);
+    *  - otherwise the pitched copy of me_out, 240-pixel rows at out_pitch
+    *    stride.  On the ME that destination is cached memory: the 7 whole
+    *    64-byte lines of the 480-byte row are claimed first (Create Dirty
+    *    Exclusive: allocated without a fetch, since every byte is
+    *    overwritten), copied, then written back and invalidated -- the 8th
+    *    line too, but WITHOUT a claim: the row's last 32 bytes share it with
+    *    32 bytes of stride padding, and a claim would throw them away.  The
+    *    sync retires every writeback before the mailbox reports the render.
+    *    Unaligned (or non-MIPS) destinations keep the plain uncached loop. */
+   if (!d->out)
+   {
+      /* 2x only. */
+   }
+   else if (crisp)
+   {
+      unsigned int dst = d->out;
+#ifdef __mips__
+      if (!(d->out & 63u) && !(d->out_pitch & 31u))
+         dst &= ~0x40000000u;             /* cached: claim/flush inside */
+      else
+#endif
+         dst |= 0x40000000u;
+      me_run_crisp1x(me_out, (u16 *)dst, d->out_pitch, &sum);
+#ifdef __mips__
+      __asm__ volatile("sync" ::: "memory");
+#endif
+   }
+   else
    {
       const unsigned int *src = (const unsigned int *)me_out;
       unsigned int pitchb = d->out_pitch * 2;
@@ -334,7 +377,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
     * every writeback before the mailbox can say the render is done.  The
     * GE samples the result as a texture.  scale2x_en names the kernel; an
     * unknown code is ignored rather than guessed. */
-   if (d->scale2x_magic == ME_SCALE2X_MAGIC && d->scale2x_en &&
+   if (!crisp && d->scale2x_magic == ME_SCALE2X_MAGIC && d->scale2x_en &&
        d->scale2x_out && !(d->scale2x_out & 63u) &&
        !(d->scale2x_pitch & 31u) &&
        d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)

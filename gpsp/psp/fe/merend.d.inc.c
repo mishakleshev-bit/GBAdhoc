@@ -246,6 +246,7 @@ static int me_rend_init(void)
                                                  MER_STAGE2X_BYTES);
       }
    g_mer_stage_2x_valid[0] = g_mer_stage_2x_valid[1] = 0;
+   g_mer_stage_1x_valid[0] = g_mer_stage_1x_valid[1] = 0;
    /* The work area is the ME's from here on (see g_mer_work).  This CPU has
     * not written it, but its cache may still hold lines for the range from
     * whoever had the memory before -- heap blocks certainly, the pool
@@ -367,21 +368,63 @@ static void me_rend_fill_desc(int out)
    g_mer_desc->color_magic = ME_COLOR_MAGIC;
    g_mer_desc->color_mode  = video_color_mode;
    g_mer_desc->color_lut   = (unsigned)video_color_lut;
-   /* SCALE2X (me_mbox.h): the ME draws the 2x picture of this frame beside
-    * the 1x one when the look asks for it, the scale gives it room, and this
-    * stage has a 2x buffer.  The stage may be a rewind slot (the engine draws
-    * straight into the rewind's windows while it records) -- the 2x is then
-    * made from that same frame, and the rewind's OWN replay/show paths still
-    * present 1x.  `scale2x_en` names the kernel and the per-stage flag keeps
-    * that code, so a look changed between post and present falls back to 1x
-    * instead of showing another kernel's picture. */
+   /* SCALE2X (me_mbox.h): three shapes, one desc.
+    *
+    *  - crisp: the HYBRID.  The ME writes crisp's 1x picture into the stage
+    *    and the GE doubles it (sharp_draw serves it), so no 2x buffer is
+    *    named at all -- scale2x_out is 0.
+    *  - sharp / reverse-AA on the engine's own stage: 2x only.  The 1x copy
+    *    was an uncached write-out nobody reads (presentation draws the 2x
+    *    stage), so `out = 0` says "skip it"; the 1x is rebuilt on demand
+    *    (mer_stage_1x_from_2x) if a menu or a look change needs it.
+    *  - anything else, a rewind slot included: write the 1x stage, and the
+    *    2x beside it when the look and the buffer allow.
+    *
+    * `scale2x_en` names the kernel and the per-stage flag keeps that code, so
+    * a look changed between post and present falls back to 1x instead of
+    * showing another kernel's picture. */
    {
-      unsigned mode = g_mer_stage_2x[out] ? mer_2x_mode() : ME_SCALE2X_OFF;
+      unsigned mode = mer_2x_mode();
+      int own = 1;
+#ifdef REWIND
+      own = g_mer_stage[out] == g_mer_stage_own[out];
+#endif
       g_mer_desc->scale2x_magic = ME_SCALE2X_MAGIC;
-      g_mer_desc->scale2x_en    = mode;
-      g_mer_desc->scale2x_out   = mode ? (unsigned)g_mer_stage_2x[out] : 0u;
-      g_mer_desc->scale2x_pitch = MER_STAGE2X_PITCH;
-      g_mer_stage_2x_valid[out] = (int)mode;
+      if (mode == ME_SCALE2X_CRISP)
+      {
+         g_mer_desc->scale2x_en    = ME_SCALE2X_CRISP;
+         g_mer_desc->scale2x_out   = 0u;
+         g_mer_desc->scale2x_pitch = 0u;
+         g_mer_stage_2x_valid[out] = 0;
+         g_mer_desc->out = (unsigned)g_mer_stage[out];
+         g_mer_stage_1x_valid[out] = 1;
+      }
+      else if (mode && g_mer_stage_2x[out])
+      {
+         g_mer_desc->scale2x_en    = mode;
+         g_mer_desc->scale2x_out   = (unsigned)g_mer_stage_2x[out];
+         g_mer_desc->scale2x_pitch = MER_STAGE2X_PITCH;
+         g_mer_stage_2x_valid[out] = (int)mode;
+         if (own)
+         {
+            g_mer_desc->out = 0u;   /* 2x only: no 1x write-out */
+            g_mer_stage_1x_valid[out] = 0;
+         }
+         else
+         {
+            g_mer_desc->out = (unsigned)g_mer_stage[out];
+            g_mer_stage_1x_valid[out] = 1;
+         }
+      }
+      else
+      {
+         g_mer_desc->scale2x_en    = ME_SCALE2X_OFF;
+         g_mer_desc->scale2x_out   = 0u;
+         g_mer_desc->scale2x_pitch = 0u;
+         g_mer_stage_2x_valid[out] = 0;
+         g_mer_desc->out = (unsigned)g_mer_stage[out];
+         g_mer_stage_1x_valid[out] = 1;
+      }
    }
    g_mer_stage_mode[out] = video_color_mode;
    g_mer_stage_cap[out]  = (unsigned)g_mer_cur;
@@ -485,6 +528,30 @@ static void mer_prof_sample(void)
    }
 }
 
+/* THE 1x PICTURE OF A 2x-ONLY STAGE, rebuilt on this CPU.  For the menu, a
+ * screenshot, the save-state thumbnail, the vhash oracle, or a look switched
+ * back to 1x before a new frame landed.  The 2x stage is the ME's: drop this
+ * CPU's stale lines of it first, then take the top-left texel of every 2x2
+ * block (a lossy but honest 1x of a picture the ME drew) and write the stage
+ * back for the GE.  Cold, noinline: it never runs in an ordinary frame. */
+__attribute__((section(".text.fe_cold2"), noinline))
+static void mer_stage_1x_from_2x(int st)
+{
+   const uint16_t *s2 = g_mer_stage_2x[st];
+   uint16_t *d1 = g_mer_stage[st];
+   unsigned x, y;
+
+   if (!s2 || !d1 || !g_mer_stage_2x_valid[st])
+      return;
+   sceKernelDcacheInvalidateRange((void *)s2,
+                                  MER_STAGE2X_ROWS * MER_STAGE2X_PITCH * 2);
+   for (y = 0; y < 160; y++)
+      for (x = 0; x < 240; x++)
+         d1[y * MER_STAGE_PITCH + x] = s2[(2 * y) * ME_SCALE2X_PITCH + 2 * x];
+   sceKernelDcacheWritebackRange(d1, MER_STAGE_PITCH * 161 * 2);
+   g_mer_stage_1x_valid[st] = 1;
+}
+
 /* Write the ring to me_prof.csv beside the EBOOT.  Cold and called only where
  * play is not running (the engine's teardown): file I/O has no place in a
  * frame.  The header goes in when the file is new. */
@@ -533,10 +600,15 @@ static __attribute__((noinline)) void me_rend_present(void)
    }
    {
       unsigned mode = mer_2x_mode();
+      /* Back to a 1x look after 2x-only frames: the stage has no 1x picture
+       * until it is rebuilt from the 2x one. */
+      if (!mode && !g_mer_stage_1x_valid[g_mer_ready])
+         mer_stage_1x_from_2x(g_mer_ready);
       if (g_mer_stage_2x[g_mer_ready] && mode &&
           g_mer_stage_2x_valid[g_mer_ready] == (int)mode)
          vid_draw_prestaged_2x(g_mer_stage_2x[g_mer_ready], 240, 160,
-                               g_mer_stage[g_mer_ready]);
+                               g_mer_stage_1x_valid[g_mer_ready]
+                                  ? g_mer_stage[g_mer_ready] : NULL);
       else
          vid_draw_prestaged(g_mer_stage[g_mer_ready], 240, 160);
    }

@@ -2684,7 +2684,13 @@ static int sharp_draw(const uint16_t *tex, unsigned w, const vid_geo *g)
    int last = g->sy0 + g->sh;     /* one past the last source row drawn */
    uint16_t *rt;
 
-   if (g_filter != VID_FILTER_SHARP || g_scale == VID_SCALE_INT2)
+   /* Sharp bilinear, and crisp's hybrid half: crisp's 2x stage is a copy of
+    * its 1x picture in uniform 2x2 blocks, so nearest-doubling the 1x stage
+    * into the target and scaling that linear is exactly its 2x picture --
+    * without the ME writing 307 KB of 2x buffer.  At 2x the direct nearest
+    * draw below IS the doubled picture, cropped. */
+   if ((g_filter != VID_FILTER_SHARP && g_filter != VID_SMOOTH_CRISP2X) ||
+       g_scale == VID_SCALE_INT2)
       return 0;
    if (sharp_factors(w, g, &kx, &ky) != 1)
       return 0;

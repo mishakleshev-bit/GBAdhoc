@@ -68,6 +68,7 @@ static void *g_mer_work, *g_mer_cap[2], *g_mer_stage[2], *g_mer_desc,
 static int g_mer_vmem, g_me_rend, g_mer_heap_pending_drain;
 static int g_mer_ready, g_mer_pending, g_mer_last_presented;
 static int g_mer_stage_2x_valid[2];
+static int g_mer_stage_1x_valid[2];
 static int unlock_calls;
 static int g_pwr_had_host, g_pwr_slept, ring_r, ring_w, blank_calls;
 #include <string.h>

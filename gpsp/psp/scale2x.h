@@ -283,16 +283,17 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
  * at 7 for 5 bits, 15 for 6).  Fields are 5-6-5, not colours, so the kernel
  * is the same in either pixel order.
  * ---------------------------------------------------------------------- */
-S2X_HOT_INLINE uint32_t crisp2x_px(uint16_t e, uint16_t b, uint16_t d,
+/* The crisp colour of one source pixel: E plus a quarter of its Laplacian,
+ * per 5-6-5 field.  The one formula the 2x and the 1x writers share. */
+S2X_HOT_INLINE unsigned crisp2x_val(uint16_t e, uint16_t b, uint16_t d,
                                     uint16_t f, uint16_t h)
 {
    uint32_t rb_sum;
    int g_sum, eb, eg, er, vb, vg, vr;
-   unsigned s;
 
    /* Flat neighbourhood: nothing to unpack. */
    if (((b ^ e) | (d ^ e) | (f ^ e) | (h ^ e)) == 0)
-      return (uint32_t)e | ((uint32_t)e << 16);
+      return e;
    /* SWAR: the 5-bit fields (B low, R high) sum without carrying into each
     * other (4 * 31 = 124 fits 7 bits), the 6-bit G field in place. */
    rb_sum = (uint32_t)(b & 0xF81Fu) + (uint32_t)(d & 0xF81Fu) +
@@ -305,8 +306,80 @@ S2X_HOT_INLINE uint32_t crisp2x_px(uint16_t e, uint16_t b, uint16_t d,
    vb = s2x_clamp(eb + ((4 * eb - (int)(rb_sum & 0x7Fu)) >> 4), 0, 31);
    vg = s2x_clamp(eg + ((4 * eg - g_sum) >> 4), 0, 63);
    vr = s2x_clamp(er + ((4 * er - (int)(rb_sum >> 11)) >> 4), 0, 31);
-   s  = (unsigned)vb | ((unsigned)vg << 5) | ((unsigned)vr << 11);
+   return (unsigned)vb | ((unsigned)vg << 5) | ((unsigned)vr << 11);
+}
+
+S2X_HOT_INLINE uint32_t crisp2x_px(uint16_t e, uint16_t b, uint16_t d,
+                                   uint16_t f, uint16_t h)
+{
+   unsigned s = crisp2x_val(e, b, d, f, h);
    return (uint32_t)s | ((uint32_t)s << 16);
+}
+
+/* CRISP 1x, the hybrid writer: the same crisp colour, at the picture's own
+ * size, into a 1x row.  The GE then doubles it nearest and scales it to the
+ * screen exactly as sharp bilinear does -- the ME never touches the 2x
+ * buffer, because crisp's 2x2 blocks are all one colour anyway.
+ *
+ * The destination may be the uncached alias (the 0x40000000 bit) or cached
+ * main RAM; cached rows are claimed and written back like the 1x write-out
+ * in me_render_glue.cc, with the same rule for the row's last, partial cache
+ * line: claim only the whole lines, flush every line touched, so the stride
+ * padding past the row survives. */
+SCALE2X_ATTR static inline void crisp1x_rgb565(const uint16_t *src,
+                                               unsigned src_w,
+                                               unsigned src_h,
+                                               unsigned src_pitch_px,
+                                               uint16_t *dst,
+                                               unsigned dst_pitch_px,
+                                               unsigned *out_sum)
+{
+   unsigned x, y;
+
+   if (!src || !dst || !src_w || !src_h || !src_pitch_px ||
+       dst_pitch_px < src_w || (dst_pitch_px & 1))
+      return;
+
+   for (y = 0; y < src_h; y++)
+   {
+      const uint16_t *rb = src + (y ? y - 1 : 0) * src_pitch_px;
+      const uint16_t *re = src + y * src_pitch_px;
+      const uint16_t *rh = src + (y + 1 < src_h ? y + 1 : y) * src_pitch_px;
+      uint16_t *o = dst + y * dst_pitch_px;
+      uint32_t *o32 = (uint32_t *)o;
+      unsigned row_bytes = src_w * 2u;
+#ifdef SCALE2X_ME_CACHE
+      int cached = !((unsigned)dst & 0x40000000u) && !((unsigned)o & 63u) &&
+                   !(dst_pitch_px & 31u);
+      if (cached)
+         s2x_claim_row(o, row_bytes & ~63u);   /* whole lines only */
+#endif
+
+      /* Pairs: the row is written as 32-bit words, like the 1x write-out. */
+      for (x = 0; x + 1 < src_w; x += 2)
+      {
+         unsigned xm = x ? x - 1 : 0, xp = x + 1;
+         unsigned x2 = x + 1, x2m = x, x2p = x + 2 < src_w ? x + 2 : x2;
+         unsigned s0 = crisp2x_val(re[x], rb[x], re[xm], re[xp], rh[x]);
+         unsigned s1 = crisp2x_val(re[x2], rb[x2], re[x2m], re[x2p], rh[x2]);
+         uint32_t word = s0 | (s1 << 16);
+         o32[x >> 1] = word;
+         if (out_sum)
+            *out_sum += word;
+      }
+      if (src_w & 1u)
+      {
+         x = src_w - 1;
+         o[x] = (uint16_t)crisp2x_val(re[x], rb[x], re[x ? x - 1 : 0], re[x],
+                                     rh[x]);
+         if (out_sum)
+            *out_sum += o[x];
+      }
+#ifdef SCALE2X_ME_CACHE
+      if (cached)
+         s2x_flush_row(o, row_bytes);
+#endif
+   }
 }
 
 SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
@@ -526,13 +599,17 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
                                                     unsigned dst_pitch_px)
 {
    unsigned x, y;
+#ifndef SCALE2X_ME_CACHE
    uint32_t row1[SCALE2X_ROW1];
    int small;
+#endif
 
    if (!src || !dst || !src_w || !src_h || !src_pitch_px ||
        dst_pitch_px < 2 * src_w + 1 || (dst_pitch_px & 1))
       return;
+#ifndef SCALE2X_ME_CACHE
    small = src_w <= SCALE2X_ROW1;
+#endif
 
    for (y = 0; y < src_h; y++)
    {
