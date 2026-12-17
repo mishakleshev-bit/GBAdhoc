@@ -170,18 +170,6 @@ static struct fe_merend_tel
    unsigned rend_n, rend_us, rend_max;          /* ME render duration samples */
    unsigned wb_pages, wb_n;                     /* dirty VRAM pages written back */
 } merend_tel;
-/* PER-PHASE ME TIMES (me_mbox.h prof_*): raw ME clock ticks (COP0 Count at
- * the CPU/PLL rate), summed over a one-second window and shown in the FPS
- * chip as milliseconds -- mer_prof_take converts with the running clock.
- * `txt` is what the chip appends; empty until a window has completed (or
- * after a teardown). */
-static struct
-{
-   unsigned n;                                 /* renders in this window      */
-   unsigned snap, ppu, out, x2;                 /* their phase sums, us       */
-   unsigned t0;                                /* window start, us           */
-   char     txt[48];
-} mer_prof;
 /* ME RENDER DURATION -- the number the whole low-latency question turns on.
  * The "~10 ms render" quoted in comments here was never measured. Uncapped
  * smooth FF reaching 120+ fps implies <=8.3 ms, and that is a LOWER bound on

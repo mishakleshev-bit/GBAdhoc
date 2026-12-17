@@ -383,12 +383,6 @@ static void me_rend_fill_desc(int out)
       g_mer_desc->scale2x_pitch = MER_STAGE2X_PITCH;
       g_mer_stage_2x_valid[out] = (int)mode;
    }
-   /* The profile fields are the engine's to write; zero them so a module that
-    * does not is read as 0, not as the previous render's times. */
-   g_mer_desc->prof_snap_us = 0u;
-   g_mer_desc->prof_ppu_us  = 0u;
-   g_mer_desc->prof_out_us  = 0u;
-   g_mer_desc->prof_2x_us   = 0u;
    g_mer_stage_mode[out] = video_color_mode;
    g_mer_stage_cap[out]  = (unsigned)g_mer_cur;
    sceKernelDcacheWritebackRange(g_mer_desc, sizeof(*g_mer_desc));
@@ -414,57 +408,6 @@ static unsigned mer_2x_mode(void)
    case VID_SMOOTH_REVERSE_AA: return ME_SCALE2X_RAA;
    default:                   return ME_SCALE2X_SHARP;
    }
-}
-
-/* FOLD THE LAST RENDER'S PHASE PROFILE INTO THE ONE-SECOND WINDOW.
- *
- * The desc's prof_* fields are written by the ME through the UNCACHED alias,
- * while this CPU last touched the desc cached (fill_desc, then a writeback):
- * its copy of that line is stale, so read it through the alias too.  Called
- * when a render retires -- pending becomes ready -- the only moment the
- * fields describe a complete render. */
-static void mer_prof_take(void)
-{
-   const volatile me_render_desc *du =
-      (const volatile me_render_desc *)((unsigned)g_mer_desc | 0x40000000u);
-   unsigned now = (unsigned)sceKernelGetSystemTimeLow();
-
-   if (!mer_prof.n)
-      mer_prof.t0 = now;
-   mer_prof.n++;
-   mer_prof.snap += du->prof_snap_us;
-   mer_prof.ppu  += du->prof_ppu_us;
-   mer_prof.out  += du->prof_out_us;
-   mer_prof.x2   += du->prof_2x_us;
-   if (now - mer_prof.t0 < 1000000u)
-      return;
-   {
-      unsigned n = mer_prof.n;
-      unsigned mhz = (unsigned)scePowerGetCpuClockFrequency();
-      unsigned a, b, c, d;
-      if (!mhz)
-         mhz = 333;                    /* the PSP's own rate */
-      /* Ticks are CPU/PLL cycles and MHz is cycles per microsecond, so
-       * ticks / MHz is microseconds.  Asked every window: the clock can
-       * change at runtime (Settings > CPU clock). */
-      a = (mer_prof.snap / n) / mhz;
-      b = (mer_prof.ppu / n) / mhz;
-      c = (mer_prof.out / n) / mhz;
-      d = (mer_prof.x2 / n) / mhz;
-      /* Milliseconds with one decimal: us / 1000 and (us / 100) % 10. */
-      snprintf(mer_prof.txt, sizeof(mer_prof.txt),
-               "  ME %u.%u/%u.%u/%u.%u/%u.%u ms", a / 1000, (a / 100) % 10,
-               b / 1000, (b / 100) % 10, c / 1000, (c / 100) % 10,
-               d / 1000, (d / 100) % 10);
-   }
-   mer_prof.n = mer_prof.snap = mer_prof.ppu = mer_prof.out = mer_prof.x2 = 0;
-   mer_prof.t0 = now;
-}
-
-/* What the FPS chip appends: "  ME snap/ppu/out/2x ms", or "". */
-static const char *mer_prof_text(void)
-{
-   return mer_prof.txt;
 }
 
 /* Loop-top presentation for Media Engine mode (ADR-0082). */
@@ -536,7 +479,6 @@ static __attribute__((noinline)) void me_rend_retire_if_idle(void)
 #endif
    g_mer_ready   = g_mer_pending;
    mer_note_sum();
-   mer_prof_take();
    g_mer_pending = -1;
    g_mer_miss    = 0;
    g_fps_drawn++;
@@ -608,7 +550,6 @@ static void me_rend_frame(int emulated)
 #endif
          g_mer_ready   = g_mer_pending;
          mer_note_sum(); /* @lab */ LAB_FFP(lab_ffpace_me_retire(g_mer_post_us, (unsigned)sceKernelGetSystemTimeLow() - t0);)
-         mer_prof_take();
          g_mer_pending = -1;
          g_mer_miss    = 0;
          g_fps_drawn++;             /* a complete rendered frame landed */

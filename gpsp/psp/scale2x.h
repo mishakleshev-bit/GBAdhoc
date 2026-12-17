@@ -19,10 +19,13 @@
  * than 256 falls back to interleaved direct writes.
  *
  * SCALE2X_ME_CACHE (the Media Engine only, set by me_render_glue.cc) replaces
- * that with cached rows: each output row is claimed dirty-exclusive
- * (cache 0x18), written in place, and written back line by line
- * (cache 0x1b), so the ME never pays an uncached read-modify-write and the
- * mailbox is published only after the flushes (the glue's `sync`).
+ * that for SHARP and CRISP with cached rows: each output row is claimed
+ * dirty-exclusive (cache 0x18), written in place, and written back line by
+ * line (cache 0x1b), so the ME never pays an uncached read-modify-write and
+ * the mailbox is published only after the flushes (the glue's `sync`).
+ * reverse-AA keeps the row1 order even there: its 5x5 cross wants five
+ * input rows resident in the ME's 16 KiB D-cache, and claiming a 2x row
+ * pair would evict them.
  *
  * SCALE2X_ATTR lets the includer place the kernels: video_psp.c pins them into
  * its cold tail (so the CPU fallback's code does not crowd the frontend pins),
@@ -425,17 +428,13 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
                                                     unsigned dst_pitch_px)
 {
    unsigned x, y;
-#ifndef SCALE2X_ME_CACHE
    uint32_t row1[SCALE2X_ROW1];
    int small;
-#endif
 
    if (!src || !dst || !src_w || !src_h || !src_pitch_px ||
        dst_pitch_px < 2 * src_w + 1 || (dst_pitch_px & 1))
       return;
-#ifndef SCALE2X_ME_CACHE
    small = src_w <= SCALE2X_ROW1;
-#endif
 
    for (y = 0; y < src_h; y++)
    {
@@ -445,14 +444,7 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
       uint16_t *r0 = dst + (2 * y) * dst_pitch_px;
       uint16_t *r1 = dst + (2 * y + 1) * dst_pitch_px;
       uint32_t *o0 = (uint32_t *)r0;
-#ifdef SCALE2X_ME_CACHE
-      uint32_t *o1w = (uint32_t *)r1;
-      unsigned row_bytes = (2 * src_w + 1) * sizeof(uint16_t);
-      s2x_claim_row(r0, row_bytes);
-      s2x_claim_row(r1, row_bytes);
-#else
       uint32_t *o1w = small ? row1 : (uint32_t *)r1;
-#endif
       uint16_t e1_last = 0, e3_last = 0;
 
       for (x = 0; x < src_w; x++)
@@ -502,14 +494,11 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
          e3_last = e3;
       }
       r0[2 * src_w] = e1_last;
-#ifndef SCALE2X_ME_CACHE
       if (small)
          for (x = 0; x < src_w; x++)
             ((uint32_t *)r1)[x] = row1[x];
-#endif
       r1[2 * src_w] = e3_last;
 
-#ifndef SCALE2X_ME_CACHE
       if (y + 1 == src_h)
       {
          uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
@@ -528,21 +517,6 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
             edge[2 * src_w] = ((uint16_t *)lastr)[2 * src_w];
          }
       }
-#else
-      if (y + 1 == src_h)
-      {
-         uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
-         uint32_t *eo = (uint32_t *)edge, *l1 = (uint32_t *)r1;
-         s2x_claim_row(edge, row_bytes);
-         for (x = 0; x < src_w; x++)
-            eo[x] = l1[x];
-         edge[2 * src_w] = r1[2 * src_w];
-      }
-      s2x_flush_row(r0, row_bytes);
-      s2x_flush_row(r1, row_bytes);
-      if (y + 1 == src_h)
-         s2x_flush_row((uint16_t *)dst + (2 * src_h) * dst_pitch_px, row_bytes);
-#endif
    }
 }
 

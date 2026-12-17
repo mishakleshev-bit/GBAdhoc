@@ -490,3 +490,36 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 `22e0dbed2f80c452e69095d308419692ae3b52d1125557b469a156851bd3d2e0`,
 `gbadhoc_me.prx` 164 294 B SHA256
 `7b61d5da2696078b369efef701cf0df454f5de6497963d737aa7ca76c4cdb7fa`.
+
+## Шаг 1.5 — снят профайлер ME, кэшируемая 1x-запись, reverse-AA снова некэшируемый
+
+- Удалён диагностический профайлер Шагов 1.4/1.4b: 4 поля `prof_*` из
+  `me_render_desc` (снова 68 B), `me_clock` и замеры фаз в
+  `me_render_glue.cc`, `mer_prof` / `mer_prof_take()` / `mer_prof_text()` и
+  дописывание `ME ... ms` в FPS-чип, заглушки в тестах. На PSP Street COP0
+  `$9` и `0xBC600000` на ME не тикают.
+- 1x-запись `d->out` на ME идёт через кэш: при `out`, выровненном на 64 B, и
+  `out_pitch`, кратном 32 px, каждая 480-байтовая строка сначала захватывает
+  7 полных 64-байтных линий (`cache 0x18`), копируется, затем сбрасываются
+  все 8 линий (`cache 0x1b`); 8-я линия не захватывается, чтобы не потерять
+  32 байта padding'а 480..511. После цикла — `sync`. Невыровненный путь и
+  сборки без `__mips__` остаются некэшируемыми.
+- `reverse_aa2x_rgb565` больше не использует `SCALE2X_ME_CACHE`: крест 5x5
+  хочет держать 5 входных строк в 16 KiB D-cache ME, поэтому ядро всегда
+  пишет через некэшируемый `row1[256]` (ранний выход в `raa_ch` сохранён).
+  `scale2x_sharp_rgb565` и `crisp2x_rgb565` остаются кэшируемыми; в glue
+  RAA получает некэшируемый указатель, sharp/crisp — кэшируемый.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (весь набор) | PASS |
+| `test_psp_runtime`, `test_sleep_holds`, `test_sleep_quiesce` | PASS |
+| `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `58d8269d86e7533c44dfeae322f1a250f47853ac8f8192387be356853fb8eeda` — побайтово как в Шаге 1.3: суммарный эффект правок главного ELF нулевой (профайлер добавлен и снят, RAA в CPU-пути препроцессится одинаково); реальные изменения шага живут в ME PRX |
+| `gbadhoc_me.prx` | 164 374 B, SHA256 `7c16fa2e9c0e3b04e336def43b64d0579d8e6432a67e45d277d79b7c3a65778c` |
+| `gpsp_adhoc.elf` | 7 588 476 B, md5 `8b5b638f033dba8d12f0550ada1cdbbd` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `size frame_loop` и `pace_frame` перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 122 076 B (без изменений) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

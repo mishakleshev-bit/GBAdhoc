@@ -24,9 +24,12 @@ extern "C" {
                               * me_capture_frame (video.h), GBA_SCREEN_PITCH */
 }
 #include "me_mbox.h"
-/* The 2x buffer is written CACHED on the engine (scale2x.h SCALE2X_ME_CACHE):
- * each output row is claimed, written and written back line by line, instead
- * of paying uncached read-modify-write through the bus. */
+/* SHARP and CRISP write their 2x rows CACHED on the engine (scale2x.h
+ * SCALE2X_ME_CACHE): each output row is claimed, written and written back
+ * line by line, instead of paying uncached read-modify-write through the bus.
+ * reverse-AA is deliberately NOT cached: its 5x5 cross wants five input rows
+ * resident in the ME's 16 KiB D-cache, and claiming a 2x row pair would evict
+ * them. */
 #ifdef __mips__
 #define SCALE2X_ME_CACHE
 #endif
@@ -35,21 +38,6 @@ extern "C" {
 /* Must match gba_memory.h -- the ME does not include it. */
 #define VRAM_DIRTY_SHIFT 10
 #define VRAM_DIRTY_PAGES ((1024 * 96) >> VRAM_DIRTY_SHIFT)
-
-/* The ME's clock, in CPU ticks: Allegrex COP0 Count ($9), which counts at
- * the CPU/PLL clock (the host converts to microseconds with the running
- * clock).  0xBC600000 reads 0 from the Media Engine on real hardware, so it
- * is not used.  The desktop module twin has no such register and reads 0. */
-#ifdef __mips__
-static inline unsigned int me_clock(void)
-{
-   unsigned int v;
-   __asm__ volatile("mfc0 %0, $9" : "=r"(v));
-   return v;
-}
-#else
-static inline unsigned int me_clock(void) { return 0; }
-#endif
 
 /* THE WORK AREA (me_mbox.h): the VRAM mirror, the OBJ lists and the frame the
  * renderer draws into are the host's memory, named in every render desc.  The
@@ -120,7 +108,6 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    const me_capture_frame *cap;
    unsigned int sum = 0;
    unsigned int work, fresh;
-   unsigned int t0, t_snap = 0, t_ppu = 0, t_out = 0, t_2x = 0;
 
    me_inv((unsigned int)d, sizeof(*d));
    if (!d->vram || !d->capture || !d->out || !d->out_pitch)
@@ -149,7 +136,6 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    fresh = (work != me_work_seen || d->work_gen != me_work_gen_seen);
 
    /* ---- phase 1: snapshot the live core arrays ------------------------- */
-   t0 = me_clock();
    /* VRAM: copy only the pages the host marked dirty.
     *
     * A consecutive-frame compare measured 0.1-0.5 of 96 pages changing per
@@ -208,7 +194,6 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
       video_color_palette(palette_ram_converted);
    }
    mb->input_seq = seq;              /* host may resume emulation NOW */
-   t_snap = me_clock() - t0;
 
    /* The capture and the log are read where they lie, in phase 2: drop any
     * stale line of them first.  After input_seq, off the host's wait: the
@@ -254,78 +239,99 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    /* The shared loop (video.cc): per-line registers and, with
     * ME_AFFINE_LINES, the per-line affine reference.  The desktop models
     * (ME_CAP_VALIDATE, ME_TIMING_SIM) run this same function. */
-   t0 = me_clock();
    me_replay_lines(cap, NULL, 1);
-   t_ppu = me_clock() - t0;
 
-   /* Pitched, uncached write-out: 240-pixel rows at out_pitch stride. */
-   t0 = me_clock();
+   /* Pitched write-out: 240-pixel rows at out_pitch stride.
+    *
+    * On the ME the staging buffer is cached memory, so each row is written
+    * through the D-cache: the 7 whole 64-byte lines the 480-byte row covers
+    * are claimed first (Create Dirty Exclusive: allocated without a fetch
+    * from RAM, since every byte of them is overwritten), then copied, then
+    * written back and invalidated -- the 8th line too, but WITHOUT a claim:
+    * the row's last 32 bytes share it with 32 bytes of stride padding the
+    * next row does not own, and a claim would throw them away.  The sync
+    * below retires every writeback before the mailbox can say the render is
+    * done.  Unaligned (or non-MIPS) destinations keep the plain uncached
+    * loop. */
    {
       const unsigned int *src = (const unsigned int *)me_out;
-      unsigned int dst   = d->out | 0x40000000u;
       unsigned int pitchb = d->out_pitch * 2;
       int row;
-      for (row = 0; row < 160; row++)
+#ifdef __mips__
+      if (!(d->out & 63u) && !(d->out_pitch & 31u))
       {
-         unsigned int *o = (unsigned int *)(dst + (unsigned)row * pitchb);
-         unsigned int w;
-         for (w = 0; w < (GBA_SCREEN_PITCH * 2u) / 4u; w++)
+         unsigned int dst = d->out & ~0x40000000u;
+         for (row = 0; row < 160; row++)
          {
-            o[w] = src[w];
-            sum += src[w];
+            unsigned int *o = (unsigned int *)(dst + (unsigned)row * pitchb);
+            unsigned int w;
+            s2x_claim_row(o, GBA_SCREEN_PITCH * 2u - 32u);   /* 7 lines */
+            for (w = 0; w < (GBA_SCREEN_PITCH * 2u) / 4u; w++)
+            {
+               o[w] = src[w];
+               sum += src[w];
+            }
+            s2x_flush_row(o, GBA_SCREEN_PITCH * 2u + 32u);    /* 8 lines */
+            src += (GBA_SCREEN_PITCH * 2u) / 4u;
          }
-         src += (GBA_SCREEN_PITCH * 2u) / 4u;
+         __asm__ volatile("sync" ::: "memory");
+      }
+      else
+#endif
+      {
+         unsigned int dst = d->out | 0x40000000u;
+         for (row = 0; row < 160; row++)
+         {
+            unsigned int *o = (unsigned int *)(dst + (unsigned)row * pitchb);
+            unsigned int w;
+            for (w = 0; w < (GBA_SCREEN_PITCH * 2u) / 4u; w++)
+            {
+               o[w] = src[w];
+               sum += src[w];
+            }
+            src += (GBA_SCREEN_PITCH * 2u) / 4u;
+         }
       }
    }
-   t_out = me_clock() - t0;
    /* SCALE2X (me_mbox.h, psp/scale2x.h): the 2x picture of the frame just
     * written, into the host's 512-pitch buffer.  AFTER the write-out, so
-    * `out`, its checksum and every reader of them are untouched.  The buffer
-    * is written through the ME's D-CACHE (SCALE2X_ME_CACHE): the kernels
-    * claim each line, write it and write it back; the `sync` below retires
-    * every writeback before the mailbox can say the render is done.  The
-    * GE samples the result as a texture.  scale2x_en names the kernel; an
-    * unknown code is ignored rather than guessed. */
+    * `out`, its checksum and every reader of them are untouched.  SHARP and
+    * CRISP write it through the ME's D-CACHE (SCALE2X_ME_CACHE): the kernels
+    * claim each line, write it and write it back.  reverse-AA writes uncached
+    * on purpose (its 5x5 cross wants the input rows in the 16 KiB D-cache).
+    * The `sync` below retires every writeback before the mailbox can say the
+    * render is done.  The GE samples the result as a texture.  scale2x_en
+    * names the kernel; an unknown code is ignored rather than guessed. */
    if (d->scale2x_magic == ME_SCALE2X_MAGIC && d->scale2x_en &&
        d->scale2x_out && !(d->scale2x_out & 63u) &&
        !(d->scale2x_pitch & 31u) &&
        d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)
    {
-      u16 *dst = (u16 *)(d->scale2x_out & ~0x40000000u);
-      t0 = me_clock();
       switch (d->scale2x_en)
       {
       case ME_SCALE2X_SHARP:
          scale2x_sharp_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
-                              GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+                              GBA_SCREEN_PITCH,
+                              (u16 *)(d->scale2x_out & ~0x40000000u),
+                              d->scale2x_pitch);
          break;
       case ME_SCALE2X_CRISP:
-         crisp2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
-                        GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+         crisp2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
+                        (u16 *)(d->scale2x_out & ~0x40000000u),
+                        d->scale2x_pitch);
          break;
       case ME_SCALE2X_RAA:
          reverse_aa2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
-                            GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+                             GBA_SCREEN_PITCH,
+                             (u16 *)(d->scale2x_out | 0x40000000u),
+                             d->scale2x_pitch);
          break;
       }
-      t_2x = me_clock() - t0;
 #ifdef __mips__
-      /* Every writeback the kernels started is in RAM before the host can
-       * read the picture (and before done_seq publishes this render). */
+      /* Every writeback is in RAM before the host can read the picture (and
+       * before done_seq publishes this render). */
       __asm__ volatile("sync" ::: "memory");
 #endif
-   }
-   /* The phase profile, for the host's FPS chip: written LAST, through the
-    * uncached alias, so it never disturbs a phase's own measurement and the
-    * module's cached line of the desc stays clean (never written back over
-    * these stores).  Uncached accesses are ordered, so they reach RAM before
-    * the dispatcher's done_seq. */
-   {
-      me_render_desc *du = (me_render_desc *)((unsigned int)d | 0x40000000u);
-      du->prof_snap_us = t_snap;
-      du->prof_ppu_us  = t_ppu;
-      du->prof_out_us  = t_out;
-      du->prof_2x_us   = t_2x;
    }
    return sum;
 }
