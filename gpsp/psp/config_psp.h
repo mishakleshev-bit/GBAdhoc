@@ -550,6 +550,16 @@ typedef struct
     * follows it; the cell and the low-battery warning always use the
     * percentage.  Appended. */
    int  batt_disp;
+   /* SIDE BATTERY (Settings > Display, CONFIG.INI `batt_osd`): the in-game
+    * battery in the side bar, 0 = Off, 1 = Top-Left, 2 = Top-Right,
+    * 3 = Bottom-Left, 4 = Bottom-Right.  Drawn only when the picture leaves
+    * a bar at least 32 px wide (Fit, 1x).  Appended. */
+   int  batt_osd;
+   /* BACKLIGHT BRIGHTNESS (Settings > Display, CONFIG.INI `brightness`):
+    * 0 = System (the XMB's own level, untouched), 1..100 = the manual level
+    * applied through the ME kernel module.  Walks PCFG_BRIGHT_STEPS values
+    * (pcfg_bright_step).  Appended. */
+   int  brightness;
 } psp_config;
 
 /* Bounds for `net_session_fps` (ADR-0033), in hundredths of a frame/second.
@@ -601,6 +611,10 @@ enum { PCFG_FF_1_5X, PCFG_FF_2X, PCFG_FF_3X, PCFG_FF_UNLIMITED, PCFG_FF_SMOOTH,
 int pcfg_ff_mode(void);
 void pcfg_ff_set_mode(int mode);
 const char *pcfg_ff_name(void); /* shared by settings and OSD */
+/* The backlight scale Settings walks: 0 (System), then 1..100 with fine
+ * steps at the bottom (where the panel goes dark) and coarse ones above
+ * (17 values, config_psp.c).  dir < 0 is backwards; it wraps. */
+int pcfg_bright_step(int v, int dir);
 
 /* Reads a decimal frame rate ("40", "40.5", "40.00") from `ini` as hundredths,
  * clamped to PCFG_SESSION_FPS_MIN..MAX.  Returns `def` when the key is absent

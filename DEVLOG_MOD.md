@@ -906,3 +906,88 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал анкеры `size frame_loop` 22484→22344, `pace_frame` 0x0450→0x0480, `netpacket_iface` 0x1f38→0x1f48; аппаратный A/B — за рамками задачи |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 2.2 — фикс ночного фильтра, батарея Both/EMA, боковой индикатор, аппаратная яркость
+
+### Ночной фильтр
+
+- `night_tint_pass()`: `sceGuBlendFunc(GU_ADD, GU_ZERO, GU_FIX, 0, col)`
+  заменён на `(GU_ADD, GU_FIX, GU_FIX, 0x00000000u, col)`. В GE фактор 0
+  (GU_ZERO) в слоте источника означает GU_DST_COLOR, поэтому прежняя
+  формула была Dst + Dst*col и выжигала экран в белый; теперь строго
+  `0 + Dst * col`.
+
+### Батарея в шапке меню
+
+- `batt_poll()`: EMA напряжения `(mv*7 + new + 4)/8`; при `!plugged`
+  процент может только снижаться от предыдущего замера (`have_pct`),
+  при зарядке ограничение сбрасывается. Fallback на firmware-процент
+  сохранён.
+- `ui_batt_read(pct, mv, plugged)` (ui_psp.h/.c): общее чтение для шапки и
+  бокового OSD; `mv` = 0 без датчика.
+- `batt_text()` один для шапки и ширины; `ov_battery_w()` считает полную
+  ширину (текст + иконка + зазор + молния). `ov_cluster_text()` ставит
+  бейдж левее `max(room_w, batt_w)`, поэтому `"75% 3.90V"` в режиме Both
+  больше не выталкивается за строку.
+
+### Боковой индикатор батареи
+
+- `config_psp.h/.c`: `batt_osd` (0 Off, 1 Top-Left, 2 Top-Right,
+  3 Bottom-Left, 4 Bottom-Right; ключ `batt_osd`), строка
+  `Side battery` в Display рядом с `Battery display`.
+- `batt_osd.h` (новый, чистый C): мини-шрифт 5x7 только для
+  `0-9 . % V` (глиф 5 px + 1 px зазор, точка 2 px + 1), ширина строки
+  (`"75%"` 17, `"100%"` 23, `"3.90V"` 26), геометрия с полями >= 4 px по
+  горизонтали и 8 px по вертикали, монотонный разряд.
+- `video_psp.c`: `vid_side_bar_px(w, h)` — ширина боковой полосы для
+  текущего масштаба; 0 вне 1x/Fit (Stretch и 2x полос не оставляют).
+- `osd_psp.c`: холодный `osd_side_batt()` (`.text.fe_cold2.osdbatt`,
+  `noinline`) рисует одну или две центрированные строки по `batt_disp`,
+  с полупрозрачной тёмной подложкой, серым текстом, зелёным при зарядке
+  и красным при `pct <= 15 && !plugged`. Только в игре и только когда
+  полоса >= 32 px; `osd_draw()` просыпается и от одного `batt_osd`.
+
+### Аппаратная яркость подсветки
+
+- `config_psp.h/.c`: `brightness` (0..100, ключ `brightness`), шкала из
+  17 значений `0,1,2,3,4,5,7,10,15,22,30,40,52,64,76,88,100`
+  (`pcfg_bright_step`), строка `Brightness` в Display с живым применением.
+- `me_mbox.h`: в конец `me_mbox` добавлены `bright_req`, `bright_seq`,
+  `bright_ack`, `bright_orig`; `ME_MBOX_VERSION` остался 3, экспортов нет.
+- `me/main.c`: `module_start` читает `sceDisplayGetBrightness` (fallback
+  44), пишет `bright_orig`, запускает kernel-поток `me_bright_thread`
+  (стек 2 КБ, приоритет 0x30, опрос 50 мс). Поток применяет жёстко
+  клампленный 1..100 через `sceDisplaySetBrightness(lv, 0)` или
+  возвращает исходный уровень при 0; после resume (`me_sysevent`) ручной
+  уровень переприменяется. `module_stop` останавливает и удаляет поток и
+  восстанавливает исходную яркость.
+- `me/Makefile`: `LIBS = -lpspdisplay_driver -lpspkernel`
+  (`sceDisplayGet/SetBrightness` найдены `psp-nm` в
+  `libpspdisplay_driver.a` закреплённого образа pspdev).
+- `me_host.h/.c`: `me_host_set_brightness()` обновляет mailbox
+  (`bright_req`, `bright_seq`), а до загрузки ME копит
+  `g_pending_bright` и применяет его сразу в `me_host_init()`.
+- `fe/boot.inc.c`: после загрузки конфига `me_host_set_brightness(
+  g_pcfg.brightness)`.
+
+### Тесты
+
+- `test_display_profiles.c`: ширина мини-шрифта, геометрия во всех
+  четырёх углах для полос 36/120 px, отказ при 20 px, монотонный разряд,
+  шкала яркости (17 шагов, перенос в обе стороны).
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_scale2x`, `test_display_profiles`) | PASS |
+| `ctl_map` (вкл. `test_ctl_chips`) | PASS |
+| `sleep_power` (вкл. `test_psp_runtime`) | PASS |
+| `ff` (вкл. `run_ff_tests`, `test_lowlat_policy`) | PASS |
+| `fe_readme` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `eff4cc310da63c980714facd006fac921ffc75486c3cd2dd47953f87447423a0` |
+| `gbadhoc_me.prx` | 163 154 B, SHA256 `4b1ef1d715f42e268ec7528c6dde97193675aa5e79a025f5fa34ddd88a7a59d7` |
+| `gpsp_adhoc.elf` | 7 595 160 B, md5 `3cb87b5f72429f4a270a2e0042634d7a` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал анкеры `pace_frame` 0x0480→0x0488 и `netpacket_iface` 0x1f48→0x0020 (переход через границу 8 KiB-страницы); `size frame_loop` не менялся |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

@@ -91,6 +91,11 @@ int  me_host_render_refused(void);
  * free memory the ME has been writing.  Never called from the frame loop. */
 int  me_host_sync(unsigned timeout_us);
 
+/* Backlight: 0 = System (the XMB's level), 1..100 = manual (the ME PRX
+ * applies it; clamped there too).  Stored and applied at the next
+ * me_host_init() when the ME is not loaded yet.  Never blocks. */
+void me_host_set_brightness(int level);
+
 /* Watchdog: call once per frame while using the ME.  Returns 0 while
  * healthy; nonzero once the ME has missed its deadline enough times that
  * the caller must fall back to the main-CPU path for the session.  Emits

@@ -26,6 +26,7 @@
  */
 #include <pspsdk.h>
 #include <pspkernel.h>
+#include <pspdisplay_kernel.h>   /* sceDisplayGet/SetBrightness */
 #include <pspsysreg.h>
 #include <pspsysevent.h>
 #include <string.h>
@@ -336,6 +337,94 @@ static int me_boot(volatile me_mbox *mb)
    return 0;
 }
 
+/* ---- BACKLIGHT BRIGHTNESS (Step 2.2) ------------------------------------
+ *
+ * The panel's PWM level is a kernel call (pspdisplay_kernel.h), so it lives
+ * in this PRX, not the EBOOT: the host states a wish in the mailbox and a
+ * small kernel thread applies it.  Level 0 means System -- give the XMB's
+ * level back -- and 1..100 is a manual level, clamped in the kernel so no
+ * request can ever pass 0 and black the screen out blind.
+ *
+ * The original XMB level is read once at module start and restored at stop;
+ * after a wake the manual level is re-applied, because the firmware's resume
+ * path touches the display. */
+static volatile me_mbox *g_bright_mb;
+static SceUID g_bright_th = -1;
+static volatile int g_bright_stop;
+static volatile int g_bright_reapply;
+static int g_bright_orig = 44;      /* a sane PSP level if the query fails */
+static int g_bright_applied = -1;
+
+static void me_bright_set(int lv)
+{
+   if (lv <= 0)
+      lv = g_bright_orig;          /* System: the XMB's own level */
+   if (lv < 1)
+      lv = 1;
+   if (lv > 100)
+      lv = 100;
+   sceDisplaySetBrightness(lv, 0);
+   g_bright_applied = lv;
+}
+
+static int me_bright_thread(SceSize args, void *argp)
+{
+   (void)args;
+   (void)argp;
+   while (!g_bright_stop)
+   {
+      unsigned seq = g_bright_mb->bright_seq;
+      if (seq != g_bright_mb->bright_ack)
+      {
+         me_bright_set((int)g_bright_mb->bright_req);
+         g_bright_mb->bright_ack = seq;
+      }
+      else if (g_bright_reapply)
+      {
+         g_bright_reapply = 0;
+         if (g_bright_mb->bright_req)
+            me_bright_set((int)g_bright_mb->bright_req);
+      }
+      sceKernelDelayThread(50000);   /* 50 ms: a menu step, not a blink */
+   }
+   return 0;
+}
+
+static void me_bright_start(volatile me_mbox *mb)
+{
+   int orig = 0, unk = 0;
+   g_bright_mb = mb;
+   sceDisplayGetBrightness(&orig, &unk);
+   if (orig < 1 || orig > 100)
+      orig = 44;
+   g_bright_orig = orig;
+   mb->bright_orig = orig;
+   mb->bright_ack  = mb->bright_seq;   /* only NEW requests apply */
+   g_bright_th = sceKernelCreateThread("me_bright", me_bright_thread,
+                                      0x30, 0x800, 0, NULL);
+   if (g_bright_th >= 0 && sceKernelStartThread(g_bright_th, 0, NULL) < 0)
+   {
+      sceKernelDeleteThread(g_bright_th);
+      g_bright_th = -1;
+   }
+}
+
+static void me_bright_stop(void)
+{
+   if (g_bright_th >= 0)
+   {
+      g_bright_stop = 1;
+      sceKernelWaitThreadEnd(g_bright_th, NULL);  /* <= one 50 ms poll */
+      sceKernelDeleteThread(g_bright_th);
+      g_bright_th = -1;
+   }
+   /* Only put the XMB's level back if a request changed it. */
+   if (g_bright_applied >= 0 && g_bright_applied != g_bright_orig)
+      sceDisplaySetBrightness(g_bright_orig, 0);
+   g_bright_applied = -1;
+   g_bright_mb = NULL;
+}
+
 /* ---- SLEEP / WAKE ------------------------------------------------------
  *
  * MECHANISM CREDIT: mcidclan (m-c/d), MIT-licensed --
@@ -406,6 +495,7 @@ static int me_sysevent(int ev_id, char *ev_name, void *param, int *result)
    else if (ev_id == SE_EV_RESUME && last_id != SE_EV_RESUME)
    {
       me_unpark();
+      g_bright_reapply = 1;   /* the firmware touched the display */
       last_id = SE_EV_RESUME;
    }
    return 0;
@@ -494,12 +584,16 @@ int module_start(SceSize args, void *argp)
          return (int)(0xDE000000u | (unsigned)(-1 - seh));
       }
    }
-   return me_boot(mb);
+   if (me_boot(mb) != 0)
+      return -1;
+   me_bright_start(mb);
+   return 0;
 }
 
 int module_stop(SceSize args, void *argp)
 {
    (void)args; (void)argp;
+   me_bright_stop();
    me_sysevent_remove();
    /* Hold the ME in reset on the way out — the dispatcher dies with it. */
    sceSysregMeResetEnable();

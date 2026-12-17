@@ -150,6 +150,29 @@ int me_host_handed_back(void)
    return g_me_handed_back;
 }
 
+/* Backlight (me_host.h).  The ME PRX owns the panel; this only states the
+ * wish in the mailbox.  -1 = nothing asked yet.  Kept across a shutdown so
+ * the next init re-applies the player's level. */
+static int g_pending_bright = -1;
+
+static void me_bright_post(void)
+{
+   if (!g_mb || g_pending_bright < 0)
+      return;
+   g_mb->bright_req = (unsigned)g_pending_bright;
+   g_mb->bright_seq = g_mb->bright_seq + 1;
+}
+
+void me_host_set_brightness(int level)
+{
+   if (level < 0)
+      level = 0;
+   if (level > 100)
+      level = 100;
+   g_pending_bright = level;
+   me_bright_post();
+}
+
 int me_host_retain(unsigned timeout_us)
 {
    unsigned t0;
@@ -195,6 +218,7 @@ static int me_host_take_up(void)
          g_me_last_beat = g_mb->heartbeat;
          g_me_beat_stale = 0;
          fe_evt("me_init state=up retained=1 beat=%u", g_me_last_beat);
+         me_bright_post();
          return 0;
       }
    }
@@ -284,6 +308,7 @@ handshake:
          g_me_last_beat = mb->heartbeat;
          g_me_beat_stale = 0;
          fe_evt("me_init state=up beat=%u", mb->heartbeat);
+         me_bright_post();
          return 0;
       }
       sceKernelDelayThread(5000);

@@ -698,6 +698,20 @@ static void dest_geo(unsigned w, unsigned h, vid_geo *g)
    g->oy = (VID_SCR_H - g->dh) / 2;
 }
 
+int vid_side_bar_px(unsigned w, unsigned h)
+{
+   vid_geo g;
+   /* Only the modes that leave real side bars: 1x and Fit.  Stretch fills
+    * the screen and 2x is drawn as a 480-wide picture (or cropped), where the
+    * side OSD has no bar of its own to live in. */
+   if (g_scale != VID_SCALE_1X && g_scale != VID_SCALE_FIT)
+      return 0;
+   if (!w || !h)
+      return 0;
+   dest_geo(w, h, &g);
+   return g.ox;
+}
+
 /* GU filter for the game picture: 2x is nearest whatever the setting says.
  * The Scale2x family is a downscale at Fit/Stretch, so its 1x fallback (no
  * 2x stage, the CPU path without a target, the menu snapshot) is linear
@@ -2020,11 +2034,12 @@ NIGHT_ATTR static void night_tint_pass(void)
    VID_GU_TARGET();
    sceGuDisable(GU_TEXTURE_2D);
    sceGuEnable(GU_BLEND);
-   /* Dst * Src, with Src as the fixed colour: the GE has no "destination
-    * colour" factor (its factor 0 is the source colour in either slot), so
-    * the source term is zero and the destination one is GU_FIX = our tint.
+   /* Dst * Src, with Src as the fixed colour.  Factor 0 is the GE's
+    * SOURCE colour whatever slot it is named in, so GU_ZERO (which is not
+    * the zero factor here) once made this Dst + Dst*col and burned the
+    * screen white.  GU_FIX in both slots is explicit: 0 + Dst * col.
     * Alpha is irrelevant on the 5650 display. */
-   sceGuBlendFunc(GU_ADD, GU_ZERO, GU_FIX, 0, col);
+   sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, 0x00000000u, col);
    v = (cvtx_t *)sceGuGetMemory(2 * sizeof(cvtx_t));
    v[0].color = v[1].color = 0xFFFFFFFFu;
    v[0].x = 0;  v[0].y = 0;          v[0].z = 0;

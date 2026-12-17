@@ -5,6 +5,9 @@
 
 #include "osd_psp.h"
 #include "video_psp.h"
+#include "config_psp.h"
+#include "ui_psp.h"       /* ui_batt_read: the battery the header shows */
+#include "batt_osd.h"     /* the 5x7 mini font and the side-bar geometry */
 #include "font_8x16.h"
 #include "ui_pak.h"
 
@@ -143,6 +146,102 @@ void osd_toast_drop(void)
    toast_timer = TOAST_FRAMES;
 }
 
+/* ---- the side battery --------------------------------------------------
+ *
+ * In the black side bars of Fit (36 px) and 1x (120 px): the 8x16 UI face is
+ * wider than a Fit bar, so a 5x7 mini font (batt_osd.h) carries the text.
+ * Never over the game picture: the geometry comes from video_psp.c, and
+ * nothing is drawn when the bar is under 32 px (Stretch, 2x). */
+#define BATT_OSD_GRAY  0xB5B6   /* RGB565(180,180,180) */
+#define BATT_OSD_GREEN 0x7EB1   /* soft green, charging  */
+#define BATT_OSD_RED   0xEAE8   /* the OSD's warning red */
+#define BATT_OSD_LOW   15      /* the percentage the header warns at */
+
+static void batt_mini_draw(int x, int y, const char *s, uint16_t col)
+{
+   int row, w;
+   for (; *s; s++)
+   {
+      const unsigned char *r = batt_mini_rows(*s, &w);
+      if (!r)                              /* not in the font: a gap */
+      {
+         x += 6;
+         continue;
+      }
+      for (row = 0; row < BATT_MINI_H; row++)
+      {
+         unsigned bits = r[row];
+         int c = 0;
+         while (c < w)
+         {
+            int run = 0;
+            while (c + run < w && (bits & (1u << (4 - (c + run)))))
+               run++;
+            if (run)
+            {
+               vid_rect(x + c, y + row, run, 1, col, 255);
+               c += run;
+            }
+            else
+               c++;
+         }
+      }
+      x += w + 1;
+   }
+}
+
+__attribute__((section(".text.fe_cold2.osdbatt"), noinline))
+static void osd_side_batt(void)
+{
+   char l1[20], l2[20];
+   const char *b = NULL;
+   int pct, mv, plugged, w, h, bar, bw, bh, x, y, col;
+   int corner = g_pcfg.batt_osd;
+
+   if (!corner)
+      return;
+   if (!ui_batt_read(&pct, &mv, &plugged))
+      return;
+   if (g_pcfg.console == FE_CONSOLE_GBA)
+   {
+      w = 240; h = 160;
+   }
+   else
+   {
+      w = 160; h = 144;
+   }
+   bar = vid_side_bar_px((unsigned)w, (unsigned)h);
+   if (bar < 32)
+      return;
+   if (g_pcfg.batt_disp == 1 && mv > 0)
+      snprintf(l1, sizeof(l1), "%d.%02dV", mv / 1000, (mv % 1000) / 10);
+   else if (g_pcfg.batt_disp == 2 && mv > 0)
+   {
+      snprintf(l1, sizeof(l1), "%d%%", pct);
+      snprintf(l2, sizeof(l2), "%d.%02dV", mv / 1000, (mv % 1000) / 10);
+      b = l2;
+   }
+   else
+      snprintf(l1, sizeof(l1), "%d%%", pct);
+   bw = batt_mini_w(l1);
+   if (b && batt_mini_w(b) > bw)
+      bw = batt_mini_w(b);
+   bh = b ? BATT_MINI_H * 2 + 2 : BATT_MINI_H;
+   x = batt_osd_x(bar, bw);
+   if (!x)                                  /* cannot fit with its margins */
+      return;
+   y = batt_osd_y(VID_SCR_H, bh, corner);
+   if (corner == 2 || corner == 4)           /* right-hand bar */
+      x += VID_SCR_W - bar;
+   vid_rect(x - 2, y - 2, bw + 4, bh + 4, 0x0000, 130);
+   col = !plugged && pct <= BATT_OSD_LOW ? BATT_OSD_RED
+       : plugged ? BATT_OSD_GREEN : BATT_OSD_GRAY;
+   batt_mini_draw(x + (bw - batt_mini_w(l1)) / 2, y, l1, (uint16_t)col);
+   if (b)
+      batt_mini_draw(x + (bw - batt_mini_w(b)) / 2, y + BATT_MINI_H + 2, b,
+                     (uint16_t)col);
+}
+
 __attribute__((section(".text.fe_cold"), noinline))
 static void osd_draw_body(int list)
 {
@@ -204,6 +303,9 @@ static void osd_draw_body(int list)
       vid_text(16, py, chip_wait_txt, COL_TEXT);
    }
 
+   if (!list)
+      osd_side_batt();
+
    vid_overlay_end();
 }
 
@@ -216,7 +318,7 @@ static void osd_draw_body(int list)
 void osd_draw(void)
 {
    int any = toast_count || chip_session_txt[0] || chip_ff_txt[0] ||
-             chip_fps_txt[0] || chip_wait_txt;
+             chip_fps_txt[0] || chip_wait_txt || g_pcfg.batt_osd;
    if (!any)
       return;
    osd_draw_body(0);

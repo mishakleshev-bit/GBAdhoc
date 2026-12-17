@@ -162,6 +162,10 @@ void vid_set_mode(int scale, int filter);
 /* The two GE rows directly (Settings). */
 void vid_set_look(int scale, int smooth, int fx);
 int  vid_scale_mode(void);
+/* Width of the left side bar (the right one is the same) for a w x h
+ * picture at the current scale: 0 when it fills the screen.  Used by the
+ * in-game side OSD. */
+int  vid_side_bar_px(unsigned w, unsigned h);
 int  vid_filter(void);           /* legacy join of the two rows */
 int  vid_smooth(void);
 int  vid_fx(void);

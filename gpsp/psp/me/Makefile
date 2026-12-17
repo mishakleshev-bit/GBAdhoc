@@ -40,7 +40,9 @@ USE_KERNEL_LIBS = 1
 LDFLAGS = -nostartfiles
 # sceSysregMe* stubs live in libpspkernel.a itself (verified with psp-nm;
 # same single-library link as the DaedalusX64 reference).
-LIBS = -lpspkernel
+# sceDisplayGet/SetBrightness (Step 2.2) are in libpspdisplay_driver.a,
+# checked with psp-nm in the pinned pspdev image.
+LIBS = -lpspdisplay_driver -lpspkernel
 
 # ME_CATCH=1: diagnostic CPU-exception screen (catcher.c).  Appended LAST so
 # every existing object keeps its address; without it the PRX is unchanged.

@@ -7,6 +7,7 @@
 #include <string.h>
 #include "../psp/config_psp.h"
 #include "../psp/video_psp.h"
+#include "../psp/batt_osd.h"
 #include "fe_util.h"
 
 static unsigned reads, writes;
@@ -304,7 +305,53 @@ int main(void)
    puts("PASS battery curve: calibration points, clamps, monotonic, "
         "charger shift and 99 % ceiling");
 
-   /* 8. No config path: nothing persists, nothing crashes. */
+   /* 8. Side battery: the mini font's widths, the bar geometry (text and
+    *    its margins strictly inside), and the monotonic discharge. */
+   {
+      static const char *const t[] = { "75%", "100%", "3.90V" };
+      static const int bars[] = { 36, 120 };
+      int i, j, c;
+      assert(batt_mini_w("75%") == 17);
+      assert(batt_mini_w("100%") == 23);
+      assert(batt_mini_w("3.90V") == 26);
+      assert(batt_mini_w("") == 0);
+      for (c = 1; c <= 4; c++)
+         for (j = 0; j < 2; j++)
+            for (i = 0; i < 3; i++)
+            {
+               int tw = batt_mini_w(t[i]);
+               int bh = 7, x = batt_osd_x(bars[j], tw);
+               int y = batt_osd_y(272, bh, c);
+               assert(x >= 4 && x + tw <= bars[j] - 4);
+               assert(y >= 6 && y + bh <= 272 - 6);
+            }
+      assert(batt_osd_x(20, 17) == 0);       /* no room: not drawn */
+      assert(batt_osd_y(272, 16, 1) == 8);
+      assert(batt_osd_y(272, 16, 4) == 272 - 8 - 16);
+      /* Discharge may only fall; the charger lifts the ceiling. */
+      assert(batt_mono_pct(40, 50, 1, 0) == 40);
+      assert(batt_mono_pct(60, 50, 1, 0) == 50);
+      assert(batt_mono_pct(60, 50, 1, 1) == 60);
+      assert(batt_mono_pct(60, 50, 0, 0) == 60);
+   }
+   puts("PASS side battery: 5x7 widths, in-bar geometry, monotonic discharge");
+
+   /* 9. The backlight scale: 17 values, wrapping both ways, 0 = System. */
+   {
+      int v = 0, n = 0;
+      do
+      {
+         v = pcfg_bright_step(v, 1);
+         n++;
+      } while (v != 0 && n < 100);
+      assert(n == 17);
+      assert(pcfg_bright_step(0, -1) == 100);
+      assert(pcfg_bright_step(100, 1) == 0);
+      assert(pcfg_bright_step(6, 1) == 7);    /* nearest step first */
+   }
+   puts("PASS brightness scale: 17 steps, wraps both ways");
+
+   /* 10. No config path: nothing persists, nothing crashes. */
    pcfg_load("");
    assert(pcfg_display_save() == -1);
 

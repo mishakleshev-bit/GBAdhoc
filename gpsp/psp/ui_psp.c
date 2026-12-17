@@ -33,6 +33,8 @@
 #include "stb_image.h"
 #include "osd_psp.h"
 #include "config_psp.h"
+#include "batt_osd.h"     /* the side battery's mini font and geometry */
+#include "me_host.h"      /* me_host_set_brightness (the ME kernel module) */
 #include "rom_paths.h"
 #include "state_slots.h"
 #include "sidecar_dirs.h"     /* saves/ and states/ (4.6.0-beta.4) */
@@ -1511,7 +1513,8 @@ static void ov_backdrop(int scrim)
  * the header is then the one 3.5.0 drew, room and all.  A wrong number is
  * worse than none. */
 static struct { unsigned t_us; int have, pct, plugged;
-                int mv, have_mv; } g_batt;
+                int mv, have_mv;
+                int have_pct; } g_batt;
 #ifdef GPSP_PERF_RIG
 /* Harness `ui_batt`: -1 real (default), -2 none, else percent + 1000 if on
  * power -- PPSSPP always reports a full battery. */
@@ -1551,19 +1554,39 @@ static void batt_poll(void)
       if (mv >= 2500 && mv <= 4500)
       {
          int charging = scePowerIsBatteryCharging();
-         /* EMA over four samples: the voltage dips under load, and the
+         /* EMA over eight samples: the voltage dips under load, and the
           * percentage must not flicker with it. */
-         g_batt.mv = g_batt.have_mv ? (g_batt.mv * 3 + mv + 2) / 4 : mv;
+         g_batt.mv = g_batt.have_mv ? (g_batt.mv * 7 + mv + 4) / 8 : mv;
          g_batt.have_mv = 1;
-         g_batt.pct = batt_volt_to_pct(g_batt.mv, g_batt.plugged, charging);
+         pct = batt_volt_to_pct(g_batt.mv, g_batt.plugged, charging);
          g_batt.have = scePowerIsBatteryExist() > 0;
-         return;
+      }
+      else
+      {
+         g_batt.have_mv = 0;
+         pct = scePowerGetBatteryLifePercent();
+         g_batt.have = scePowerIsBatteryExist() > 0 && pct >= 0 && pct <= 100;
       }
    }
-   g_batt.have_mv = 0;
-   pct = scePowerGetBatteryLifePercent();
-   g_batt.have = scePowerIsBatteryExist() > 0 && pct >= 0 && pct <= 100;
+   if (g_batt.have)
+      pct = batt_mono_pct(pct, g_batt.pct, g_batt.have_pct,
+                          g_batt.plugged);
    g_batt.pct = pct;
+   /* A reading while unplugged becomes the ceiling for the next ones; the
+    * charger resets it. */
+   g_batt.have_pct = g_batt.have && !g_batt.plugged;
+}
+
+int ui_batt_read(int *pct, int *mv, int *plugged)
+{
+   batt_poll();
+   if (pct)
+      *pct = g_batt.pct;
+   if (mv)
+      *mv = g_batt.have_mv ? g_batt.mv : 0;
+   if (plugged)
+      *plugged = g_batt.plugged;
+   return g_batt.have;
 }
 
 #define BATT_LOW      15                /* percent: the cell and number warn */
@@ -1573,6 +1596,35 @@ static void batt_poll(void)
 #define BATT_ROOM_Y   44                /* the room on line 2: clear of the
                                          * save-state preview's top edge (62) */
 #define BATT_BOLT_W   7                 /* bolt + its gap, left of the cell */
+
+/* The header's battery text, by Settings > Battery display.  The voltage
+ * forms fall back to the percentage when there is no sensor. */
+static void batt_text(char *txt, size_t n)
+{
+   if (g_pcfg.batt_disp == 1 && g_batt.have_mv)
+      snprintf(txt, n, "%d.%02dV", g_batt.mv / 1000, (g_batt.mv % 1000) / 10);
+   else if (g_pcfg.batt_disp == 2 && g_batt.have_mv)
+      snprintf(txt, n, "%d%% %d.%02dV", g_batt.pct, g_batt.mv / 1000,
+               (g_batt.mv % 1000) / 10);
+   else
+      snprintf(txt, n, "%d%%", g_batt.pct);
+}
+
+/* How much room the header's battery needs; 0 when none is drawn.  The
+ * cluster reserves this so "75% 3.90V" is never pushed off the row. */
+static int ov_battery_w(void)
+{
+   char t[20];
+   int w;
+   batt_poll();
+   if (!g_batt.have)
+      return 0;
+   batt_text(t, sizeof(t));
+   w = vid_text_w(t) + BATT_GAP + BATT_W;
+   if (g_batt.plugged)
+      w += BATT_BOLT_W;
+   return w;
+}
 
 /* Right-aligned at xr on the header row y; nothing left of x_min (the
  * badge's edge plus a gap: the bolt is dropped before it would touch).
@@ -1597,16 +1649,8 @@ static int ov_battery(int xr, int y, int x_min)
                                               : RGB565(0x78, 0xD6, 0x8C))
                          : col;
    /* The number follows Settings > Battery display; the cell, its fill and
-    * the low warning always use the percentage.  A voltage asked for with no
-    * sensor falls back to the percentage. */
-   if (g_pcfg.batt_disp == 1 && g_batt.have_mv)
-      snprintf(txt, sizeof(txt), "%d.%02dV", g_batt.mv / 1000,
-               (g_batt.mv % 1000) / 10);
-   else if (g_pcfg.batt_disp == 2 && g_batt.have_mv)
-      snprintf(txt, sizeof(txt), "%d%% %d.%02dV", g_batt.pct,
-               g_batt.mv / 1000, (g_batt.mv % 1000) / 10);
-   else
-      snprintf(txt, sizeof(txt), "%d%%", g_batt.pct);
+    * the low warning always use the percentage. */
+   batt_text(txt, sizeof(txt));
    tw = vid_text_w(txt);
    x0 = xr - tw - BATT_GAP - BATT_W;
    if (x0 < x_min)
@@ -1684,9 +1728,11 @@ static int ov_cluster_text(const char *room)
    const ui_skin *s = skin_of(g_pcfg.console);
    const int y = 19;
    int x = 460, bw, k, room_w = vid_text_w(room), room_x;
-   /* The badge is placed from the room's width whether or not the room is
-    * drawn beside it: it must not move when the battery takes that slot. */
-   x -= room_w;
+   /* The badge is placed from the wider of the room and the battery, so the
+    * battery (Both is the widest text) is never pushed off the row. */
+   int batt_w = ov_battery_w();
+   int reserve = room_w > batt_w ? room_w : batt_w;
+   x -= reserve;
    room_x = x;
    x -= 12;
    bw = 8 + vid_text_w(s->id) + 8;
@@ -1986,7 +2032,8 @@ static void cht_page_reset(void);
 /* The category's rows are contiguous and in page order: this enum IS the
  * layout.  SET_CHANNEL is no config.ini key: it is the PSP's own Ad hoc
  * channel setting (adhoc_ch_*), the Wireless screen's row. */
-enum { SET_SCALE, SET_FILTER, SET_NIGHT_TINT, SET_BATT_DISP, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
+enum { SET_SCALE, SET_FILTER, SET_NIGHT_TINT, SET_BATT_DISP, SET_BATT_OSD,
+       SET_BRIGHTNESS, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
        SET_VOLUME, SET_FPS, SET_CPUCLK, SET_THEME, SET_SHELL,
 #ifdef REWIND
        SET_REWIND, SET_REWIND_MB,
@@ -2054,6 +2101,7 @@ static char s_ol_row[] = "Online";
 static const char *const set_label[SET_COUNT]
    __attribute__((section(".text.ui_tables"))) = {
    "Video scale", "Smoothing", "Blue-light filter", "Battery display",
+   "Side battery", "Brightness",
    "Screen effect", "Colour", "Ambient bars",
    "Volume", "FPS counter", "CPU clock", "Theme", "Menu style",
 #ifdef REWIND
@@ -2534,6 +2582,15 @@ static void settings_adjust(int id, int dir)
    case SET_BATT_DISP:
       g_pcfg.batt_disp = (g_pcfg.batt_disp + 3 + dir) % 3;
       break;
+   case SET_BATT_OSD:
+      g_pcfg.batt_osd = (g_pcfg.batt_osd + 5 + dir) % 5;
+      break;
+   case SET_BRIGHTNESS:
+      /* Live: the ME module's brightness thread applies it within 50 ms.
+       * 0 gives the XMB's own level back. */
+      g_pcfg.brightness = pcfg_bright_step(g_pcfg.brightness, dir);
+      me_host_set_brightness(g_pcfg.brightness);
+      break;
    case SET_EFFECT:
    {
       /* Screen effect: only the ones this console offers (vid_fx_offered;
@@ -2816,6 +2873,18 @@ static const char *set_value(int id, char *v, size_t n)
       s = g_pcfg.batt_disp == 1 ? "Voltage"
         : g_pcfg.batt_disp == 2 ? "Both" : "Percent";
       break;
+   case SET_BATT_OSD:
+      s = g_pcfg.batt_osd == 1 ? "Top-Left"
+        : g_pcfg.batt_osd == 2 ? "Top-Right"
+        : g_pcfg.batt_osd == 3 ? "Bottom-Left"
+        : g_pcfg.batt_osd == 4 ? "Bottom-Right" : "Off";
+      break;
+   case SET_BRIGHTNESS:
+      if (g_pcfg.brightness <= 0)
+         s = "System";
+      else
+         snprintf(t, sizeof(t), "%d%%", g_pcfg.brightness);
+      break;
    case SET_EFFECT:
    {
       /* What the effect does at THIS scale (vid_fx_state): the grids are off
@@ -2938,6 +3007,14 @@ static const char *set_info(int id, char *f, size_t n)
                 : "Off: the picture as drawn.";
    case SET_BATT_DISP:
       return "The battery text: percent, voltage, or both.";
+   case SET_BATT_OSD:
+      return g_pcfg.batt_osd
+                ? "In the side bar; Fit and 1x have one."
+                : "Off: nothing drawn beside the game.";
+   case SET_BRIGHTNESS:
+      return g_pcfg.brightness
+                ? "Your level, whatever the XMB is set to."
+                : "System: the XMB's own brightness.";
    case SET_EFFECT:
       return g_pcfg.effect == VID_FX_RGB || g_pcfg.effect == VID_FX_RGB_VIVID
                 ? "Red, green and blue stripes per pixel. Needs Stretch."

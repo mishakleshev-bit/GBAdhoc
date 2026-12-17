@@ -2,7 +2,7 @@
      tools/refactor/cutlist.txt, psp/main_psp.c, psp/fe/, the host tests that read main_psp.c or
      tools/refactor/generated/: python3 tools/refactor/fe_readme.py
      (python3 tools/refactor/fe_readme.py --check exits 1 when this file is stale).
-     inputs: cutlist.txt sha256 eb360bb55aa4b7be; split.py inverse of the shell sha256 4717a65ec72be056 (19098 lines) -->
+     inputs: cutlist.txt sha256 5458033069966f20; split.py inverse of the shell sha256 8d269a18eea47211 (19099 lines) -->
 
 # psp/fe: the fragments of main_psp.c
 
@@ -281,7 +281,7 @@ Every F row of these modules, at its first line (TU order). A row in no `#if` gr
 | 40 | power.e | `fe/power.e.inc.c` | 1-320 | power | 6 / 2 | - |
 | 41 | pacing.d | `fe/pacing.d.inc.c` | 1-126 | pacing | 6 / 2 | - |
 | 42 | teardown | `fe/teardown.inc.c` | 1-355 | teardown | 6 / 0 | - |
-| 43 | boot | `fe/boot.inc.c` | 1-1380 | boot | 1 / 0 | - |
+| 43 | boot | `fe/boot.inc.c` | 1-1381 | boot | 1 / 0 | - |
 | 44 | session | `fe/session.inc.c` | 1-1133 | session | 5 / 0 | - |
 | 45 | loop | `fe/loop.inc.c` | 1-1789 | loop | 2 / 0 | - |
 | 46 | shell.b | `main_psp.c` | 158-246 | shell | 1 / 0 | - |

@@ -300,6 +300,10 @@ void ui_wake_shot_arm(void);
 void ui_wake_inject(int choice);   /* harness: sleep_sim_choice */
 void ui_wake_inject_frame(int frame);   /* harness: sleep_sim_choice_frame */
 void ui_batt_inject(int v);        /* harness: ui_batt (the header's battery) */
+/* The newest battery reading (polled at most every 5 s): 1 when there is a
+ * pack, filling pct (0..100), mv (0 when no voltage sensor) and plugged.
+ * Any pointer may be NULL.  The header and the in-game side OSD share it. */
+int  ui_batt_read(int *pct, int *mv, int *plugged);
 /* The night filter shortcut: off -> last level (or the configured one, or
  * 50 %), on -> off.  Returns the level now in force (0 = off).  Never writes
  * CONFIG.INI. */

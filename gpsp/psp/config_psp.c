@@ -58,6 +58,26 @@ const char *pcfg_ff_name(void)
    return names[pcfg_ff_mode()];
 }
 
+/* The backlight scale: fine steps at the bottom, where the panel's own
+ * response is steep and the off threshold is, coarse ones above, where a
+ * difference is barely visible.  100 is above the XMB's level 3. */
+static const int bright_steps[] = {
+   0, 1, 2, 3, 4, 5, 7, 10, 15, 22, 30, 40, 52, 64, 76, 88, 100
+};
+#define BRIGHT_N ((int)(sizeof(bright_steps) / sizeof(bright_steps[0])))
+
+int pcfg_bright_step(int v, int dir)
+{
+   int i, best = 0;
+   /* Nearest step, so a value from an older file still moves sensibly. */
+   for (i = 1; i < BRIGHT_N; i++)
+      if (v >= bright_steps[i] ||
+          bright_steps[i] - v < v - bright_steps[best])
+         best = i;
+   best = (best + (dir < 0 ? BRIGHT_N - 1 : 1)) % BRIGHT_N;
+   return bright_steps[best];
+}
+
 /* Decimal fps -> hundredths, without pulling in strtod (and its locale) for
  * one key.  Accepts "40", "40.5", "40.00"; anything else falls back to `def`
  * rather than half-parsing, because a silently-wrong session rate is a desync
@@ -347,6 +367,14 @@ void pcfg_load_doc(const char *ini_path, fe_ini_doc *doc)
    g_pcfg.batt_disp = (int)fe_ini_get_int(cfg_path, "batt_disp", 0);
    if (g_pcfg.batt_disp < 0 || g_pcfg.batt_disp > 2)
       g_pcfg.batt_disp = 0;
+   /* The in-game side battery's corner (0 = off). */
+   g_pcfg.batt_osd = (int)fe_ini_get_int(cfg_path, "batt_osd", 0);
+   if (g_pcfg.batt_osd < 0 || g_pcfg.batt_osd > 4)
+      g_pcfg.batt_osd = 0;
+   /* Backlight: 0 = System, 1..100 manual. */
+   g_pcfg.brightness = (int)fe_ini_get_int(cfg_path, "brightness", 0);
+   if (g_pcfg.brightness < 0 || g_pcfg.brightness > 100)
+      g_pcfg.brightness = 0;
    g_pcfg.loading_art =
       (int)fe_ini_get_int(cfg_path, "loading_art", 1) ? 1 : 0;
    g_pcfg.gbc_color_correction =
@@ -422,6 +450,8 @@ static int pcfg_validate(const char *when)
    PCFG_CHK(gu_defer,             0, 1, 0);
    PCFG_CHK(night_tint,            0, 10, 0);
    PCFG_CHK(batt_disp,            0, 2, 0);
+   PCFG_CHK(batt_osd,             0, 4, 0);
+   PCFG_CHK(brightness,          0, 100, 0);
    PCFG_CHK(net_session_fps_force, 0, 1, 0);
    PCFG_CHK(nd_rto_min_us,        0, 2000000, 50000);
    PCFG_CHK(standby,              0, 3, 1);   /* ON: see me_standby_down */
@@ -663,6 +693,8 @@ void pcfg_save(void)
    fe_ini_set_int(cfg_path, "gu_defer", g_pcfg.gu_defer);
    fe_ini_set_int(cfg_path, "night_tint", g_pcfg.night_tint);
    fe_ini_set_int(cfg_path, "batt_disp", g_pcfg.batt_disp);
+   fe_ini_set_int(cfg_path, "batt_osd", g_pcfg.batt_osd);
+   fe_ini_set_int(cfg_path, "brightness", g_pcfg.brightness);
    fe_ini_set_int(cfg_path, "net_session_fps_force",
                   g_pcfg.net_session_fps_force);
    fe_ini_set_int(cfg_path, "nd_rto_min_us", g_pcfg.nd_rto_min_us);

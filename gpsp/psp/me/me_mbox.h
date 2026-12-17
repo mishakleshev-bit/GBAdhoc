@@ -225,6 +225,17 @@ typedef struct me_mbox
                                        * the host never hangs on it; it reads
                                        * this at retire and falls back to the
                                        * main CPU.  0 = never (seq starts at 1) */
+   /* --- backlight (Step 2.2) ---------------------------------------------
+    * The PRX owns the panel's brightness: the host only states a wish.
+    * bright_req is 0 = System (the XMB's level, saved at module start in
+    * bright_orig) or 1..100; bright_seq is bumped after the request and the
+    * module's brightness thread copies it to bright_ack once applied.  The
+    * fields are appended, so an older host's mailbox is still read the
+    * same; ME_MBOX_VERSION stays 3. */
+   volatile unsigned int bright_req;
+   volatile unsigned int bright_seq;
+   volatile unsigned int bright_ack;
+   volatile int          bright_orig;
 } me_mbox;
 
 /* Uncached alias helper — valid for user main-RAM pointers on both cores. */
