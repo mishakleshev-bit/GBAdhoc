@@ -2,7 +2,7 @@
      tools/refactor/cutlist.txt, psp/main_psp.c, psp/fe/, the host tests that read main_psp.c or
      tools/refactor/generated/: python3 tools/refactor/fe_readme.py
      (python3 tools/refactor/fe_readme.py --check exits 1 when this file is stale).
-     inputs: cutlist.txt sha256 7131f13956ff1f80; split.py inverse of the shell sha256 0a95513b77b6e051 (19119 lines) -->
+     inputs: cutlist.txt sha256 eb360bb55aa4b7be; split.py inverse of the shell sha256 4717a65ec72be056 (19098 lines) -->
 
 # psp/fe: the fragments of main_psp.c
 
@@ -117,10 +117,10 @@ Every region, in TU order, and the host tests that read it:
 | `sb:list_call` | `fe/session.inc.c:150` | `test_sleep_browser.py` |
 | `qs:dispatch` | `fe/loop.inc.c:473` | `test_quick_save_ask.py`, `test_state_load_ask.py` |
 | `sl:case_loadstate` | `fe/loop.inc.c:778` | `test_state_load_ask.py` |
-| `lowlat:top` | `fe/loop.inc.c:1110` | `test_lowlat_policy.py` |
-| `ff:mult_frames` | `fe/loop.inc.c:1270` | `run_ff_tests.py` |
-| `lowlat:want` | `fe/loop.inc.c:1572` | `test_lowlat_policy.py` |
-| `lowlat:wait` | `fe/loop.inc.c:1655` | `test_lowlat_policy.py` |
+| `lowlat:top` | `fe/loop.inc.c:1093` | `test_lowlat_policy.py` |
+| `ff:mult_frames` | `fe/loop.inc.c:1253` | `run_ff_tests.py` |
+| `lowlat:want` | `fe/loop.inc.c:1555` | `test_lowlat_policy.py` |
+| `lowlat:wait` | `fe/loop.inc.c:1638` | `test_lowlat_policy.py` |
 
 Readers that read the TU text but no region: `test_backup_save.py`, `test_net_codes.py`, `test_session_reset.py`.
 
@@ -136,7 +136,7 @@ Readers that read the TU text but no region: `test_backup_save.py`, `test_net_co
 | 3 | iothread | ADR-0025 writer thread, SRAM sync, stop-before-shutdown contract, SQ stop codes | - | yes | `iothread` | 6 / 7 | 0 | 6 / 7 |
 | 4 | input | Pad read, ctl maps, `plat_input_bitmask`, pad_swallow, turbo, chord state, input_fresh | - | - | `input.a`, `input.b` | 13 / 16 | 7 | 7 / 7 |
 | 5 | power | `exit_cb`, `cb_thread`, `power_cb`, `pwr_hold`/`pwr_release`/`pwr_release_all`, play lock, park handshake (`loop_park`, `browser_park`), sleep-quiesce ops (`sq_*` 3977-4095), `power_request_poll`, standby down/up, wake service and overlay | `g_running` | yes | `power.a`, `power.b`, `power.c`, `power.d`, `power.e` | 37 / 71 | 55 | 36 / 42 |
-| 6 | display | CPU clock, display apply, colour preview, wake snapshot | - | - | `display.a`, `display.b`, `display.c` | 10 / 10 | 0 | 10 / 6 |
+| 6 | display | CPU clock, display apply, colour preview, wake snapshot | - | - | `display.a`, `display.b`, `display.c` | 10 / 9 | 0 | 10 / 5 |
 | 7 | merend | ME renderer state, lifecycle, presenter, retire, `fill_desc`, vmem pool, legacy me_video (until the owner decides) | - | yes | `merend.a`, `merend.b`, `merend.c`, `merend.d` | 27 / 76 | 13 | 24 / 56 |
 | 8 | pacing | Latency tiers `lat_*`/`ll_*`/`dfr_*`/`lf_*`/`ffh_*`, vblank target, `us_to_vblank`, frame-hist, the present-plus-overlays helper (3 exact copies, r5 Q6) | `g_ff_uncapped`, `g_ff_mult` | yes | `pacing.a`, `pacing.b`, `pacing.c`, `pacing.d` | 33 / 53 | 10 | 32 / 53 |
 | 9 | rewind | Rewind tick, pool offer/check/lost/back (pool_lost runs on cb_thread), HUD, ini | - | - | `rewind` | 24 / 15 | 0 | 0 / 0 |
@@ -249,7 +249,7 @@ Every F row of these modules, at its first line (TU order). A row in no `#if` gr
 | 8 | inproc.a | `fe/inproc.a.inc.c` | 1-317 | inproc | 9 / 4 | harness 4 |
 | 9 | input.b | `fe/input.b.inc.c` | 1-260 | input | 11 / 9 | - |
 | 10 | merend.a | `fe/merend.a.inc.c` | 1-213 | merend | 5 / 16 | link 1 |
-| 11 | display.a | `fe/display.a.inc.c` | 1-292 | display | 6 / 35 | power 23, merend 2 |
+| 11 | display.a | `fe/display.a.inc.c` | 1-287 | display | 6 / 34 | power 23, merend 2 |
 | 12 | power.b | `fe/power.b.inc.c` | 1-319 | power | 6 / 3 | - |
 | 13 | harness.b | `fe/harness.b.inc.c` | 1-240 | harness | 8 / 23 | power 23 |
 | 14 | merend.b | `fe/merend.b.inc.c` | 1-236 | merend | 3 / 41 | - |
@@ -281,9 +281,9 @@ Every F row of these modules, at its first line (TU order). A row in no `#if` gr
 | 40 | power.e | `fe/power.e.inc.c` | 1-320 | power | 6 / 2 | - |
 | 41 | pacing.d | `fe/pacing.d.inc.c` | 1-126 | pacing | 6 / 2 | - |
 | 42 | teardown | `fe/teardown.inc.c` | 1-355 | teardown | 6 / 0 | - |
-| 43 | boot | `fe/boot.inc.c` | 1-1379 | boot | 1 / 0 | - |
+| 43 | boot | `fe/boot.inc.c` | 1-1380 | boot | 1 / 0 | - |
 | 44 | session | `fe/session.inc.c` | 1-1133 | session | 5 / 0 | - |
-| 45 | loop | `fe/loop.inc.c` | 1-1806 | loop | 2 / 0 | - |
+| 45 | loop | `fe/loop.inc.c` | 1-1789 | loop | 2 / 0 | - |
 | 46 | shell.b | `main_psp.c` | 158-246 | shell | 1 / 0 | - |
 
 ## Rows outside their owner's fragments
@@ -497,7 +497,7 @@ Every F row (function definition), at its first line, in TU order; `(owner)` fol
 - **inproc.a** (`fe/inproc.a.inc.c`): heap_largest:7, heap_snap:41, heap_snap_same:62, heap_census:70, boot_ballast_take:94, mem_budget_gba_ok:124, boot_mem_census:160, rom_cart_blocks:218, rom_cache_select:231
 - **input.b** (`fe/input.b.inc.c`): jit_coh_frame:2, plat_smc_addr:26, plat_smc_block:37, plat_smc_clock:54, plat_core_phase:64, pad_swallow_arm:101, pad_swallow:105, pad_script_buttons:141, pad_script_load:168, pad_script_mask:201, plat_input_bitmask:234
 - **merend.a** (`fe/merend.a.inc.c`): me_video_teardown:72, me_video_alloc:100, me_video_activate:121, me_video_post:151, me_video_present:180
-- **display.a** (`fe/display.a.inc.c`): psp_clock_capture:190, psp_clock_mode:198, psp_clock_harness_drop:203, psp_clock_actual:212, psp_display_apply:229, psp_clock_apply:254
+- **display.a** (`fe/display.a.inc.c`): psp_clock_capture:190, psp_clock_mode:198, psp_clock_harness_drop:203, psp_clock_actual:212, psp_display_apply:225, psp_clock_apply:249
 - **power.b** (`fe/power.b.inc.c`): power_cb:2, pwr_hold:244, pwr_release:254, pwr_release_all:269, boot_stop_notice:293, pwr_release_kernel:308
 - **harness.b** (`fe/harness.b.inc.c`): sleep_sim_thread:88, sleep_sim_start:182, sleep_sim_fire:190, sleep_sim_window_enter#1:198, sleep_sim_lock_zero#1:205, sleep_sim_me_quiet:220, sleep_sim_window_enter#2:235, sleep_sim_lock_zero#2:236
 - **merend.b** (`fe/merend.b.inc.c`): vm_lock:99, vm_unlock:116, vm_unlock_engine:125
@@ -531,5 +531,5 @@ Every F row (function definition), at its first line, in TU order; `(owner)` fol
 - **teardown** (`fe/teardown.inc.c`): exit_early_begin:27, exit_early_end:52, session_end:83, inproc_unload:181, inproc_try_return:240, process_end:298
 - **boot** (`fe/boot.inc.c`): boot_run:54
 - **session** (`fe/session.inc.c`): session_select:10, session_configure:264, session_load:728, session_net_up:1049, session_pre_loop:1100
-- **loop** (`fe/loop.inc.c`): frame_loop:45, loop_reset:1774
+- **loop** (`fe/loop.inc.c`): frame_loop:45, loop_reset:1757
 - **shell.b** (`main_psp.c`): main:160

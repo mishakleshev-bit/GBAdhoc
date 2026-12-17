@@ -933,36 +933,19 @@ void frame_loop(loop_t *L, const session_ctx *S)
          osd_toast("Video: %s", name);
       }
 
-      /* ---- Smoothing shortcut: the Smoothing row, or an A/B against it --- */
-      /* With smooth_alt at -1 (the default) it cycles the row exactly as
-       * Settings does, Scale untouched.  With a target mode set it toggles
-       * the picture between the saved look (A) and that mode (B) WITHOUT
-       * touching g_pcfg.smooth or the profile: a comparison, not a choice --
-       * any display apply puts A back.  Unbound by default (CTL_SC_SMOOTH). */
-      if (ctl_fired & CTL_FIRE_SMOOTH)
+      /* ---- Night filter shortcut: off <-> last level ------------------ */
+      /* Unbound by default (CTL_SC_NIGHT).  It changes only the live overlay
+       * (video_psp.c), never g_pcfg.night_tint or CONFIG.INI: a press is a
+       * look, not a choice, exactly as the old Smoothing shortcut was. */
+      if (ctl_fired & CTL_FIRE_NIGHT)
       {
-         if (g_pcfg.smooth_alt < 0)
-         {
-            pcfg_display_set_rows((g_pcfg.smooth + 1) % VID_SMOOTH_MODES,
-                                  g_pcfg.effect, g_pcfg.color);
-            psp_display_apply("shortcut_smooth");
-            pcfg_display_save();
-            fe_evt("smooth_mode smooth=%d filter=%d", g_pcfg.smooth,
-                   g_pcfg.filter);
-            osd_toast_drop();
-            osd_toast("Smoothing: %s", vid_smooth_name(g_pcfg.smooth));
-         }
+         int lvl = ui_night_toggle();
+         fe_evt("night_filter level=%d", lvl);
+         osd_toast_drop();
+         if (lvl > 0)
+            osd_toast("Night filter: %d%%", lvl * 10);
          else
-         {
-            int target;
-            g_smooth_alt_on = !g_smooth_alt_on;
-            target = g_smooth_alt_on ? g_pcfg.smooth_alt : g_pcfg.smooth;
-            vid_set_look(g_pcfg.scale, target, g_pcfg.effect);
-            fe_evt("smooth_alt on=%d smooth=%d", g_smooth_alt_on, target);
-            osd_toast_drop();
-            osd_toast("Smoothing %s: %s", g_smooth_alt_on ? "[B]" : "[A]",
-                      vid_smooth_name(target));
-         }
+            osd_toast("Night filter: Off");
       }
 
       /* ---- fast-forward (plan §4.4) ---------------------------------- */

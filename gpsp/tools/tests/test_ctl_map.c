@@ -222,18 +222,18 @@ static void test_table(void)
    for (a = 0; a < CTL_ACTIONS; a++)
       CHECK((ctl_default(a) & CTL_MENU_CHORD) != CTL_MENU_CHORD);
 
-   /* The Smoothing shortcut: appended after every existing one, unbound by
-    * default, and it fires only its own bit. */
-   CHECK(strcmp(ctl_info(CTL_SC_SMOOTH)->key, "bind_smooth") == 0);
-   CHECK(strcmp(ctl_info(CTL_SC_SMOOTH)->label, "Smoothing") == 0);
-   CHECK(ctl_default(CTL_SC_SMOOTH) == 0);
+   /* The night filter shortcut: appended after every existing one, unbound
+    * by default, and it fires only its own bit. */
+   CHECK(strcmp(ctl_info(CTL_SC_NIGHT)->key, "bind_night") == 0);
+   CHECK(strcmp(ctl_info(CTL_SC_NIGHT)->label, "Night filter") == 0);
+   CHECK(ctl_default(CTL_SC_NIGHT) == 0);
    {
       ctl_map m;
       int s;
       ctl_defaults(&m);
       CHECK(ctl_shortcuts(&m, L | R, L) == 0);
-      CHECK(ctl_assign(&m, CTL_SC_SMOOTH, L | R, &s) == CTL_OK && s == -1);
-      CHECK(ctl_shortcuts(&m, L | R, L) == CTL_FIRE_SMOOTH);
+      CHECK(ctl_assign(&m, CTL_SC_NIGHT, L | R, &s) == CTL_OK && s == -1);
+      CHECK(ctl_shortcuts(&m, L | R, L) == CTL_FIRE_NIGHT);
       CHECK(ctl_shortcuts(&m, L | R, 0) == 0);
    }
 }
@@ -1724,12 +1724,12 @@ static void test_turbo_rewind(void)
    {
       ctl_map d;
       unsigned pad;
-      /* THE ORDER: every shortcut, Smoothing last of them (appended), then
+      /* THE ORDER: every shortcut, Night filter last of them (appended), then
        * the four turbo rows and nothing after. */
-      CHECK(CTL_SC_SMOOTH == CTL_SC_END - 1);
-      CHECK(CTL_SC_SMOOTH == CTL_SC_REWIND + 1);
+      CHECK(CTL_SC_NIGHT == CTL_SC_END - 1);
+      CHECK(CTL_SC_NIGHT == CTL_SC_REWIND + 1);
       CHECK(CTL_SC_REWIND == CTL_SC_CATCH + 1);
-      CHECK(CTL_TURBO_FIRST == CTL_SC_SMOOTH + 1);
+      CHECK(CTL_TURBO_FIRST == CTL_SC_NIGHT + 1);
       CHECK(CTL_ACTIONS == CTL_TURBO_FIRST + CTL_TURBO_N);
       CHECK(!strcmp(ctl_info(CTL_SC_REWIND)->key, "bind_rewind"));
       CHECK(!strcmp(ctl_info(CTL_TURBO_A1)->key, "bind_turbo_a") &&

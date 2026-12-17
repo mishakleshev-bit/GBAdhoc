@@ -300,6 +300,10 @@ void ui_wake_shot_arm(void);
 void ui_wake_inject(int choice);   /* harness: sleep_sim_choice */
 void ui_wake_inject_frame(int frame);   /* harness: sleep_sim_choice_frame */
 void ui_batt_inject(int v);        /* harness: ui_batt (the header's battery) */
+/* The night filter shortcut: off -> last level (or the configured one, or
+ * 50 %), on -> off.  Returns the level now in force (0 = off).  Never writes
+ * CONFIG.INI. */
+int  ui_night_toggle(void);
 void ui_ctl_warn_inject(int on);   /* harness: ui_ctl_warn (the stick note) */
 void ui_turbo_lock_inject(int on); /* harness: ui_turbo_lock (link wording) */
 

@@ -33,6 +33,7 @@ SECTIONS
   .text.cold_tail2 :
   {
     *(.text.fe_cold2)
+    *(.text.fe_cold2.*)     /* named subsections, e.g. .text.fe_cold2.night */
     *(.text.fe_cold2_ro)
   }
 }

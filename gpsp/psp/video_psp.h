@@ -84,8 +84,6 @@ enum
    VID_SMOOTH_SCALE2X_SHARP = 3,   /* EPX with the 90-degree corner guard  */
    VID_SMOOTH_MODES       = 4
 };
-/* psp_config.smooth_alt: the Smoothing hotkey cycles every mode. */
-#define VID_SMOOTH_ALT_CYCLE (-1)
 /* The smoothing values drawn through a 2x kernel. */
 static inline int vid_smooth_uses_2x(int smooth)
 {
@@ -171,6 +169,11 @@ const char *vid_scale_name(int scale);
 const char *vid_filter_name(int filter);
 const char *vid_smooth_name(int smooth);
 const char *vid_fx_name(int fx);
+/* Blue-light filter: 0 = off, 1..10 = 10 %..100 %.  A multiplicative warm
+ * overlay drawn over the finished frame (game, OSD, menus) just before the
+ * swap; 0 costs nothing.  Clamped to 0..10. */
+void vid_set_night_tint(int level);
+int  vid_night_tint(void);
 /* VID_FXS_* for effect `fx` at scale `scale` over a w x h source. */
 int  vid_fx_state(int fx, int scale, unsigned w, unsigned h);
 

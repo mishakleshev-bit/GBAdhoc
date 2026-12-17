@@ -59,6 +59,29 @@ int sceDisplayWaitVblankStart(void)
    return 0;
 }
 
+/* The blue-light filter's GU list is linked (vid_swap calls it) but never
+ * runs here: g_night_tint is 0.  These satisfy the linker. */
+int sceGuStart(int ctype, void *list) { (void)ctype; (void)list; return 0; }
+void sceGuDrawBuffer(int psm, void *fbp, int fbw)
+{ (void)psm; (void)fbp; (void)fbw; }
+void sceGuDisable(int state) { (void)state; }
+void sceGuEnable(int state) { (void)state; }
+void sceGuBlendFunc(int op, int src, int dest, unsigned int srcfix,
+                    unsigned int destfix)
+{ (void)op; (void)src; (void)dest; (void)srcfix; (void)destfix; }
+void *sceGuGetMemory(int size)
+{
+   static unsigned int buf[16];
+   (void)size;
+   return buf;
+}
+void sceGuDrawArray(int prim, int vtype, int count, const void *indices,
+                    const void *vertices)
+{ (void)prim; (void)vtype; (void)count; (void)indices; (void)vertices; }
+int sceGuFinish(void) { return 0; }
+void sceGuTexFunc(int tfx, int tcc) { (void)tfx; (void)tcc; }
+void sceGuTexWrap(int u, int v) { (void)u; (void)v; }
+
 static void reset(void)
 {
    lcd = pending = 1; /* vid_init: draw 0, display 1 */

@@ -45,6 +45,19 @@ void sceGuDisable(int s) { (void)s; }
 void sceGuBlendFunc(int op, int src, int dest, unsigned int srcfix,
                     unsigned int destfix)
 { (void)op; (void)src; (void)dest; (void)srcfix; (void)destfix; }
+/* The blue-light filter is linked (vid_swap calls it) but never runs here:
+ * g_night_tint is 0. */
+void *sceGuGetMemory(int size)
+{
+   static unsigned int buf[16];
+   (void)size;
+   return buf;
+}
+void sceGuDrawArray(int prim, int vtype, int count, const void *indices,
+                    const void *vertices)
+{ (void)prim; (void)vtype; (void)count; (void)indices; (void)vertices; }
+void sceGuTexFunc(int tfx, int tcc) { (void)tfx; (void)tcc; }
+void sceGuTexWrap(int u, int v) { (void)u; (void)v; }
 int sceDisplaySetFrameBuf(void *addr, int width, int format, int sync)
 {
    unsigned i;

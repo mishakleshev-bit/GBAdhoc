@@ -183,7 +183,7 @@ int main(void)
       /* A draw lands at or just after its boundary: the frame drawn is the
        * first whose predicted END passes it, so with a steady cost the drawn
        * frame's end is in [boundary, boundary + one frame). */
-      ff_gate_t g;
+      ff_gate_t g = { 0 };   /* resyncs is cumulative: start it at zero */
       uint64_t t = 5000000, boundary;
       ff_gate_arm(&g, FF_GATE_PERIOD_SMOOTH_US);
       assert(ff_gate_frame(&g, t));            /* first frame: drawn */

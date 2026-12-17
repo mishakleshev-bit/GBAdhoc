@@ -819,3 +819,90 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; `size frame_loop` и `pace_frame` перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 130 268 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+
+## Шаг 2.1 — ночной фильтр, шорткат Night filter, точная батарея PSP Street
+
+### Ночной фильтр синего света
+
+- `config_psp.h/.c`: поле `night_tint` (0 = Off, 1..10 = 10..100 %, ключ
+  `night_tint`), поле `batt_disp` (0 Percent, 1 Voltage, 2 Both, ключ
+  `batt_disp`); поле `smooth_alt` и его ключ удалены (старый `smooth_alt`
+  в CONFIG.INI просто не читается). Оба новых поля клампятся при загрузке
+  и проверяются `pcfg_validate` перед записью.
+- `video_psp.h/.c`: `vid_set_night_tint()` / `vid_night_tint()` с клампом
+  0..10. `vid_swap()` перед подменой кадра вызывает холодный
+  `night_tint_pass()` (`noinline`, `.text.fe_cold2.night`, `-Os`) только
+  при уровне > 0 — при Off один branch, никакого GU-списка.
+- Проход рисует мультипликативный квад 480x272 (`GU_SPRITES`,
+  `GU_COLOR_8888`, без текстуры) поверх текущего draw buffer:
+  `sceGuBlendFunc(GU_ADD, GU_DST_COLOR, GU_ZERO, 0, 0)`, то есть ровно
+  `Src * Dst`. Кривая: R = 255, G = 255 - 8*level, B = 255 - 17*level;
+  на 10 это (255, 175, 85), тёплый янтарь ~2700 K. Чёрный остаётся
+  чёрным (0 * Src = 0), относительный контраст сохраняется.
+  После квада восстанавливаются blend (off, alpha-пара оверлея), TexFunc
+  RGB replace и TexWrap clamp, затем список закрывается и синхронизируется.
+- Подсекция `.text.fe_cold2.night` добавлена в `cold_tail.ld`
+  (`*(.text.fe_cold2.*)`): один нужный проход не тянет в host-линк весь
+  холодный хвост.
+- Меню Display: строка `Blue-light filter` (Off, 10 %..100 %), живой
+  предпросмотр через `vid_set_night_tint`, сохранение в конфиг.
+
+### Шорткат Night filter
+
+- `CTL_SC_SMOOTH` / `bind_smooth` / `CTL_FIRE_SMOOTH` заменены на
+  `CTL_SC_NIGHT` / `bind_night` / `CTL_FIRE_NIGHT`, подпись
+  `Night filter`; по умолчанию не назначен. Строка Controls
+  (`CTL_ROWS`) обновлена.
+- `ui_night_toggle()` (ui_psp.c): если фильтр включён — запоминает уровень
+  в `g_night_last` и выключает; если выключен — включает
+  `g_night_last`, иначе `g_pcfg.night_tint`, иначе 50 %. Цикл шортката
+  показывает `osd_toast_drop(); osd_toast("Night filter: ...")` и НЕ пишет
+  CONFIG.INI. Старый `g_smooth_alt_on` удалён.
+
+### Батарея PSP Street
+
+- `batt_volt_to_pct(mv, plugged, charging)` — чистая функция в
+  `config_psp.h`: кусочно-линейная 1S Li-Ion кривая
+  3450→0, 3620→10, 3700→25, 3760→45, 3840→65, 3950→85, 4120→100 с
+  клампом 0..100; при зарядке +80 мВ к напряжению, и при `charging > 0`
+  потолок 99 %.
+- `batt_poll()` (ui_psp.c): `scePowerGetBatteryVolt()` в 2500..4500 мВ
+  сглаживается EMA `(mv*3 + new + 2)/4` (первые показания берутся как
+  есть), процент считается по кривой, `have` — `scePowerIsBatteryExist()`.
+  При `mv <= 0` или мусоре (PPSSPP, нет датчика) — прежний fallback на
+  `scePowerGetBatteryLifePercent()`. `GPSP_PERF_RIG` / `g_batt_fake`
+  работают как раньше.
+- `ov_battery()`: `txt[20]`, формат по `batt_disp` — `74%`, `3.92V`
+  (fallback на `%` без датчика) или `74% 3.92V`. Ячейка, её заливка и
+  красный цвет при `pct <= BATT_LOW` по-прежнему по проценту.
+- Меню Display: строка `Battery display` (Percent / Voltage / Both).
+- `psp_display_apply("boot")` после загрузки конфига применяет
+  сохранённый `night_tint`.
+
+### Тесты
+
+- `test_display_profiles.c`: калибровочные точки, интерполяция, клампы,
+  монотонность 3400..4200, сдвиг при зарядке, потолок 99 %.
+- `test_ctl_map.c`: `CTL_SC_NIGHT` / `bind_night` / `Night filter`.
+- `test_video_buffers.c` / `test_video_capture.c`: заглушки GU для
+  холодного ночного прохода.
+- `test_ff_pipeline.c`: `ff_gate_t g = { 0 }` (у `resyncs` накопительная
+  семантика, а `ff_gate_arm` её не обнуляет; на gcc 13 неинициализированный
+  стек падал и на HEAD).
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_scale2x`, `test_display_profiles` с кривой батареи) | PASS |
+| `ctl_map` (вкл. `test_ctl_chips`) | PASS |
+| `sleep_power` (вкл. `test_psp_runtime`) | PASS |
+| `ff` (вкл. `run_ff_tests`, `test_lowlat_policy`) | PASS |
+| `fe_readme` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `49860a520dc05374cccb3868a7ecb314d7bede85bf15ff9318f5864cca5efbaf` |
+| `gbadhoc_me.prx` | 161 854 B, SHA256 `35b682b00e6aa4d9909bc8c40e35188f3471bbc017b92d0e02bc1c0a5cb0f456` |
+| `gpsp_adhoc.elf` | 7 583 568 B, md5 `24a5b9c820eceefcbc2ecc0d8852219f` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал анкеры `size frame_loop` 22484→22344, `pace_frame` 0x0450→0x0480, `netpacket_iface` 0x1f38→0x1f48; аппаратный A/B — за рамками задачи |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

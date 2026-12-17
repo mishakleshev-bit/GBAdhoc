@@ -1510,7 +1510,8 @@ static void ov_backdrop(int scrim)
  * with the pack out; the first moments after a wake), and nothing is drawn:
  * the header is then the one 3.5.0 drew, room and all.  A wrong number is
  * worse than none. */
-static struct { unsigned t_us; int have, pct, plugged; } g_batt;
+static struct { unsigned t_us; int have, pct, plugged;
+                int mv, have_mv; } g_batt;
 #ifdef GPSP_PERF_RIG
 /* Harness `ui_batt`: -1 real (default), -2 none, else percent + 1000 if on
  * power -- PPSSPP always reports a full battery. */
@@ -1535,14 +1536,34 @@ static void batt_poll(void)
       g_batt.pct = g_batt_fake % 1000;
       if (g_batt.pct > 100)
          g_batt.have = 0;
+      g_batt.have_mv = 0;
       return;
    }
 #endif
+   g_batt.plugged = scePowerIsPowerOnline() > 0 ||
+                    scePowerIsBatteryCharging() > 0;
+   /* The PSP Street reports the pack's voltage; a percentage from a
+    * calibrated curve is far closer to the truth than the firmware's
+    * coarse one.  PPSSPP and a console with no sensor answer 0 (or junk):
+    * fall back to the firmware percentage then. */
+   {
+      int mv = scePowerGetBatteryVolt();
+      if (mv >= 2500 && mv <= 4500)
+      {
+         int charging = scePowerIsBatteryCharging();
+         /* EMA over four samples: the voltage dips under load, and the
+          * percentage must not flicker with it. */
+         g_batt.mv = g_batt.have_mv ? (g_batt.mv * 3 + mv + 2) / 4 : mv;
+         g_batt.have_mv = 1;
+         g_batt.pct = batt_volt_to_pct(g_batt.mv, g_batt.plugged, charging);
+         g_batt.have = scePowerIsBatteryExist() > 0;
+         return;
+      }
+   }
+   g_batt.have_mv = 0;
    pct = scePowerGetBatteryLifePercent();
    g_batt.have = scePowerIsBatteryExist() > 0 && pct >= 0 && pct <= 100;
    g_batt.pct = pct;
-   g_batt.plugged = scePowerIsPowerOnline() > 0 ||
-                    scePowerIsBatteryCharging() > 0;
 }
 
 #define BATT_LOW      15                /* percent: the cell and number warn */
@@ -1561,7 +1582,7 @@ static int ov_battery(int xr, int y, int x_min)
    static const signed char bolt[7][2] = {
       {3,2}, {2,2}, {1,2}, {0,5}, {2,2}, {1,2}, {0,2}
    };
-   char txt[8];
+   char txt[20];
    int tw, x0, yt, fw, low, i;
    uint16_t col, fill;
    batt_poll();
@@ -1575,7 +1596,17 @@ static int ov_battery(int xr, int y, int x_min)
    fill = g_batt.plugged ? (g_pcfg.theme == 1 ? RGB565(0x1E, 0x8A, 0x4A)
                                               : RGB565(0x78, 0xD6, 0x8C))
                          : col;
-   snprintf(txt, sizeof(txt), "%d%%", g_batt.pct);
+   /* The number follows Settings > Battery display; the cell, its fill and
+    * the low warning always use the percentage.  A voltage asked for with no
+    * sensor falls back to the percentage. */
+   if (g_pcfg.batt_disp == 1 && g_batt.have_mv)
+      snprintf(txt, sizeof(txt), "%d.%02dV", g_batt.mv / 1000,
+               (g_batt.mv % 1000) / 10);
+   else if (g_pcfg.batt_disp == 2 && g_batt.have_mv)
+      snprintf(txt, sizeof(txt), "%d%% %d.%02dV", g_batt.pct,
+               g_batt.mv / 1000, (g_batt.mv % 1000) / 10);
+   else
+      snprintf(txt, sizeof(txt), "%d%%", g_batt.pct);
    tw = vid_text_w(txt);
    x0 = xr - tw - BATT_GAP - BATT_W;
    if (x0 < x_min)
@@ -1597,6 +1628,26 @@ static int ov_battery(int xr, int y, int x_min)
          vid_rect(x0 - BATT_BOLT_W + bolt[i][0], yt + 1 + i, bolt[i][1], 1,
                   fill, 255);
    return 1;
+}
+
+/* The last night-filter level the shortcut turned on: what "on" restores
+ * after "off".  Not saved -- the shortcut never rewrites CONFIG.INI. */
+static int g_night_last;
+
+int ui_night_toggle(void)
+{
+   int cur = vid_night_tint(), lvl;
+   if (cur > 0)
+   {
+      g_night_last = cur;
+      vid_set_night_tint(0);
+      return 0;
+   }
+   lvl = g_night_last > 0 ? g_night_last
+       : g_pcfg.night_tint > 0 ? g_pcfg.night_tint : 5;
+   g_night_last = lvl;
+   vid_set_night_tint(lvl);
+   return lvl;
 }
 
 /* The menu header's right-hand cluster: console badge, then the battery;
@@ -1935,7 +1986,7 @@ static void cht_page_reset(void);
 /* The category's rows are contiguous and in page order: this enum IS the
  * layout.  SET_CHANNEL is no config.ini key: it is the PSP's own Ad hoc
  * channel setting (adhoc_ch_*), the Wireless screen's row. */
-enum { SET_SCALE, SET_FILTER, SET_SMOOTH_ALT, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
+enum { SET_SCALE, SET_FILTER, SET_NIGHT_TINT, SET_BATT_DISP, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
        SET_VOLUME, SET_FPS, SET_CPUCLK, SET_THEME, SET_SHELL,
 #ifdef REWIND
        SET_REWIND, SET_REWIND_MB,
@@ -2002,8 +2053,8 @@ static char s_ol_row[] = "Online";
 #endif
 static const char *const set_label[SET_COUNT]
    __attribute__((section(".text.ui_tables"))) = {
-   "Video scale", "Smoothing", "Smoothing hotkey", "Screen effect", "Colour",
-   "Ambient bars",
+   "Video scale", "Smoothing", "Blue-light filter", "Battery display",
+   "Screen effect", "Colour", "Ambient bars",
    "Volume", "FPS counter", "CPU clock", "Theme", "Menu style",
 #ifdef REWIND
    "Rewind", "Rewind length",
@@ -2475,15 +2526,14 @@ static void settings_adjust(int id, int dir)
                             VID_SMOOTH_MODES, g_pcfg.effect, g_pcfg.color);
       psp_display_apply("menu_smooth");
       break;
-   case SET_SMOOTH_ALT:
-   {
-      /* The Smoothing hotkey's target: cycle all (-1) or one mode, wrapping
-       * both ways.  Read by the shortcut, saved with the rest of the page. */
-      int n = VID_SMOOTH_MODES + 1, v = g_pcfg.smooth_alt + 1;
-      g_pcfg.smooth_alt = (v + (dir < 0 ? -1 : 1) + n) % n - 1;
-      fe_evt("smooth_alt mode=%d", g_pcfg.smooth_alt);
+   case SET_NIGHT_TINT:
+      /* Live preview: the overlay is drawn at the swap of this very menu. */
+      g_pcfg.night_tint = (g_pcfg.night_tint + 11 + dir) % 11;
+      vid_set_night_tint(g_pcfg.night_tint);
       break;
-   }
+   case SET_BATT_DISP:
+      g_pcfg.batt_disp = (g_pcfg.batt_disp + 3 + dir) % 3;
+      break;
    case SET_EFFECT:
    {
       /* Screen effect: only the ones this console offers (vid_fx_offered;
@@ -2756,9 +2806,15 @@ static const char *set_value(int id, char *v, size_t n)
       s = g_pcfg.scale == VID_SCALE_INT2 ? "sharp (2x)"
                                          : vid_smooth_name(g_pcfg.smooth);
       break;
-   case SET_SMOOTH_ALT:
-      s = g_pcfg.smooth_alt < 0 ? "cycle all"
-                               : vid_smooth_name(g_pcfg.smooth_alt);
+   case SET_NIGHT_TINT:
+      if (g_pcfg.night_tint <= 0)
+         s = "Off";
+      else
+         snprintf(t, sizeof(t), "%d%%", g_pcfg.night_tint * 10);
+      break;
+   case SET_BATT_DISP:
+      s = g_pcfg.batt_disp == 1 ? "Voltage"
+        : g_pcfg.batt_disp == 2 ? "Both" : "Percent";
       break;
    case SET_EFFECT:
    {
@@ -2876,9 +2932,12 @@ static const char *set_info(int id, char *f, size_t n)
              : g_pcfg.smooth == VID_SMOOTH_BILINEAR
                 ? "Bilinear: soft, blended pixels."
                 : "Nearest: hard pixels, exactly as drawn.";
-   case SET_SMOOTH_ALT:
-      return "Smoothing hotkey: toggle between Smoothing and this "
-             "mode, or cycle all.";
+   case SET_NIGHT_TINT:
+      return g_pcfg.night_tint
+                ? "Warm filter for night play: takes the blue out."
+                : "Off: the picture as drawn.";
+   case SET_BATT_DISP:
+      return "The battery text: percent, voltage, or both.";
    case SET_EFFECT:
       return g_pcfg.effect == VID_FX_RGB || g_pcfg.effect == VID_FX_RGB_VIVID
                 ? "Red, green and blue stripes per pixel. Needs Stretch."
@@ -3254,7 +3313,7 @@ static const ctl_row CTL_ROWS[] = {
    { CR_TURBO, 0, -1, "Turbo buttons", NULL },
    { CR_ACT, 1, CTL_SC_FF, NULL, NULL },
    { CR_ACT, 1, CTL_SC_VIDEO, NULL, NULL },
-   { CR_ACT, 1, CTL_SC_SMOOTH, NULL, NULL },
+   { CR_ACT, 1, CTL_SC_NIGHT, NULL, NULL },
    { CR_ACT, 1, CTL_SC_SAVE, NULL, NULL },
    { CR_ACT, 1, CTL_SC_LOAD, NULL, NULL },
    { CR_ACT, 1, CTL_SC_SHOT, NULL, NULL },

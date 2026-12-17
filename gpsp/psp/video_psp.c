@@ -1975,6 +1975,73 @@ int vid_flip_latched(void)
    return ((uintptr_t)display & 0x1fffffffu) == g_flip_addr;
 }
 
+/* ---- blue-light filter --------------------------------------------------
+ *
+ * A multiplicative quad over the finished frame, drawn into the buffer vid_swap
+ * is about to show -- so it covers the game, the OSD and every menu alike.
+ * Level 0 skips it entirely (one branch in vid_swap, nothing else).  Cold code:
+ * it runs once per frame, but only while the filter is on, and it must not
+ * crowd the pinned hot path; vid_swap itself keeps its size by calling out.
+ *
+ * Colour curve, level 1..10: R = 255, G = 255 - 8 * level, B = 255 - 17 *
+ * level.  Level 10 is (255, 175, 85), a warm ~2700 K amber; because the blend
+ * is a MULTIPLY, black stays exactly black (0 * src = 0) and relative contrast
+ * is preserved. */
+static int g_night_tint;
+
+void vid_set_night_tint(int level)
+{
+   g_night_tint = level < 0 ? 0 : level > 10 ? 10 : level;
+}
+
+int vid_night_tint(void)
+{
+   return g_night_tint;
+}
+
+/* Its own subsection of the cold tail: keeping one function must not drag the
+ * whole .text.fe_cold2 into a host link that garbage-collects sections. */
+#define NIGHT_ATTR \
+   __attribute__((section(".text.fe_cold2.night"), optimize("Os"), noinline))
+NIGHT_ATTR static void night_tint_pass(void)
+{
+   int lv = g_night_tint;
+   unsigned int g, b, col;
+   cvtx_t *v;
+
+   if (lv <= 0)
+      return;
+   g = (unsigned)(255 - (80 * lv) / 10);
+   b = (unsigned)(255 - (170 * lv) / 10);
+   /* ABGR 8888, the vertex and fixed colour order of the GE. */
+   col = 0xFF000000u | (b << 16) | (g << 8) | 255u;
+
+   sceGuStart(GU_DIRECT, gu_next_list());
+   VID_GU_TARGET();
+   sceGuDisable(GU_TEXTURE_2D);
+   sceGuEnable(GU_BLEND);
+   /* Dst * Src, with Src as the fixed colour: the GE has no "destination
+    * colour" factor (its factor 0 is the source colour in either slot), so
+    * the source term is zero and the destination one is GU_FIX = our tint.
+    * Alpha is irrelevant on the 5650 display. */
+   sceGuBlendFunc(GU_ADD, GU_ZERO, GU_FIX, 0, col);
+   v = (cvtx_t *)sceGuGetMemory(2 * sizeof(cvtx_t));
+   v[0].color = v[1].color = 0xFFFFFFFFu;
+   v[0].x = 0;  v[0].y = 0;          v[0].z = 0;
+   v[1].x = VID_SCR_W; v[1].y = VID_SCR_H; v[1].z = 0;
+   sceGuDrawArray(GU_SPRITES,
+                  GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 2, 0, v);
+   /* Back to the state every later list expects: blending off with the
+    * overlay's alpha pair, texture on with its RGB replace. */
+   sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
+   sceGuDisable(GU_BLEND);
+   sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
+   sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+   sceGuEnable(GU_TEXTURE_2D);
+   gu_end_list();
+   vid_gu_flush();          /* the frame must be complete before it is shown */
+}
+
 int vid_swap(void)
 {
    void *display;
@@ -1991,6 +2058,10 @@ int vid_swap(void)
     * no syscall, no flip. */
    if (!g_fb_filled)
       return 0;
+   /* The blue-light filter, over whatever this frame drew (game, OSD, menu).
+    * Level 0 is the whole test: the pass costs one branch then. */
+   if (g_night_tint)
+      night_tint_pass();
 
    /* sceGuSwapBuffers() only knows two buffers, so drive the flip directly.
     * NEXTFRAME latches at vblank exactly as it did before -- the change is

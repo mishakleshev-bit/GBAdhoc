@@ -104,6 +104,43 @@ static inline const char *pcfg_clock_name(int mhz)
    return mhz == PCFG_CLOCK_SYSTEM ? "System" :
           mhz == PCFG_CLOCK_222 ? "222 MHz" : "333 MHz";
 }
+/* BATTERY PERCENTAGE FROM VOLTAGE (ui_psp.c batt_poll; pure, so the host
+ * test covers it).  A calibrated 1S Li-Ion discharge curve for the PSP
+ * Street's pack, piecewise linear between these measured points:
+ *
+ *   3450 mV -> 0 %   3620 -> 10   3700 -> 25   3760 -> 45
+ *   3840 -> 65      3950 -> 85   4120 -> 100
+ *
+ * While the charger is connected the pack reads high by the drop over the
+ * charge current, so the whole curve is shifted up by 80 mV before the
+ * lookup.  A charging pack never reads 100 %: it stops at 99 until the
+ * charger reports done (charging == 0), because "full" while still taking
+ * current is the one reading a player would act on.  Clamped to 0..100. */
+static inline int batt_volt_to_pct(int mv, int plugged, int charging)
+{
+   int pct;
+   if (plugged)
+      mv += 80;
+   if (mv <= 3450)
+      pct = 0;
+   else if (mv <= 3620)
+      pct = (mv - 3450) * 10 / 170;
+   else if (mv <= 3700)
+      pct = 10 + (mv - 3620) * 15 / 80;
+   else if (mv <= 3760)
+      pct = 25 + (mv - 3700) * 20 / 60;
+   else if (mv <= 3840)
+      pct = 45 + (mv - 3760) * 20 / 80;
+   else if (mv <= 3950)
+      pct = 65 + (mv - 3840) * 20 / 110;
+   else if (mv <= 4120)
+      pct = 85 + (mv - 3950) * 15 / 170;
+   else
+      pct = 100;
+   if (charging > 0 && pct > 99)
+      pct = 99;
+   return pct < 0 ? 0 : pct > 100 ? 100 : pct;
+}
 #include "fe_util.h"
 
 #ifdef __cplusplus
@@ -503,11 +540,16 @@ typedef struct
     * when absent: main_psp.c (net_start_np) owns the default.  Last, so no
     * field the per-frame code reads moves. */
    int  gblink_copies_cfg;
-   /* The Smoothing hotkey's A/B target (CONFIG.INI `smooth_alt`):
-    * VID_SMOOTH_ALT_CYCLE (-1, default) = the key cycles every smoothing
-    * mode; 0..VID_SMOOTH_MODES-1 = the key toggles between this mode and
-    * the Settings one, leaving the saved Smoothing row alone.  Appended. */
-   int  smooth_alt;
+   /* NIGHT FILTER (Settings > Display > Blue-light filter, CONFIG.INI
+    * `night_tint`): 0 = off, 1..10 = 10 %..100 % of the warm overlay.  The
+    * overlay multiplies the finished picture (game, OSD and menus alike) at
+    * the swap, so black stays black.  Appended. */
+   int  night_tint;
+   /* BATTERY DISPLAY (Settings > Display, CONFIG.INI `batt_disp`):
+    * 0 = Percent (default), 1 = Voltage, 2 = Both.  The header's number
+    * follows it; the cell and the low-battery warning always use the
+    * percentage.  Appended. */
+   int  batt_disp;
 } psp_config;
 
 /* Bounds for `net_session_fps` (ADR-0033), in hundredths of a frame/second.
