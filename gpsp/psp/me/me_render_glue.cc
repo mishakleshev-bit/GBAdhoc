@@ -36,6 +36,19 @@ extern "C" {
 #define VRAM_DIRTY_SHIFT 10
 #define VRAM_DIRTY_PAGES ((1024 * 96) >> VRAM_DIRTY_SHIFT)
 
+/* The 1 MHz hardware time counter (microseconds, free-running, kseg1 so it
+ * needs no cache work).  The phases of one render are measured with it and
+ * handed to the host in the desc's prof_* fields; the desktop module twin has
+ * no such register and reads 0. */
+#ifdef __mips__
+static inline unsigned int me_clock(void)
+{
+   return *(volatile unsigned int *)0xBC600000u;
+}
+#else
+static inline unsigned int me_clock(void) { return 0; }
+#endif
+
 /* THE WORK AREA (me_mbox.h): the VRAM mirror, the OBJ lists and the frame the
  * renderer draws into are the host's memory, named in every render desc.  The
  * first two are video.cc's (me_render_data.c holds the pointers it reads);
@@ -105,6 +118,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    const me_capture_frame *cap;
    unsigned int sum = 0;
    unsigned int work, fresh;
+   unsigned int t0, t_snap = 0, t_ppu = 0, t_out = 0, t_2x = 0;
 
    me_inv((unsigned int)d, sizeof(*d));
    if (!d->vram || !d->capture || !d->out || !d->out_pitch)
@@ -133,6 +147,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    fresh = (work != me_work_seen || d->work_gen != me_work_gen_seen);
 
    /* ---- phase 1: snapshot the live core arrays ------------------------- */
+   t0 = me_clock();
    /* VRAM: copy only the pages the host marked dirty.
     *
     * A consecutive-frame compare measured 0.1-0.5 of 96 pages changing per
@@ -191,6 +206,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
       video_color_palette(palette_ram_converted);
    }
    mb->input_seq = seq;              /* host may resume emulation NOW */
+   t_snap = me_clock() - t0;
 
    /* The capture and the log are read where they lie, in phase 2: drop any
     * stale line of them first.  After input_seq, off the host's wait: the
@@ -236,9 +252,12 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    /* The shared loop (video.cc): per-line registers and, with
     * ME_AFFINE_LINES, the per-line affine reference.  The desktop models
     * (ME_CAP_VALIDATE, ME_TIMING_SIM) run this same function. */
+   t0 = me_clock();
    me_replay_lines(cap, NULL, 1);
+   t_ppu = me_clock() - t0;
 
    /* Pitched, uncached write-out: 240-pixel rows at out_pitch stride. */
+   t0 = me_clock();
    {
       const unsigned int *src = (const unsigned int *)me_out;
       unsigned int dst   = d->out | 0x40000000u;
@@ -256,6 +275,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
          src += (GBA_SCREEN_PITCH * 2u) / 4u;
       }
    }
+   t_out = me_clock() - t0;
    /* SCALE2X (me_mbox.h, psp/scale2x.h): the 2x picture of the frame just
     * written, into the host's 512-pitch buffer.  AFTER the write-out, so
     * `out`, its checksum and every reader of them are untouched.  The buffer
@@ -270,6 +290,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
        d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)
    {
       u16 *dst = (u16 *)(d->scale2x_out & ~0x40000000u);
+      t0 = me_clock();
       switch (d->scale2x_en)
       {
       case ME_SCALE2X_SHARP:
@@ -285,11 +306,24 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
                             GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
          break;
       }
+      t_2x = me_clock() - t0;
 #ifdef __mips__
       /* Every writeback the kernels started is in RAM before the host can
        * read the picture (and before done_seq publishes this render). */
       __asm__ volatile("sync" ::: "memory");
 #endif
+   }
+   /* The phase profile, for the host's FPS chip: written LAST, through the
+    * uncached alias, so it never disturbs a phase's own measurement and the
+    * module's cached line of the desc stays clean (never written back over
+    * these stores).  Uncached accesses are ordered, so they reach RAM before
+    * the dispatcher's done_seq. */
+   {
+      me_render_desc *du = (me_render_desc *)((unsigned int)d | 0x40000000u);
+      du->prof_snap_us = t_snap;
+      du->prof_ppu_us  = t_ppu;
+      du->prof_out_us  = t_out;
+      du->prof_2x_us   = t_2x;
    }
    return sum;
 }

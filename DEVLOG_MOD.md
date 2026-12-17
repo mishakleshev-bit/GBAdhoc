@@ -432,3 +432,39 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; три анкера перезаписаны `write` (`size frame_loop` 22556→22552, `pace_frame` 0x03f8→0x03c0, `netpacket_iface` 0x1f58→0x1f40); аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 122 076 B (как в Шаге 1.2) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 1.4 — пофазный профайлинг Media Engine в OSD
+
+### Что сделано
+
+- `me_mbox.h`: в конец `me_render_desc` добавлены `prof_snap_us`,
+  `prof_ppu_us`, `prof_out_us`, `prof_2x_us` (дескриптор 84 B при лимите
+  128; `ME_MBOX_VERSION` не менялся).
+- `me_render_glue.cc`: фазы одного рендера измеряются 32-битным счётчиком
+  `0xBC600000` (1 МГц, kseg1 — без кэш-обслуживания): снимок
+  VRAM/OAM/palette до `input_seq`, `me_replay_lines`, 1x write-out и
+  2x-проход (0, если выключен). Значения пишутся в конец рендера через
+  НЕКЭШИРУЕМЫЙ алиас дескриптора: кэшированная линия модуля остаётся
+  чистой и не затирает их поздним writeback'ом; `sync` после 2x-ядра
+  остался. На десктопном двойнике (`!__mips__`) счётчик читается как 0.
+- Frontend (`merend.b/c/d`, `loop.inc.c`): при ретире рендера
+  (`me_rend_retire_if_idle`, `me_rend_frame`) значения складываются в окно
+  1 с и читаются тоже через некэшируемый алиас (этот CPU последним писал
+  дескриптор кэшированно, его копия линии устарела). Раз в секунду
+  считается среднее и текст `  ME snap/ppu/out/2x ms` (одна десятая мс),
+  который дописывается к строке FPS-чипа (`osd_chip_fps` → `chip_fps_txt`).
+  Teardown очищает окно и текст.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (весь набор, `test_scale2x` внутри) | PASS |
+| `test_psp_runtime`, `test_sleep_holds`, `test_sleep_quiesce` | PASS |
+| `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `ddf1679445e322cc6f228314ad5d23f65c7a89be42d2ca6d5be165798635c90b` |
+| `gbadhoc_me.prx` | 164 054 B, SHA256 `4621c1bb46ae92b6bf91a70862063730ab58987a86ba5d3007f2b5be5127208d` |
+| `gpsp_adhoc.elf` | 7 589 628 B, md5 `a49663ff312dc723339e68cc9e845258` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `size frame_loop` 22552→22592 и `pace_frame` 0x03c0→0x062c перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 122 076 B (без изменений) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

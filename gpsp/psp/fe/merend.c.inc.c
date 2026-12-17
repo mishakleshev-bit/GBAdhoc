@@ -73,6 +73,9 @@ static void me_rend_teardown(const char *why)
    /* No 2x picture can be believed after this: the stages keep their buffers
     * (a re-init reuses them), but nothing says they hold a frame. */
    g_mer_stage_2x_valid[0] = g_mer_stage_2x_valid[1] = 0;
+   /* The phase profile described the renderer that just stopped. */
+   mer_prof.n = mer_prof.snap = mer_prof.ppu = mer_prof.out = mer_prof.x2 = 0;
+   mer_prof.txt[0] = '\0';
    g_mer_full_copy = 1;   /* eDRAM mirror is now stale; rebuild it in full */
    me_capture_mode = 0;                  /* core renders on the CPU again */
    me_capture_buf  = NULL;

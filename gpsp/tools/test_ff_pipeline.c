@@ -50,6 +50,7 @@ static void *g_mer_stage_2x[2] = { &g_mer_stage_2x_frame[0],
                                   &g_mer_stage_2x_frame[1] };
 static int g_mer_stage_2x_valid[2];
 static unsigned mer_2x_mode(void) { return 0; }
+static void mer_prof_take(void) { }
 static void vid_draw_prestaged_2x(const void *a, unsigned b, unsigned c,
                                   const void *d)
 { (void)a; (void)b; (void)c; (void)d; assert(!"2x drawn with the look off"); }
