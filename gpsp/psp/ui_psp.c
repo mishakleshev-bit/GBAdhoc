@@ -1752,6 +1752,25 @@ void ui_brightness_apply(void)
    vid_set_night_dim(dim);
 }
 
+int ui_brightness_nudge(int dir)
+{
+   int b = pcfg_bright_snap(g_pcfg.brightness), n;
+
+   if (b <= 0)                        /* System: a sane step, not full */
+      n = dir < 0 ? 25 : 50;
+   else
+   {
+      n = b + (dir < 0 ? -5 : 5);
+      if (n < 5)
+         n = 5;                       /* the hard stop: never wraps */
+      if (n > 100)
+         n = 100;
+   }
+   g_pcfg.brightness = n;
+   ui_brightness_apply();
+   return n;
+}
+
 /* The menu header's right-hand cluster: console badge, then the battery;
  * under it the room ("Room 7", room_label.h) -- or LINKED during a session.
  * The ONLY place the menus name the room in their header (3.1 also printed
@@ -2090,9 +2109,13 @@ static void cht_page_reset(void);
 /* The category's rows are contiguous and in page order: this enum IS the
  * layout.  SET_CHANNEL is no config.ini key: it is the PSP's own Ad hoc
  * channel setting (adhoc_ch_*), the Wireless screen's row. */
-enum { SET_SCALE, SET_FILTER, SET_NIGHT_TINT, SET_BATT_DISP, SET_BATT_OSD,
-       SET_BRIGHTNESS, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
-       SET_VOLUME, SET_FPS, SET_CPUCLK, SET_THEME, SET_SHELL,
+enum {
+       /* Display: exactly six rows. */
+       SET_SCALE, SET_FILTER, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
+       SET_NIGHT_TINT,
+       /* System: exactly eight rows. */
+       SET_VOLUME, SET_BRIGHTNESS, SET_CPUCLK, SET_FPS, SET_BATT_DISP,
+       SET_BATT_OSD, SET_THEME, SET_SHELL,
 #ifdef REWIND
        SET_REWIND, SET_REWIND_MB,
 #endif
@@ -2142,8 +2165,8 @@ static const char *const set_cat_name[SC_COUNT]
 };
 static const char *const set_cat_info[SC_COUNT]
    __attribute__((section(".text.ui_tables"))) = {
-   "The picture, per console.",
-   "Sound, FPS counter, clock, theme, game list.",
+   "The picture, per console, and night filter.",
+   "Sound, brightness, clock, FPS, battery, theme, menu.",
    "Rewind and fast-forward.",
    "What, how and where.",
    "Buttons, stick, turbo, quick save and load prompts.",
@@ -2158,10 +2181,10 @@ static char s_ol_row[] = "Online";
 #endif
 static const char *const set_label[SET_COUNT]
    __attribute__((section(".text.ui_tables"))) = {
-   "Video scale", "Smoothing", "Blue-light filter", "Battery display",
-   "Side battery", "Brightness",
-   "Screen effect", "Colour", "Ambient bars",
-   "Volume", "FPS counter", "CPU clock", "Theme", "Menu style",
+   "Video scale", "Smoothing", "Screen effect", "Colour", "Ambient bars",
+   "Blue-light filter",
+   "Volume", "Brightness", "CPU clock", "FPS counter", "Battery display",
+   "Side battery", "Theme", "Menu style",
 #ifdef REWIND
    "Rewind", "Rewind length",
 #endif

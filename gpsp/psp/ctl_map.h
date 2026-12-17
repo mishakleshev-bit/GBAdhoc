@@ -95,7 +95,8 @@ enum
     * Triangle is never a dead button -- unless the player set Video preset
     * to none: ctl_map.video_off, ctl_video_auto()).  The last DEFAULT:
     * an existing CONFIG.INI that binds Triangle to something else keeps
-    * that.  (The rows after it -- Night filter, then the turbo buttons --
+    * that.  (The rows after it -- Night filter, the two Brightness keys,
+    * then the turbo buttons --
     * have no default, so they cannot contest it.) */
    CTL_SC_REWIND,
 #endif
@@ -103,6 +104,9 @@ enum
     * the last level used.  Unbound by default; appended so every existing
     * CONFIG.INI resolves its bindings exactly as before. */
    CTL_SC_NIGHT,
+   /* Backlight down / up, 5 % a press with hard stops at 5 and 100
+    * (ui_brightness_nudge).  Also unbound by default. */
+   CTL_SC_BRIGHT_DN, CTL_SC_BRIGHT_UP,
    /* One past the last shortcut.  The longer-chord scan (ctl_yields) stops
     * here: the rows below are not shortcuts and never take part in it. */
    CTL_SC_END,
@@ -401,6 +405,8 @@ int  ctl_yields(const ctl_map *m, int a, unsigned pad);
 #define CTL_FIRE_REWIND_PRESS 0x200u /* its press edge                      */
 #endif
 #define CTL_FIRE_NIGHT     0x400u   /* the night filter shortcut's press    */
+#define CTL_FIRE_BRIGHT_DN 0x800u   /* backlight down, one 5 % step         */
+#define CTL_FIRE_BRIGHT_UP 0x1000u  /* backlight up, one 5 % step           */
 unsigned ctl_shortcuts(const ctl_map *m, unsigned pad, unsigned pad_new);
 
 /* ---- turbo buttons (docs/CONTROL-REMAP.md section 13) --------------------

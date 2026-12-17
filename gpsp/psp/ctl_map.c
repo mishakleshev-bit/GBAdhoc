@@ -76,6 +76,8 @@ static const ctl_action_info INFO[CTL_ACTIONS] = {
    /* Appended after every existing shortcut: unbound by default, and it
     * yields so a longer chord that contains it still wins. */
    { "bind_night",        "Night filter",   0,            0,         CTL_F_YIELD },
+   { "bind_bright_dn",    "Brightness -",   0,            0,         CTL_F_YIELD },
+   { "bind_bright_up",    "Brightness +",   0,            0,         CTL_F_YIELD },
    /* Turbo buttons: unbound, and LAST (ctl_map.h).  retro_id is the game
     * button the pulse presses. */
    { "bind_turbo_a",      "Turbo A",        0,            RJ_A,      CTL_F_TURBO },
@@ -1030,6 +1032,12 @@ unsigned ctl_shortcuts(const ctl_map *m, unsigned pad, unsigned pad_new)
    if (ctl_edge(pad, pad_new, m->bind[CTL_SC_NIGHT]) &&
        !ctl_yields(m, CTL_SC_NIGHT, pad))
       f |= CTL_FIRE_NIGHT;
+   if (ctl_edge(pad, pad_new, m->bind[CTL_SC_BRIGHT_DN]) &&
+       !ctl_yields(m, CTL_SC_BRIGHT_DN, pad))
+      f |= CTL_FIRE_BRIGHT_DN;
+   if (ctl_edge(pad, pad_new, m->bind[CTL_SC_BRIGHT_UP]) &&
+       !ctl_yields(m, CTL_SC_BRIGHT_UP, pad))
+      f |= CTL_FIRE_BRIGHT_UP;
    return f;
 }
 

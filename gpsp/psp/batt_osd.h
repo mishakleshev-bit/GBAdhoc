@@ -9,6 +9,8 @@
 #ifndef BATT_OSD_H
 #define BATT_OSD_H
 
+#include <stddef.h>
+
 #define BATT_MINI_H 7
 
 /* Rows of glyph `c`, top to bottom, bit 4 = leftmost pixel; NULL for a
@@ -16,7 +18,7 @@
  * '.'). */
 static inline const unsigned char *batt_mini_rows(char c, int *w)
 {
-   static const unsigned char t[13][BATT_MINI_H] = {
+   static const unsigned char t[15][BATT_MINI_H] = {
       { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },  /* 0 */
       { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },  /* 1 */
       { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },  /* 2 */
@@ -30,15 +32,17 @@ static inline const unsigned char *batt_mini_rows(char c, int *w)
       { 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18 },  /* . */
       { 0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13 },  /* % */
       { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 },  /* V */
+      { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 },  /* F */
+      { 0x02, 0x04, 0x04, 0x08, 0x08, 0x10, 0x10 },  /* / */
    };
-   static const char idx[13] = { '0', '1', '2', '3', '4', '5', '6', '7',
-                                 '8', '9', '.', '%', 'V' };
+   static const char idx[15] = { '0', '1', '2', '3', '4', '5', '6', '7',
+                                 '8', '9', '.', '%', 'V', 'F', '/' };
    int i;
-   for (i = 0; i < 13; i++)
+   for (i = 0; i < 15; i++)
       if (idx[i] == c)
       {
          if (w)
-            *w = c == '.' ? 2 : 5;
+            *w = c == '.' ? 2 : c == '/' ? 4 : 5;
          return t[i];
       }
    if (w)
@@ -57,6 +61,60 @@ static inline int batt_mini_w(const char *s)
       if (batt_mini_rows(*s, &gw))
          w += gw + 1;
    return w > 0 ? w - 1 : 0;
+}
+
+/* The FPS chip's text compressed for the side plate: the first integer, then
+ * either "F" or, when a "(drawn)" follows, "/drawn".  "60(60) fps" -> "60F",
+ * "59 fps" -> "59F", "44(21) fps" -> "44/21".  Returns the length written
+ * (0 when there is no leading number). */
+static inline int batt_fps_compact(const char *s, char *out, size_t n)
+{
+   int a = 0, b = -1, k, slash;
+   size_t o = 0;
+   char tmp[8];
+
+   if (!s || !out || !n)
+      return 0;
+   while (*s == ' ')
+      s++;
+   if (*s < '0' || *s > '9')
+      return 0;
+   while (*s >= '0' && *s <= '9')
+      a = a * 10 + (*s++ - '0');
+   while (*s == ' ')
+      s++;
+   if (*s == '(' && s[1] >= '0' && s[1] <= '9')
+   {
+      b = 0;
+      for (s++; *s >= '0' && *s <= '9'; s++)
+         b = b * 10 + (*s - '0');
+   }
+   slash = b >= 0 && b != a;   /* decided before a is consumed below */
+   k = 0;
+   do
+   {
+      tmp[k++] = (char)('0' + a % 10);
+      a /= 10;
+   } while (a);
+   while (k > 0 && o + 1 < n)
+      out[o++] = tmp[--k];
+   if (slash)
+   {
+      if (o + 1 < n)
+         out[o++] = '/';
+      k = 0;
+      do
+      {
+         tmp[k++] = (char)('0' + b % 10);
+         b /= 10;
+      } while (b);
+      while (k > 0 && o + 1 < n)
+         out[o++] = tmp[--k];
+   }
+   else if (o + 1 < n)
+      out[o++] = 'F';
+   out[o] = '\0';
+   return (int)o;
 }
 
 /* Text x inside a bar `bar_w` wide: centred, but never closer than 4 px to

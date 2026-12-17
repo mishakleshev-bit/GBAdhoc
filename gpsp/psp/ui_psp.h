@@ -311,6 +311,11 @@ int  ui_night_toggle(void);
 /* Push g_pcfg.brightness into both layers: the ME's hardware PWM and the
  * software dimmer (video_psp.c).  Snaps the value to the 21-step scale. */
 void ui_brightness_apply(void);
+/* The Brightness - / + shortcuts: one 5 % step with HARD stops at 5 and
+ * 100 (a dark screen must never jump to full).  From System (0), down is
+ * 25 % and up is 50 %.  Applies at once, returns the new level; nothing is
+ * written to CONFIG.INI. */
+int  ui_brightness_nudge(int dir);
 void ui_ctl_warn_inject(int on);   /* harness: ui_ctl_warn (the stick note) */
 void ui_turbo_lock_inject(int on); /* harness: ui_turbo_lock (link wording) */
 

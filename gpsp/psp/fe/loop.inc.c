@@ -945,6 +945,16 @@ void frame_loop(loop_t *L, const session_ctx *S)
          osd_toast("Night filter: %s", pcfg_night_name(lvl));
       }
 
+      /* ---- Brightness shortcuts: one 5 % step, hard stops at 5 / 100 --- */
+      if (ctl_fired & (CTL_FIRE_BRIGHT_DN | CTL_FIRE_BRIGHT_UP))
+      {
+         int b = ui_brightness_nudge((ctl_fired & CTL_FIRE_BRIGHT_UP)
+                                    ? 1 : -1);
+         fe_evt("brightness_shortcut level=%d", b);
+         osd_toast_drop();
+         osd_toast("Brightness %d%%", b);
+      }
+
       /* ---- fast-forward (plan §4.4) ---------------------------------- */
       {
          int want_ff;

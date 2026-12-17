@@ -236,6 +236,24 @@ static void test_table(void)
       CHECK(ctl_shortcuts(&m, L | R, L) == CTL_FIRE_NIGHT);
       CHECK(ctl_shortcuts(&m, L | R, 0) == 0);
    }
+   /* The two brightness shortcuts, beside it and also unbound. */
+   CHECK(strcmp(ctl_info(CTL_SC_BRIGHT_DN)->key, "bind_bright_dn") == 0);
+   CHECK(strcmp(ctl_info(CTL_SC_BRIGHT_DN)->label, "Brightness -") == 0);
+   CHECK(strcmp(ctl_info(CTL_SC_BRIGHT_UP)->key, "bind_bright_up") == 0);
+   CHECK(strcmp(ctl_info(CTL_SC_BRIGHT_UP)->label, "Brightness +") == 0);
+   CHECK(ctl_default(CTL_SC_BRIGHT_DN) == 0);
+   CHECK(ctl_default(CTL_SC_BRIGHT_UP) == 0);
+   {
+      ctl_map m;
+      int s;
+      ctl_defaults(&m);
+      CHECK(ctl_assign(&m, CTL_SC_BRIGHT_DN, L | R, &s) == CTL_OK && s == -1);
+      CHECK(ctl_shortcuts(&m, L | R, L) == CTL_FIRE_BRIGHT_DN);
+      CHECK(ctl_assign(&m, CTL_SC_BRIGHT_UP, L | R, &s) == CTL_OK &&
+            s == CTL_SC_BRIGHT_DN);
+      CHECK(ctl_shortcuts(&m, L | R, L) == CTL_FIRE_BRIGHT_UP);
+      CHECK(ctl_shortcuts(&m, L | R, 0) == 0);
+   }
 }
 
 static void test_parse_format(void)
@@ -1724,12 +1742,15 @@ static void test_turbo_rewind(void)
    {
       ctl_map d;
       unsigned pad;
-      /* THE ORDER: every shortcut, Night filter last of them (appended), then
-       * the four turbo rows and nothing after. */
-      CHECK(CTL_SC_NIGHT == CTL_SC_END - 1);
+      /* THE ORDER: every shortcut, Night filter then the two Brightness
+       * keys last of them (appended), then the four turbo rows and nothing
+       * after. */
+      CHECK(CTL_SC_BRIGHT_UP == CTL_SC_END - 1);
       CHECK(CTL_SC_NIGHT == CTL_SC_REWIND + 1);
+      CHECK(CTL_SC_BRIGHT_DN == CTL_SC_NIGHT + 1);
+      CHECK(CTL_SC_BRIGHT_UP == CTL_SC_BRIGHT_DN + 1);
       CHECK(CTL_SC_REWIND == CTL_SC_CATCH + 1);
-      CHECK(CTL_TURBO_FIRST == CTL_SC_NIGHT + 1);
+      CHECK(CTL_TURBO_FIRST == CTL_SC_BRIGHT_UP + 1);
       CHECK(CTL_ACTIONS == CTL_TURBO_FIRST + CTL_TURBO_N);
       CHECK(!strcmp(ctl_info(CTL_SC_REWIND)->key, "bind_rewind"));
       CHECK(!strcmp(ctl_info(CTL_TURBO_A1)->key, "bind_turbo_a") &&

@@ -190,22 +190,31 @@ static void batt_mini_draw(int x, int y, const char *s, uint16_t col)
    }
 }
 
-__attribute__((section(".text.fe_cold2.osdbatt"), noinline))
-static void osd_side_batt(void)
+static void batt_mini_center(int x, int y, int w, const char *s, uint16_t col)
 {
-   char l1[20], l2[20];
+   batt_mini_draw(x + (w - batt_mini_w(s)) / 2, y, s, col);
+}
+
+/* The side plate: battery, and the FPS chip's compact text when there is
+ * one.  Returns 1 when the FPS went into the plate (so the big top-left chip
+ * must not be drawn), 0 otherwise. */
+__attribute__((section(".text.fe_cold2.osdbatt"), noinline))
+static int osd_side_batt(void)
+{
+   char l1[20], l2[20], fps[12];
    const char *b = NULL;
    int pct, mv, plugged, w, h, bar, bw, bh, x, y, col;
+   int fps_on = 0, fps_w = 0, plate_w, plate_h, yy;
    int corner = g_pcfg.batt_osd;
 
    if (!corner)
-      return;
+      return 0;
    /* Strictly the game: the menu, pause screen and any overlay own the
     * frame while they are up. */
    if (ui_active())
-      return;
+      return 0;
    if (!ui_batt_read(&pct, &mv, &plugged))
-      return;
+      return 0;
    if (g_pcfg.console == FE_CONSOLE_GBA)
    {
       w = 240; h = 160;
@@ -216,7 +225,7 @@ static void osd_side_batt(void)
    }
    bar = vid_side_bar_px((unsigned)w, (unsigned)h);
    if (bar < 32)
-      return;
+      return 0;
    if (g_pcfg.batt_disp == 1 && mv > 0)
       snprintf(l1, sizeof(l1), "%d.%02dV", mv / 1000, (mv % 1000) / 10);
    else if (g_pcfg.batt_disp == 2 && mv > 0)
@@ -231,25 +240,62 @@ static void osd_side_batt(void)
    if (b && batt_mini_w(b) > bw)
       bw = batt_mini_w(b);
    bh = b ? BATT_MINI_H * 2 + 2 : BATT_MINI_H;
-   x = batt_osd_x(bar, bw);
+   /* The FPS joins the plate only when its own line fits the bar. */
+   if (chip_fps_txt[0] &&
+       batt_fps_compact(chip_fps_txt, fps, sizeof(fps)) > 0)
+   {
+      int fw = batt_mini_w(fps);
+      if (batt_osd_x(bar, fw))
+      {
+         fps_w = fw;
+         fps_on = 1;
+      }
+   }
+   plate_w = bw > fps_w ? bw : fps_w;
+   x = batt_osd_x(bar, plate_w);
    if (!x)                                  /* cannot fit with its margins */
-      return;
-   y = batt_osd_y(VID_SCR_H, bh, corner);
+      return 0;
+   plate_h = bh + (fps_on ? BATT_MINI_H + 3 : 0);
+   y = batt_osd_y(VID_SCR_H, plate_h, corner);
    if (corner == 2 || corner == 4)           /* right-hand bar */
       x += VID_SCR_W - bar;
-   vid_rect(x - 2, y - 2, bw + 4, bh + 4, 0x0000, 130);
+   vid_rect(x - 2, y - 2, plate_w + 4, plate_h + 4, 0x0000, 130);
    col = !plugged && pct <= BATT_OSD_LOW ? BATT_OSD_RED
        : plugged ? BATT_OSD_GREEN : BATT_OSD_GRAY;
-   batt_mini_draw(x + (bw - batt_mini_w(l1)) / 2, y, l1, (uint16_t)col);
-   if (b)
-      batt_mini_draw(x + (bw - batt_mini_w(b)) / 2, y + BATT_MINI_H + 2, b,
-                     (uint16_t)col);
+   if (corner <= 2)
+   {
+      /* Top corners: battery at the very top, FPS under it. */
+      yy = y;
+      batt_mini_center(x, yy, plate_w, l1, (uint16_t)col);
+      if (b)
+         batt_mini_center(x, yy + BATT_MINI_H + 2, plate_w, b, (uint16_t)col);
+      if (fps_on)
+         batt_mini_center(x, yy + bh + 3, plate_w, fps, BATT_OSD_GRAY);
+   }
+   else
+   {
+      /* Bottom corners: FPS on top, battery hugging the bottom edge. */
+      yy = y;
+      if (fps_on)
+      {
+         batt_mini_center(x, yy, plate_w, fps, BATT_OSD_GRAY);
+         yy += BATT_MINI_H + 3;
+      }
+      batt_mini_center(x, yy, plate_w, l1, (uint16_t)col);
+      if (b)
+         batt_mini_center(x, yy + BATT_MINI_H + 2, plate_w, b, (uint16_t)col);
+   }
+   return fps_on;
 }
 
 __attribute__((section(".text.fe_cold"), noinline))
 static void osd_draw_body(int list)
 {
+   int took_fps = 0;
    vid_overlay_begin(0);
+   /* The side plate first: it may take the FPS into itself. */
+   if (!list)
+      took_fps = osd_side_batt();
 
    if (toast_count)
    {
@@ -267,7 +313,7 @@ static void osd_draw_body(int list)
       }
    }
 
-   if (chip_fps_txt[0])
+   if (chip_fps_txt[0] && !took_fps)
    {
       /* Top-left, mirroring the FF chip's top-right — the two are designed
        * to be on screen together (FPS is most interesting DURING FF). */

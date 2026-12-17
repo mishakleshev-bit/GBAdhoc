@@ -1059,3 +1059,70 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал `size frame_loop` 22344→22340 и `netpacket_iface` 0x0020→0x0008; `pace_frame` остался 0x0488 |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 2.4 — настройки 6/8, шорткаты яркости, единая боковая плашка Батарея + FPS
+
+### Настройки 6 / 8
+
+- `SET_*` перестроен: Display ровно шесть строк (`Video scale`,
+  `Smoothing`, `Screen effect`, `Colour`, `Ambient bars`, `Blue-light
+  filter`), System ровно восемь (`Volume`, `Brightness`, `CPU clock`,
+  `FPS counter`, `Battery display`, `Side battery`, `Theme`,
+  `Menu style`). `set_label` идёт строго в порядке enum, `set_cat_first`
+  не менялся; `SET_SHARE`, `SET_JOIN`, `SET_NETWORK` остались последними
+  ради `layout.lock`.
+- `set_cat_info`: Display «The picture, per console, and night filter.»,
+  System «Sound, brightness, clock, FPS, battery, theme, menu.».
+
+### Шорткаты яркости
+
+- Новые действия `CTL_SC_BRIGHT_DN` / `CTL_SC_BRIGHT_UP` (ключи
+  `bind_bright_dn` / `bind_bright_up`, метки `Brightness -` /
+  `Brightness +`, по умолчанию 0) и флаги `CTL_FIRE_BRIGHT_DN/UP`
+  (фронт `ctl_edge` с учётом `ctl_yields`).
+- `ui_brightness_nudge(dir)`: шаг 5 %, жёсткие упоры 5 и 100 без
+  зацикливания; из System (0) вниз включает 25 %, вверх 50 %.
+  Применяется сразу (`ui_brightness_apply`), CONFIG.INI не пишется.
+- В цикле игры оба шортката показывают `osd_toast_drop()` +
+  `"Brightness %d%%"`.
+
+### Единая боковая плашка: батарея + FPS
+
+- Мини-шрифт (`batt_osd.h`) получил `F` (5 px) и `/` (4 px).
+- `batt_fps_compact()`: первое целое, затем `F` или `/drw`, когда
+  эмулируемый и нарисованный FPS различаются: `"60(60) fps"` → `"60F"`,
+  `"59 fps"` → `"59F"`, `"44(21) fps"` → `"44/21"` (`"44/21"` = 28 px,
+  влезает в 36 px полосу с полями 4 px).
+- `osd_side_batt()` теперь возвращает `int`: рисует одну общую тёмную
+  плашку (поля 2 px) с батареей и, если FPS влезает по `batt_osd_x`,
+  строкой FPS. Верхние углы: батарея сверху, FPS ниже через 3 px;
+  нижние: FPS сверху, батарея прижата к нижнему краю. Возвращает 1,
+  когда FPS ушёл в плашку.
+- `osd_draw_body()` вызывает плашку до стандартного верхне-левого
+  FPS-блока и не рисует большой `chip_fps_txt`, если плашка его забрала.
+  При `batt_osd = 0`, `bar < 32` (Stretch / 2x) или `ui_active()` всё
+  работает как раньше.
+
+### Тесты
+
+- `test_display_profiles.c`: компактный FPS и его ширина в 36 px,
+  подписи Off/1..10 уже покрыты.
+- `test_ctl_map.c`: ключи/метки/дефолты и срабатывание
+  `CTL_SC_BRIGHT_DN/UP`, порядок «Night, Brightness -, Brightness +,
+  turbo».
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_scale2x`, `test_display_profiles`) | PASS |
+| `ctl_map` (вкл. `test_ctl_chips`) | PASS |
+| `sleep_power` (вкл. `test_psp_runtime`) | PASS |
+| `ff` (вкл. `run_ff_tests`, `test_lowlat_policy`) | PASS |
+| `fe_readme` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `645328da95b18888e42ccf94bca99cab2650f317f9f6c7581fe0c1b5e48d8d27` |
+| `gbadhoc_me.prx` | 163 202 B, SHA256 `8b8cac86e686597a5952be6e9368db4a072fd22b32bfe463ef561341adbfb4c5` (не менялся) |
+| `gpsp_adhoc.elf` | 7 607 224 B, md5 `bc5ceef3d8209060c82e3b5da440b86d` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал `size frame_loop` 22340→22400 и `netpacket_iface` 0x0008→0x0030; `pace_frame` остался 0x0488 |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
