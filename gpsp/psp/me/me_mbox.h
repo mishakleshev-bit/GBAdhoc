@@ -176,10 +176,11 @@ typedef struct me_render_desc
                                          * 0 = off                       */
    volatile unsigned int scale2x_out;    /* 512 x 321 RGB565, 64B aligned  */
    volatile unsigned int scale2x_pitch;  /* output stride in pixels       */
-   /* ME PHASE PROFILE (diagnostic): microseconds of the 1 MHz hardware
-    * counter for each phase of this render.  The ME writes them at the end
-    * through the uncached alias; the host averages them over a second and
-    * shows them in the FPS chip.  An older module leaves the host's zeros. */
+   /* ME PHASE PROFILE (diagnostic): raw ME clock ticks (COP0 Count, the
+    * CPU/PLL rate) for each phase of this render.  The ME writes them at the
+    * end through the uncached alias; the host averages them over a second,
+    * converts with the running CPU clock and shows them in the FPS chip.
+    * An older module leaves the host's zeros. */
    volatile unsigned int prof_snap_us;   /* phase 1: VRAM/OAM/palette copy */
    volatile unsigned int prof_ppu_us;    /* phase 2: me_replay_lines      */
    volatile unsigned int prof_out_us;    /* 1x uncached write-out         */

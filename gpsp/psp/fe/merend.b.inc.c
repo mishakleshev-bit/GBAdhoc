@@ -170,10 +170,11 @@ static struct fe_merend_tel
    unsigned rend_n, rend_us, rend_max;          /* ME render duration samples */
    unsigned wb_pages, wb_n;                     /* dirty VRAM pages written back */
 } merend_tel;
-/* PER-PHASE ME TIMES (me_mbox.h prof_*): microseconds from the engine's
- * 1 MHz hardware counter, summed over a one-second window and shown in the
- * FPS chip as milliseconds.  `txt` is what the chip appends; empty until a
- * window has completed (or after a teardown). */
+/* PER-PHASE ME TIMES (me_mbox.h prof_*): raw ME clock ticks (COP0 Count at
+ * the CPU/PLL rate), summed over a one-second window and shown in the FPS
+ * chip as milliseconds -- mer_prof_take converts with the running clock.
+ * `txt` is what the chip appends; empty until a window has completed (or
+ * after a teardown). */
 static struct
 {
    unsigned n;                                 /* renders in this window      */

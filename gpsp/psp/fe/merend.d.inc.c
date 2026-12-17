@@ -440,8 +440,17 @@ static void mer_prof_take(void)
       return;
    {
       unsigned n = mer_prof.n;
-      unsigned a = mer_prof.snap / n, b = mer_prof.ppu / n;
-      unsigned c = mer_prof.out / n, d = mer_prof.x2 / n;
+      unsigned mhz = (unsigned)scePowerGetCpuClockFrequency();
+      unsigned a, b, c, d;
+      if (!mhz)
+         mhz = 333;                    /* the PSP's own rate */
+      /* Ticks are CPU/PLL cycles and MHz is cycles per microsecond, so
+       * ticks / MHz is microseconds.  Asked every window: the clock can
+       * change at runtime (Settings > CPU clock). */
+      a = (mer_prof.snap / n) / mhz;
+      b = (mer_prof.ppu / n) / mhz;
+      c = (mer_prof.out / n) / mhz;
+      d = (mer_prof.x2 / n) / mhz;
       /* Milliseconds with one decimal: us / 1000 and (us / 100) % 10. */
       snprintf(mer_prof.txt, sizeof(mer_prof.txt),
                "  ME %u.%u/%u.%u/%u.%u/%u.%u ms", a / 1000, (a / 100) % 10,

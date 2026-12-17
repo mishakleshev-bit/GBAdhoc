@@ -36,14 +36,16 @@ extern "C" {
 #define VRAM_DIRTY_SHIFT 10
 #define VRAM_DIRTY_PAGES ((1024 * 96) >> VRAM_DIRTY_SHIFT)
 
-/* The 1 MHz hardware time counter (microseconds, free-running, kseg1 so it
- * needs no cache work).  The phases of one render are measured with it and
- * handed to the host in the desc's prof_* fields; the desktop module twin has
- * no such register and reads 0. */
+/* The ME's clock, in CPU ticks: Allegrex COP0 Count ($9), which counts at
+ * the CPU/PLL clock (the host converts to microseconds with the running
+ * clock).  0xBC600000 reads 0 from the Media Engine on real hardware, so it
+ * is not used.  The desktop module twin has no such register and reads 0. */
 #ifdef __mips__
 static inline unsigned int me_clock(void)
 {
-   return *(volatile unsigned int *)0xBC600000u;
+   unsigned int v;
+   __asm__ volatile("mfc0 %0, $9" : "=r"(v));
+   return v;
 }
 #else
 static inline unsigned int me_clock(void) { return 0; }

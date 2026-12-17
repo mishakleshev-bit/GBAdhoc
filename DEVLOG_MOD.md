@@ -468,3 +468,25 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; `size frame_loop` 22552→22592 и `pace_frame` 0x03c0→0x062c перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 122 076 B (без изменений) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 1.4b — счётчик ME: Allegrex COP0 Count вместо `0xBC600000`
+
+- На реальной PSP Street чтение `0xBC600000` с Media Engine возвращает 0,
+  поэтому `me_clock()` в `me_render_glue.cc` читает встроенный счётчик тактов
+  Allegrex COP0 `$9` (`mfc0 %0, $9`). Поля `prof_*` несут СЫРЫЕ такты ME
+  (за кадр ~5–15 млн, за секунду ≤ 333 млн — в unsigned int помещается с
+  запасом).
+- `mer_prof_take()` переводит средние такты за кадр в микросекунды делением
+  на текущую частоту CPU (`scePowerGetCpuClockFrequency()`, 333 при 0) и
+  только потом форматирует миллисекунды с одной десятой; частота читается
+  на каждое окно, потому что её можно сменить в Settings.
+- Комментарии `me_mbox.h` и `merend.b` обновлены: поля — такты, не
+  микросекунды.
+- `psp-objdump` по ME PRX подтверждает `mfc0 $9` на границах фаз.
+
+Итог сборки: `layout.lock release:ok` (только `pace_frame` перезаписан
+`write`), PSP-1000 boot heap 11 122 076 B, `psp-fixup-imports` чисто,
+0 предупреждений; `EBOOT.PBP` 3 416 061 B SHA256
+`22e0dbed2f80c452e69095d308419692ae3b52d1125557b469a156851bd3d2e0`,
+`gbadhoc_me.prx` 164 294 B SHA256
+`7b61d5da2696078b369efef701cf0df454f5de6497963d737aa7ca76c4cdb7fa`.
