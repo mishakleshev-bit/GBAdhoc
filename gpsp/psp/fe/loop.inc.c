@@ -942,10 +942,7 @@ void frame_loop(loop_t *L, const session_ctx *S)
          int lvl = ui_night_toggle();
          fe_evt("night_filter level=%d", lvl);
          osd_toast_drop();
-         if (lvl > 0)
-            osd_toast("Night filter: %d%%", lvl * 10);
-         else
-            osd_toast("Night filter: Off");
+         osd_toast("Night filter: %s", pcfg_night_name(lvl));
       }
 
       /* ---- fast-forward (plan §4.4) ---------------------------------- */

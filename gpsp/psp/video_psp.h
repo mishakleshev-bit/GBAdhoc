@@ -178,6 +178,10 @@ const char *vid_fx_name(int fx);
  * swap; 0 costs nothing.  Clamped to 0..10. */
 void vid_set_night_tint(int level);
 int  vid_night_tint(void);
+/* The software dimmer of the same pass: 255 = off, 52..254 = the picture
+ * multiplied by dim/255 (the low brightness steps that the hardware PWM
+ * cannot show without going dark).  Clamped to 52..255. */
+void vid_set_night_dim(int dim255);
 /* VID_FXS_* for effect `fx` at scale `scale` over a w x h source. */
 int  vid_fx_state(int fx, int scale, unsigned w, unsigned h);
 

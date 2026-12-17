@@ -991,3 +991,71 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал анкеры `pace_frame` 0x0480→0x0488 и `netpacket_iface` 0x1f48→0x0020 (переход через границу 8 KiB-страницы); `size frame_loop` не менялся |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 2.3 — подписи фильтра, боковой OSD только в игре, EMA ×8 и batt_log, гибридная яркость
+
+### Ночной фильтр
+
+- `pcfg_night_name()` (config_psp.c): `Off`, `1` .. `10` с клампом.
+  Строка Display и тост шортката показывают её, без процентов.
+
+### Боковой индикатор батареи
+
+- `osd_side_batt()` возвращается сразу при `ui_active()`: индикатор
+  рисуется строго на игровых кадрах, а меню, пауза и оверлеи его прячут.
+
+### EMA без мёртвой зоны и batt_log.csv
+
+- `batt_ema_step()` (batt_osd.h) держит дробную часть в `mv_fp` (×8):
+  `mv_fp += raw - ((mv_fp + 4) >> 3); mv = (mv_fp + 4) >> 3;`. Ошибка
+  берётся от ОКРУГЛЁННОГО значения: с `mv_fp >> 3` аккумулятор мог
+  остановиться на дроби, где целая часть уже равна raw, и залипнуть
+  навсегда. Шаг −1 мВ теперь виден не позже пятого замера и сходится
+  точно.
+- `batt_log.csv` (`.text.fe_cold2.battlog`, `noinline`): раз в 60 с, только
+  для реальной батареи и не в harness-fake, строка
+  `elapsed_s,raw_mv,ema_mv,our_pct,fw_pct,plugged,charging,bright`;
+  `fopen("a")` + `fprintf` + `fclose` каждый раз, чтобы строки пережили
+  внезапное отключение.
+
+### Гибридная яркость
+
+- Шкала: `System` (0) и `5..100` с шагом 5 (21 ступень); старые значения
+  CONFIG.INI снапаются в ближайшую ступень (`pcfg_bright_snap`).
+- `pcfg_bright_layers()` (config_psp.h):
+  - System: PWM 0, dim 255;
+  - >= 30 %: PWM `30 + ((b-30)*58 + 35)/70` (30..88), dim 255;
+  - 5..25 %: PWM 30, dim `52 + (b-5)*8` (52..212).
+- `me_bright_set()` в PRX дополнительно жёстко клампит ручной PWM в
+  30..88 (System восстанавливает `g_bright_orig`).
+- `vid_set_night_dim()` (video_psp.c, кламп 52..255, по умолчанию 255)
+  слит с ночным фильтром в один проход:
+  `r = dim; g = ((255-8*lv)*dim+127)/255; b = ((255-17*lv)*dim+127)/255;`
+  `col = 0xFF000000 | (b<<16) | (g<<8) | r`. `vid_swap()` вызывает проход
+  при `night_tint != 0 || dim < 255`.
+- `ui_brightness_apply()` применяет оба слоя сразу; её зовут загрузка
+  конфига (boot), строка Brightness и повторный `me_host_init` через
+  сохранённый PWM.
+
+### Тесты
+
+- `test_display_profiles.c`: 21 ступень яркости, снап старых значений,
+  `(pwm, dim)` на каждой ступени, окно PWM 30..88, точные края
+  30/100/5/25; сходимость EMA при шаге −1 мВ (не позже 5 замеров, затем
+  точно 3899); подписи `Off, 1..10`.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_scale2x`, `test_display_profiles`) | PASS |
+| `ctl_map` (вкл. `test_ctl_chips`) | PASS |
+| `sleep_power` (вкл. `test_psp_runtime`) | PASS |
+| `ff` (вкл. `run_ff_tests`, `test_lowlat_policy`) | PASS |
+| `fe_readme` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `0e87d49183e86f13ba5b8391772454389fe91626a3463c1391286605a86e4a71` |
+| `gbadhoc_me.prx` | 163 202 B, SHA256 `8b8cac86e686597a5952be6e9368db4a072fd22b32bfe463ef561341adbfb4c5` |
+| `gpsp_adhoc.elf` | 7 602 232 B, md5 `f5dccec9f4a4b788ee5a64577bb4295f` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал `size frame_loop` 22344→22340 и `netpacket_iface` 0x0020→0x0008; `pace_frame` остался 0x0488 |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

@@ -91,4 +91,22 @@ static inline int batt_mono_pct(int pct, int prev, int have_prev, int plugged)
    return pct;
 }
 
+/* The voltage EMA in eighths of a millivolt.  Rounding a plain integer EMA
+ * leaves a 1-4 mV dead zone (a raw reading that never moves the displayed
+ * value); keeping the fraction in *mv_fp removes it.  The error is taken
+ * against the ROUNDED current value, not its floor: with the floor the
+ * accumulator can park on a fraction where fp>>3 already equals the raw
+ * value and never move again -- the same dead zone one level down.  Each
+ * sample then moves the accumulator by the whole remaining error, and the
+ * display follows within five samples of a 1 mV step.  Returns the
+ * displayed millivolts. */
+static inline int batt_ema_step(int *mv_fp, int have, int raw)
+{
+   if (!have)
+      *mv_fp = raw * 8;
+   else
+      *mv_fp += raw - ((*mv_fp + 4) >> 3);
+   return (*mv_fp + 4) >> 3;
+}
+
 #endif /* BATT_OSD_H */

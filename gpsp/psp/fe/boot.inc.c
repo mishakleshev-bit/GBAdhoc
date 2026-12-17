@@ -244,7 +244,7 @@ static __attribute__((noinline, section(".text.fe_cold.boot_run"))) int boot_run
    vid_init();
    psp_display_apply("boot");
    vid_set_night_tint(g_pcfg.night_tint);
-   me_host_set_brightness(g_pcfg.brightness);
+   ui_brightness_apply();
    audio_start();
 /* @extract:end vol:boot_apply */
 

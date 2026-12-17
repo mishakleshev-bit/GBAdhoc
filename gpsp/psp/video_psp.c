@@ -1993,15 +1993,18 @@ int vid_flip_latched(void)
  *
  * A multiplicative quad over the finished frame, drawn into the buffer vid_swap
  * is about to show -- so it covers the game, the OSD and every menu alike.
- * Level 0 skips it entirely (one branch in vid_swap, nothing else).  Cold code:
- * it runs once per frame, but only while the filter is on, and it must not
- * crowd the pinned hot path; vid_swap itself keeps its size by calling out.
+ * Both controls at their off values skip it entirely (one branch in vid_swap,
+ * nothing else).  Cold code: it runs once per frame, but only while one of
+ * them is on, and it must not crowd the pinned hot path; vid_swap itself keeps
+ * its size by calling out.
  *
  * Colour curve, level 1..10: R = 255, G = 255 - 8 * level, B = 255 - 17 *
  * level.  Level 10 is (255, 175, 85), a warm ~2700 K amber; because the blend
  * is a MULTIPLY, black stays exactly black (0 * src = 0) and relative contrast
- * is preserved. */
+ * is preserved.  The software dimmer scales all three channels by
+ * dim/255 (R = dim), for the brightness steps below the panel's lit floor. */
 static int g_night_tint;
+static int g_night_dim = 255;
 
 void vid_set_night_tint(int level)
 {
@@ -2013,6 +2016,11 @@ int vid_night_tint(void)
    return g_night_tint;
 }
 
+void vid_set_night_dim(int dim255)
+{
+   g_night_dim = dim255 < 52 ? 52 : dim255 > 255 ? 255 : dim255;
+}
+
 /* Its own subsection of the cold tail: keeping one function must not drag the
  * whole .text.fe_cold2 into a host link that garbage-collects sections. */
 #define NIGHT_ATTR \
@@ -2020,15 +2028,17 @@ int vid_night_tint(void)
 NIGHT_ATTR static void night_tint_pass(void)
 {
    int lv = g_night_tint;
-   unsigned int g, b, col;
+   unsigned int r, g, b, col;
    cvtx_t *v;
 
-   if (lv <= 0)
+   if (lv <= 0 && g_night_dim >= 255)
       return;
-   g = (unsigned)(255 - (80 * lv) / 10);
-   b = (unsigned)(255 - (170 * lv) / 10);
-   /* ABGR 8888, the vertex and fixed colour order of the GE. */
-   col = 0xFF000000u | (b << 16) | (g << 8) | 255u;
+   r = (unsigned)g_night_dim;
+   /* The blue-light curve, then the dimmer, in 8-bit fixed point. */
+   g = (unsigned)(((255 - (80 * lv) / 10) * g_night_dim + 127) / 255);
+   b = (unsigned)(((255 - (170 * lv) / 10) * g_night_dim + 127) / 255);
+   /* ABGR 8888, the fixed colour order of the GE. */
+   col = 0xFF000000u | (b << 16) | (g << 8) | r;
 
    sceGuStart(GU_DIRECT, gu_next_list());
    VID_GU_TARGET();
@@ -2073,9 +2083,9 @@ int vid_swap(void)
     * no syscall, no flip. */
    if (!g_fb_filled)
       return 0;
-   /* The blue-light filter, over whatever this frame drew (game, OSD, menu).
-    * Level 0 is the whole test: the pass costs one branch then. */
-   if (g_night_tint)
+   /* The blue-light filter and/or software dimmer, over whatever this frame
+    * drew (game, OSD, menu).  Both off is the whole test: one branch. */
+   if (g_night_tint || g_night_dim < 255)
       night_tint_pass();
 
    /* sceGuSwapBuffers() only knows two buffers, so drive the flip directly.

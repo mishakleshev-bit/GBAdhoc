@@ -1513,7 +1513,8 @@ static void ov_backdrop(int scrim)
  * the header is then the one 3.5.0 drew, room and all.  A wrong number is
  * worse than none. */
 static struct { unsigned t_us; int have, pct, plugged;
-                int mv, have_mv;
+                int mv, mv_fp, have_mv;
+                int raw_mv, fw_pct, charging;
                 int have_pct; } g_batt;
 #ifdef GPSP_PERF_RIG
 /* Harness `ui_batt`: -1 real (default), -2 none, else percent + 1000 if on
@@ -1523,6 +1524,47 @@ void ui_batt_inject(int v) { g_batt_fake = v; g_batt.t_us = 0; }
 #else
 void ui_batt_inject(int v) { (void)v; }
 #endif
+
+/* ---- the temporary discharge log (batt_log.csv) ------------------------
+ *
+ * One short line a minute, appended and closed every time so a console that
+ * dies of an empty pack still has every line before it on the card.  It is
+ * for calibrating the PSP Street curve, so it carries both voltages and both
+ * percentages; there is no UI and no event log. */
+static unsigned g_batt_log_last, g_batt_log_s;
+
+__attribute__((section(".text.fe_cold2.battlog"), noinline))
+static void batt_log(void)
+{
+   extern char g_dir_base[];
+   unsigned now = (unsigned)sceKernelGetSystemTimeLow();
+   char path[192];
+   FILE *f;
+
+   if (!now)
+      return;                       /* host stub: no clock, nothing to time */
+   if (!g_batt_log_last)
+   {
+      g_batt_log_last = now;
+      return;
+   }
+   if (now - g_batt_log_last < 60000000u)
+      return;
+   g_batt_log_last = now;
+   g_batt_log_s += 60;
+   snprintf(path, sizeof(path), "%s/batt_log.csv", g_dir_base);
+   f = fopen(path, "a");
+   if (!f)
+      return;
+   fseek(f, 0, SEEK_END);
+   if (ftell(f) == 0)
+      fprintf(f, "elapsed_s,raw_mv,ema_mv,our_pct,fw_pct,plugged,charging,"
+                 "bright\n");
+   fprintf(f, "%u,%d,%d,%d,%d,%d,%d,%d\n", g_batt_log_s, g_batt.raw_mv,
+           g_batt.mv, g_batt.pct, g_batt.fw_pct, g_batt.plugged,
+           g_batt.charging, g_pcfg.brightness);
+   fclose(f);
+}
 
 static void batt_poll(void)
 {
@@ -1545,6 +1587,8 @@ static void batt_poll(void)
 #endif
    g_batt.plugged = scePowerIsPowerOnline() > 0 ||
                     scePowerIsBatteryCharging() > 0;
+   g_batt.charging = scePowerIsBatteryCharging();
+   g_batt.fw_pct = scePowerGetBatteryLifePercent();
    /* The PSP Street reports the pack's voltage; a percentage from a
     * calibrated curve is far closer to the truth than the firmware's
     * coarse one.  PPSSPP and a console with no sensor answer 0 (or junk):
@@ -1553,24 +1597,27 @@ static void batt_poll(void)
       int mv = scePowerGetBatteryVolt();
       if (mv >= 2500 && mv <= 4500)
       {
-         int charging = scePowerIsBatteryCharging();
-         /* EMA over eight samples: the voltage dips under load, and the
-          * percentage must not flicker with it. */
-         g_batt.mv = g_batt.have_mv ? (g_batt.mv * 7 + mv + 4) / 8 : mv;
+         /* The EMA keeps its fraction in mv_fp: no 1-4 mV dead zone. */
+         g_batt.raw_mv = mv;
+         g_batt.mv = batt_ema_step(&g_batt.mv_fp, g_batt.have_mv, mv);
          g_batt.have_mv = 1;
-         pct = batt_volt_to_pct(g_batt.mv, g_batt.plugged, charging);
+         pct = batt_volt_to_pct(g_batt.mv, g_batt.plugged, g_batt.charging);
          g_batt.have = scePowerIsBatteryExist() > 0;
       }
       else
       {
          g_batt.have_mv = 0;
-         pct = scePowerGetBatteryLifePercent();
+         g_batt.raw_mv = 0;
+         g_batt.mv = 0;
+         pct = g_batt.fw_pct;
          g_batt.have = scePowerIsBatteryExist() > 0 && pct >= 0 && pct <= 100;
       }
    }
    if (g_batt.have)
-      pct = batt_mono_pct(pct, g_batt.pct, g_batt.have_pct,
-                          g_batt.plugged);
+   {
+      pct = batt_mono_pct(pct, g_batt.pct, g_batt.have_pct, g_batt.plugged);
+      batt_log();
+   }
    g_batt.pct = pct;
    /* A reading while unplugged becomes the ceiling for the next ones; the
     * charger resets it. */
@@ -1692,6 +1739,17 @@ int ui_night_toggle(void)
    g_night_last = lvl;
    vid_set_night_tint(lvl);
    return lvl;
+}
+
+/* Both brightness layers at once: the ME's hardware PWM and the software
+ * dimmer for the steps below the panel's lit floor. */
+void ui_brightness_apply(void)
+{
+   int pwm, dim;
+   g_pcfg.brightness = pcfg_bright_snap(g_pcfg.brightness);
+   pcfg_bright_layers(g_pcfg.brightness, &pwm, &dim);
+   me_host_set_brightness(pwm);
+   vid_set_night_dim(dim);
 }
 
 /* The menu header's right-hand cluster: console badge, then the battery;
@@ -2586,10 +2644,11 @@ static void settings_adjust(int id, int dir)
       g_pcfg.batt_osd = (g_pcfg.batt_osd + 5 + dir) % 5;
       break;
    case SET_BRIGHTNESS:
-      /* Live: the ME module's brightness thread applies it within 50 ms.
-       * 0 gives the XMB's own level back. */
+      /* Live: the ME module's brightness thread applies the PWM within
+       * 50 ms, and the dimmer applies at the next swap.  0 gives the XMB's
+       * own level back. */
       g_pcfg.brightness = pcfg_bright_step(g_pcfg.brightness, dir);
-      me_host_set_brightness(g_pcfg.brightness);
+      ui_brightness_apply();
       break;
    case SET_EFFECT:
    {
@@ -2864,10 +2923,7 @@ static const char *set_value(int id, char *v, size_t n)
                                          : vid_smooth_name(g_pcfg.smooth);
       break;
    case SET_NIGHT_TINT:
-      if (g_pcfg.night_tint <= 0)
-         s = "Off";
-      else
-         snprintf(t, sizeof(t), "%d%%", g_pcfg.night_tint * 10);
+      s = pcfg_night_name(g_pcfg.night_tint);
       break;
    case SET_BATT_DISP:
       s = g_pcfg.batt_disp == 1 ? "Voltage"

@@ -333,23 +333,85 @@ int main(void)
       assert(batt_mono_pct(60, 50, 1, 0) == 50);
       assert(batt_mono_pct(60, 50, 1, 1) == 60);
       assert(batt_mono_pct(60, 50, 0, 0) == 60);
+      /* The x8 EMA has no dead zone: a -1 mV raw step shows within five
+       * samples and then settles exactly. */
+      {
+         int fp = 0, shown = batt_ema_step(&fp, 0, 3900), prev = shown;
+         int k, moved = 0;
+         assert(shown == 3900);
+         for (k = 0; k < 5; k++)
+         {
+            shown = batt_ema_step(&fp, 1, 3899);
+            assert(shown <= prev);
+            prev = shown;
+            if (shown < 3900)
+               moved = 1;
+         }
+         assert(moved && shown == 3899);
+         for (k = 0; k < 200; k++)
+            shown = batt_ema_step(&fp, 1, 3899);
+         assert(shown == 3899);
+      }
    }
-   puts("PASS side battery: 5x7 widths, in-bar geometry, monotonic discharge");
+   puts("PASS side battery: 5x7 widths, in-bar geometry, monotonic "
+        "discharge, no EMA dead zone");
 
-   /* 9. The backlight scale: 17 values, wrapping both ways, 0 = System. */
+   /* 9. The backlight scale: 21 values (System, 5..100), wrapping both
+    *    ways, and the two layers each value maps to. */
    {
-      int v = 0, n = 0;
+      int v = 0, n = 0, b;
       do
       {
          v = pcfg_bright_step(v, 1);
          n++;
       } while (v != 0 && n < 100);
-      assert(n == 17);
+      assert(n == 21);
       assert(pcfg_bright_step(0, -1) == 100);
       assert(pcfg_bright_step(100, 1) == 0);
-      assert(pcfg_bright_step(6, 1) == 7);    /* nearest step first */
+      /* Old values snap to the nearest step. */
+      assert(pcfg_bright_snap(1) == 0 && pcfg_bright_snap(2) == 0);
+      assert(pcfg_bright_snap(3) == 5 && pcfg_bright_snap(7) == 5);
+      assert(pcfg_bright_snap(8) == 10 && pcfg_bright_snap(99) == 100);
+      for (b = 0; b <= 100; b += 5)
+      {
+         int pwm, dim;
+         pcfg_bright_layers(b, &pwm, &dim);
+         assert(pwm >= 0 && pwm <= 100 && dim >= 52 && dim <= 255);
+         if (b == 0)
+            assert(pwm == 0 && dim == 255);
+         else if (b >= 30)
+         {
+            assert(dim == 255);
+            assert(pwm == 30 + ((b - 30) * 58 + 35) / 70);
+            assert(pwm >= 30 && pwm <= 88);
+         }
+         else
+         {
+            assert(pwm == 30);
+            assert(dim == 52 + (b - 5) * 8);
+         }
+      }
+      {
+         int pwm, dim;
+         pcfg_bright_layers(30, &pwm, &dim);
+         assert(pwm == 30 && dim == 255);
+         pcfg_bright_layers(100, &pwm, &dim);
+         assert(pwm == 88 && dim == 255);
+         pcfg_bright_layers(5, &pwm, &dim);
+         assert(pwm == 30 && dim == 52);
+         pcfg_bright_layers(25, &pwm, &dim);
+         assert(pwm == 30 && dim == 212);
+      }
    }
-   puts("PASS brightness scale: 17 steps, wraps both ways");
+   puts("PASS brightness scale: 21 steps, 30..88 PWM, dimmer below 30");
+
+   /* 9b. Night filter names: Off, 1..10, clamped. */
+   assert(!strcmp(pcfg_night_name(0), "Off"));
+   assert(!strcmp(pcfg_night_name(-1), "Off"));
+   assert(!strcmp(pcfg_night_name(5), "5"));
+   assert(!strcmp(pcfg_night_name(10), "10"));
+   assert(!strcmp(pcfg_night_name(11), "10"));
+   puts("PASS night filter names: Off, 1..10");
 
    /* 10. No config path: nothing persists, nothing crashes. */
    pcfg_load("");

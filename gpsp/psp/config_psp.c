@@ -58,24 +58,12 @@ const char *pcfg_ff_name(void)
    return names[pcfg_ff_mode()];
 }
 
-/* The backlight scale: fine steps at the bottom, where the panel's own
- * response is steep and the off threshold is, coarse ones above, where a
- * difference is barely visible.  100 is above the XMB's level 3. */
-static const int bright_steps[] = {
-   0, 1, 2, 3, 4, 5, 7, 10, 15, 22, 30, 40, 52, 64, 76, 88, 100
-};
-#define BRIGHT_N ((int)(sizeof(bright_steps) / sizeof(bright_steps[0])))
-
-int pcfg_bright_step(int v, int dir)
+const char *pcfg_night_name(int lv)
 {
-   int i, best = 0;
-   /* Nearest step, so a value from an older file still moves sensibly. */
-   for (i = 1; i < BRIGHT_N; i++)
-      if (v >= bright_steps[i] ||
-          bright_steps[i] - v < v - bright_steps[best])
-         best = i;
-   best = (best + (dir < 0 ? BRIGHT_N - 1 : 1)) % BRIGHT_N;
-   return bright_steps[best];
+   static const char *const names[11] = {
+      "Off", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"
+   };
+   return names[lv <= 0 ? 0 : lv >= 10 ? 10 : lv];
 }
 
 /* Decimal fps -> hundredths, without pulling in strtod (and its locale) for
@@ -371,10 +359,10 @@ void pcfg_load_doc(const char *ini_path, fe_ini_doc *doc)
    g_pcfg.batt_osd = (int)fe_ini_get_int(cfg_path, "batt_osd", 0);
    if (g_pcfg.batt_osd < 0 || g_pcfg.batt_osd > 4)
       g_pcfg.batt_osd = 0;
-   /* Backlight: 0 = System, 1..100 manual. */
-   g_pcfg.brightness = (int)fe_ini_get_int(cfg_path, "brightness", 0);
-   if (g_pcfg.brightness < 0 || g_pcfg.brightness > 100)
-      g_pcfg.brightness = 0;
+   /* Backlight: 0 = System, else the nearest 5 % step.  An old 1..100
+    * value keeps its meaning as closely as the new scale allows. */
+   g_pcfg.brightness = pcfg_bright_snap(
+      fe_ini_get_int(cfg_path, "brightness", 0));
    g_pcfg.loading_art =
       (int)fe_ini_get_int(cfg_path, "loading_art", 1) ? 1 : 0;
    g_pcfg.gbc_color_correction =

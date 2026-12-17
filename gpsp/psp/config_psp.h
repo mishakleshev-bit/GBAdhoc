@@ -556,9 +556,9 @@ typedef struct
     * a bar at least 32 px wide (Fit, 1x).  Appended. */
    int  batt_osd;
    /* BACKLIGHT BRIGHTNESS (Settings > Display, CONFIG.INI `brightness`):
-    * 0 = System (the XMB's own level, untouched), 1..100 = the manual level
-    * applied through the ME kernel module.  Walks PCFG_BRIGHT_STEPS values
-    * (pcfg_bright_step).  Appended. */
+    * 0 = System (the XMB's own level), else 5..100 in steps of 5.  The
+    * scale is pcfg_bright_step; pcfg_bright_layers turns one value into the
+    * hardware PWM and the software dimmer.  Appended. */
    int  brightness;
 } psp_config;
 
@@ -611,10 +611,59 @@ enum { PCFG_FF_1_5X, PCFG_FF_2X, PCFG_FF_3X, PCFG_FF_UNLIMITED, PCFG_FF_SMOOTH,
 int pcfg_ff_mode(void);
 void pcfg_ff_set_mode(int mode);
 const char *pcfg_ff_name(void); /* shared by settings and OSD */
-/* The backlight scale Settings walks: 0 (System), then 1..100 with fine
- * steps at the bottom (where the panel goes dark) and coarse ones above
- * (17 values, config_psp.c).  dir < 0 is backwards; it wraps. */
-int pcfg_bright_step(int v, int dir);
+/* Night filter's name, shared by the Display row and the shortcut toast:
+ * "Off", "1" .. "10" (clamped). */
+const char *pcfg_night_name(int lv);
+
+/* THE BACKLIGHT SCALE: 0 = System, then 5..100 in steps of 5 (21 values).
+ * Any stored value snaps to the nearest one.  pcfg_bright_step walks it
+ * (dir < 0 backwards, wrapping); pcfg_bright_layers maps a value to the two
+ * things that dim the screen:
+ *
+ *   System:  PWM 0 (the XMB's level back), dim 255 (off)
+ *   >= 30 %: PWM 30..88 -- the PSP Street's lit window, 30 about XMB level
+ *            1 and 88 its top -- and dim 255: pure hardware light
+ *   5..25 %: PWM 30 (still lit) and the software dimmer 52..212
+ *
+ * The panel does not light below PWM 30, so a manual request never goes
+ * there; the ME kernel clamps again. */
+static inline int pcfg_bright_snap(long v)
+{
+   if (v <= 0)
+      return 0;
+   if (v >= 100)
+      return 100;
+   v = ((v + 2) / 5) * 5;
+   return v <= 0 ? 0 : v >= 100 ? 100 : (int)v;
+}
+
+static inline int pcfg_bright_step(int v, int dir)
+{
+   v = pcfg_bright_snap(v);
+   if (dir < 0)
+      return v == 0 ? 100 : v - 5;
+   return v >= 100 ? 0 : v + 5;
+}
+
+static inline void pcfg_bright_layers(int b, int *pwm, int *dim)
+{
+   b = pcfg_bright_snap(b);
+   if (b <= 0)
+   {
+      *pwm = 0;                       /* System: the XMB's level */
+      *dim = 255;
+   }
+   else if (b >= 30)
+   {
+      *dim = 255;                     /* pure hardware light */
+      *pwm = 30 + ((b - 30) * (88 - 30) + 35) / 70;
+   }
+   else
+   {
+      *pwm = 30;                      /* the panel's lit floor */
+      *dim = 52 + (b - 5) * 8;         /* 5 % 52 .. 25 % 212 */
+   }
+}
 
 /* Reads a decimal frame rate ("40", "40.5", "40.00") from `ini` as hundredths,
  * clamped to PCFG_SESSION_FPS_MIN..MAX.  Returns `def` when the key is absent

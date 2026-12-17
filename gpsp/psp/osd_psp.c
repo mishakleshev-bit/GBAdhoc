@@ -200,6 +200,10 @@ static void osd_side_batt(void)
 
    if (!corner)
       return;
+   /* Strictly the game: the menu, pause screen and any overlay own the
+    * frame while they are up. */
+   if (ui_active())
+      return;
    if (!ui_batt_read(&pct, &mv, &plugged))
       return;
    if (g_pcfg.console == FE_CONSOLE_GBA)

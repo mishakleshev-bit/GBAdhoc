@@ -308,6 +308,9 @@ int  ui_batt_read(int *pct, int *mv, int *plugged);
  * 50 %), on -> off.  Returns the level now in force (0 = off).  Never writes
  * CONFIG.INI. */
 int  ui_night_toggle(void);
+/* Push g_pcfg.brightness into both layers: the ME's hardware PWM and the
+ * software dimmer (video_psp.c).  Snaps the value to the 21-step scale. */
+void ui_brightness_apply(void);
 void ui_ctl_warn_inject(int on);   /* harness: ui_ctl_warn (the stick note) */
 void ui_turbo_lock_inject(int on); /* harness: ui_turbo_lock (link wording) */
 

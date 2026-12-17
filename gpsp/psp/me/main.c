@@ -359,6 +359,16 @@ static void me_bright_set(int lv)
 {
    if (lv <= 0)
       lv = g_bright_orig;          /* System: the XMB's own level */
+   else
+   {
+      /* PSP Street's lit window: below 30 the panel is off, 30 is about
+       * XMB level 1, 88 its top (100 goes dark).  The host already maps
+       * into it; this is the second, hard clamp. */
+      if (lv < 30)
+         lv = 30;
+      if (lv > 88)
+         lv = 88;
+   }
    if (lv < 1)
       lv = 1;
    if (lv > 100)
