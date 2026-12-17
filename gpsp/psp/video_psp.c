@@ -571,7 +571,6 @@ const char *vid_smooth_name(int smooth)
         : smooth == VID_SMOOTH_SCALE2X_SHARP ? "scale2x sharp"
         : smooth == VID_SMOOTH_CRISP2X ? "crisp 2x"
         : smooth == VID_SMOOTH_REVERSE_AA ? "reverse-aa 2x"
-        : smooth == VID_SMOOTH_DDT2X ? "ddt 2x"
         : smooth == VID_SMOOTH_BILINEAR ? "bilinear" : "nearest";
 }
 
@@ -1096,9 +1095,6 @@ SCALE2X_ATTR static void scale2x_pick(const uint16_t *src, unsigned w,
       break;
    case VID_SMOOTH_REVERSE_AA:
       reverse_aa2x_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
-      break;
-   case VID_SMOOTH_DDT2X:
-      ddt2x_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);
       break;
    default:
       scale2x_sharp_rgb565(src, w, h, STAGE_STRIDE, dst, SHARP_STRIDE);

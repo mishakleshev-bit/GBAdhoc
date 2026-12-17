@@ -24,7 +24,13 @@ extern "C" {
                               * me_capture_frame (video.h), GBA_SCREEN_PITCH */
 }
 #include "me_mbox.h"
-#include "../scale2x.h"     /* the shared EPX kernel (host tests run it too) */
+/* The 2x buffer is written CACHED on the engine (scale2x.h SCALE2X_ME_CACHE):
+ * each output row is claimed, written and written back line by line, instead
+ * of paying uncached read-modify-write through the bus. */
+#ifdef __mips__
+#define SCALE2X_ME_CACHE
+#endif
+#include "../scale2x.h"     /* the shared 2x kernels (host tests run them too) */
 
 /* Must match gba_memory.h -- the ME does not include it. */
 #define VRAM_DIRTY_SHIFT 10
@@ -252,15 +258,18 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    }
    /* SCALE2X (me_mbox.h, psp/scale2x.h): the 2x picture of the frame just
     * written, into the host's 512-pitch buffer.  AFTER the write-out, so
-    * `out`, its checksum and every reader of them are untouched; the ME
-    * writes uncached, so no cache op is needed here, and the GE samples the
-    * result as a texture.  scale2x_en names the kernel; an unknown code is
-    * ignored rather than guessed. */
+    * `out`, its checksum and every reader of them are untouched.  The buffer
+    * is written through the ME's D-CACHE (SCALE2X_ME_CACHE): the kernels
+    * claim each line, write it and write it back; the `sync` below retires
+    * every writeback before the mailbox can say the render is done.  The
+    * GE samples the result as a texture.  scale2x_en names the kernel; an
+    * unknown code is ignored rather than guessed. */
    if (d->scale2x_magic == ME_SCALE2X_MAGIC && d->scale2x_en &&
-       d->scale2x_out && !(d->scale2x_out & 3u) &&
+       d->scale2x_out && !(d->scale2x_out & 63u) &&
+       !(d->scale2x_pitch & 31u) &&
        d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)
    {
-      u16 *dst = (u16 *)(d->scale2x_out | 0x40000000u);
+      u16 *dst = (u16 *)(d->scale2x_out & ~0x40000000u);
       switch (d->scale2x_en)
       {
       case ME_SCALE2X_SHARP:
@@ -275,11 +284,12 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
          reverse_aa2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
                             GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
          break;
-      case ME_SCALE2X_DDT:
-         ddt2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
-                      GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
-         break;
       }
+#ifdef __mips__
+      /* Every writeback the kernels started is in RAM before the host can
+       * read the picture (and before done_seq publishes this render). */
+      __asm__ volatile("sync" ::: "memory");
+#endif
    }
    return sum;
 }

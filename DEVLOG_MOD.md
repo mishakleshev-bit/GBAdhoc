@@ -383,3 +383,52 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; три анкера перезаписаны `write` (`size frame_loop` 22380→22556, `pace_frame` 0x03e8→0x03f8, `netpacket_iface` 0x1f38→0x1f58); аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 122 076 B (было 11 130 268; −8 192 — рост образа, не страница пина) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 1.3 — три 2x-ядра, кэшируемая запись 2x на Media Engine, ранний выход reverse-AA
+
+### Удаление ddt 2x
+
+- `ddt2x_rgb565`, `ddt_diff`, `ddt_ch` удалены из `scale2x.h`;
+  `ME_SCALE2X_DDT` — из `me_mbox.h` и `me_render_glue.cc`;
+  `VID_SMOOTH_DDT2X` — из `video_psp.h` (`VID_SMOOTH_MODES = 6`).
+- Обновлены `merend.d.inc.c` (`mer_2x_mode`), `video_psp.c` (`vid_smooth_name`,
+  `scale2x_pick`), `ui_psp.c` (`set_info`) и тесты (`test_scale2x.c`,
+  `test_video_geometry.c`, `test_display_profiles.c`).
+- Остались три быстрых ядра: `scale2x sharp`, `crisp 2x`, `reverse-aa 2x`.
+
+### Кэшируемая запись 2x-буфера на Media Engine
+
+- `me_render_glue.cc` определяет `SCALE2X_ME_CACHE` только под `__mips__`,
+  проверяет `!(scale2x_out & 63)` и `!(scale2x_pitch & 31)`, передаёт ядрам
+  КЭШИРУЕМЫЙ указатель (`scale2x_out & ~0x40000000`) и после ядра выполняет
+  `sync` (под `#ifdef __mips__`) до публикации результата в mailbox.
+- `scale2x.h`: при `SCALE2X_ME_CACHE` каждая выходная строка захватывается
+  `cache 0x18` (Create Dirty Exclusive) по 64-байтовым линиям, пишется
+  напрямую в кэш (без `row1[256]`) и сразу после строки сбрасывается
+  `cache 0x1b` (Hit Writeback Invalidate); для последней строки сначала
+  копируется `r1` в `edge` (с захватом), затем сбрасываются `r0`, `r1` и
+  `edge`. В `video_psp.c` и хост-тестах макрос не определён — прежняя
+  логика с `row1`.
+- `psp-objdump` по `gbadhoc_me.prx` подтверждает циклы `cache 0x18` /
+  `cache 0x1b` и `sync`.
+
+### reverse-AA
+
+- В `raa_ch()` при `t16 == 0 && s16 == 0` все четыре субпикселя сразу равны
+  `ev` (без 4× сдвига и клампа): побитово эквивалентно полной формуле, что и
+  проверяет независимый эталон в `test_scale2x.c`.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `test_scale2x` (3 ядра против наивных эталонов, 1x1/2x2/3x3/240x160/260x4, +1 края, канарейки, ASan/UBSan) | PASS |
+| `video_buffers` (весь набор) | PASS |
+| `ctl_map` (4 варианта таблицы) | PASS |
+| `test_ctl_chips`, `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `58d8269d86e7533c44dfeae322f1a250f47853ac8f8192387be356853fb8eeda` |
+| `gbadhoc_me.prx` | 164 038 B, SHA256 `3aa60e0098af311ea0787e5cc6c7b3115971b2bf95d2e610cb6257f4f2b997a3` |
+| `gpsp_adhoc.elf` | 7 588 484 B, md5 `e46b2018bc6204903dbf577ab89c87c9` |
+| `layout.lock` | `release:ok`, без `--spend-page`; три анкера перезаписаны `write` (`size frame_loop` 22556→22552, `pace_frame` 0x03f8→0x03c0, `netpacket_iface` 0x1f58→0x1f40); аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 122 076 B (как в Шаге 1.2) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

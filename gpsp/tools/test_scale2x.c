@@ -4,7 +4,7 @@
  * no fast paths, no row buffering) is compared against the real one over
  * random pictures and every small size, with canaries around the written
  * region: the EPX corner guard, the crisp mask, the reverse-AA cross and the
- * DDT weights all have to agree bit for bit, and nothing outside
+ * and the reverse-AA weights all have to agree bit for bit, and nothing outside
  * (2h + 1) rows of (2w + 1) columns may be written.  Hand-computed cases pin
  * the corners the guard exists for, and the fixed sizes cover 1x1, 2x2, 3x3,
  * the real 240x160 picture and a 260-wide one (the > 256 fallback).
@@ -167,76 +167,6 @@ static void ref_raa(const uint16_t *s, unsigned w, unsigned h, unsigned sp,
       d[(2 * h) * dp + x] = d[(2 * h - 1) * dp + x];
 }
 
-static unsigned r_diff(uint16_t p, uint16_t q)
-{
-   int c0 = (p & 31) - (q & 31);
-   int c1 = (int)((p >> 5) & 63) - (int)((q >> 5) & 63);
-   int c2 = (int)(p >> 11) - (int)(q >> 11);
-   return (unsigned)(abs(c0) + (abs(c1) << 1) + abs(c2));
-}
-
-static void r_ddt_ch(int *o, int a, int b, int c, int d, int wd1, int wd2,
-                     int sh, int mask)
-{
-   int av = (a >> sh) & mask, bv = (b >> sh) & mask;
-   int cv = (c >> sh) & mask, dv = (d >> sh) & mask;
-   int e0, e1, e2, e3;
-
-   if (wd1 < wd2)
-   {
-      e0 = (7 * av + dv + 4) >> 3;
-      e1 = (3 * av + 4 * bv + dv + 4) >> 3;
-      e2 = (3 * av + 4 * cv + dv + 4) >> 3;
-      e3 = (3 * av + 5 * dv + 4) >> 3;
-   }
-   else if (wd2 < wd1)
-   {
-      e0 = (6 * av + bv + cv + 4) >> 3;
-      e1 = (2 * av + 5 * bv + cv + 4) >> 3;
-      e2 = (2 * av + bv + 5 * cv + 4) >> 3;
-      e3 = (2 * dv + 3 * bv + 3 * cv + 4) >> 3;
-   }
-   else
-   {
-      e0 = (49 * av + 7 * bv + 7 * cv + dv + 32) >> 6;
-      e1 = (21 * av + 35 * bv + 3 * cv + 5 * dv + 32) >> 6;
-      e2 = (21 * av + 3 * bv + 35 * cv + 5 * dv + 32) >> 6;
-      e3 = (9 * av + 15 * bv + 15 * cv + 25 * dv + 32) >> 6;
-   }
-   o[0] |= e0 << sh;
-   o[1] |= e1 << sh;
-   o[2] |= e2 << sh;
-   o[3] |= e3 << sh;
-}
-
-static void ref_ddt(const uint16_t *s, unsigned w, unsigned h, unsigned sp,
-                    uint16_t *d, unsigned dp)
-{
-   unsigned x, y;
-   for (y = 0; y < h; y++)
-      for (x = 0; x < w; x++)
-      {
-         unsigned xp = x + 1 < w ? x + 1 : x;
-         unsigned yp = y + 1 < h ? y + 1 : y;
-         int A = s[y * sp + x], B = s[y * sp + xp];
-         int C = s[yp * sp + x], D = s[yp * sp + xp];
-         int wd1 = (int)r_diff((uint16_t)A, (uint16_t)D);
-         int wd2 = (int)r_diff((uint16_t)B, (uint16_t)C);
-         int o[4] = { 0, 0, 0, 0 };
-         r_ddt_ch(o, A, B, C, D, wd1, wd2, 0, 31);
-         r_ddt_ch(o, A, B, C, D, wd1, wd2, 5, 63);
-         r_ddt_ch(o, A, B, C, D, wd1, wd2, 11, 31);
-         d[(2 * y) * dp + 2 * x]         = (uint16_t)o[0];
-         d[(2 * y) * dp + 2 * x + 1]     = (uint16_t)o[1];
-         d[(2 * y + 1) * dp + 2 * x]     = (uint16_t)o[2];
-         d[(2 * y + 1) * dp + 2 * x + 1] = (uint16_t)o[3];
-      }
-   for (y = 0; y < 2 * h; y++)
-      d[y * dp + 2 * w] = d[y * dp + 2 * w - 1];
-   for (x = 0; x < 2 * w + 1; x++)
-      d[(2 * h) * dp + x] = d[(2 * h - 1) * dp + x];
-}
-
 /* One picture through both, with canaries around the written region. */
 static void compare(s2x_fn kern, s2x_fn ref, const char *name, const uint16_t *s,
                     unsigned w, unsigned h, unsigned sp, unsigned dp)
@@ -355,7 +285,6 @@ static void random_pictures(void)
       { scale2x_sharp_rgb565, ref_sharp, "sharp" },
       { crisp2x_rgb565,       ref_crisp, "crisp" },
       { reverse_aa2x_rgb565,  ref_raa,   "raa"   },
-      { ddt2x_rgb565,         ref_ddt,   "ddt"   },
    };
    unsigned w, h, n, i, j;
 
@@ -407,11 +336,9 @@ static void guards(void)
    unsigned i;
    for (i = 0; i < 64; i++) out[i] = CANARY;
    reverse_aa2x_rgb565(src, 0, 1, 1, out, 4);
-   ddt2x_rgb565(src, 1, 0, 1, out, 4);
    scale2x_sharp_rgb565(src, 2, 2, 2, out, 4);      /* 4 < 2*2 + 1 */
    crisp2x_rgb565(src, 2, 2, 2, out, 5);            /* odd pitch */
    crisp2x_rgb565(NULL, 2, 2, 2, out, 6);
-   ddt2x_rgb565(src, 2, 2, 2, NULL, 6);
    for (i = 0; i < 64; i++)
       assert(out[i] == CANARY);
 }

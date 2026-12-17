@@ -1,7 +1,7 @@
 /* scale2x.h -- the 2x upscalers shared by the Media Engine, the CPU video
  * path and the host tests.  Header-only, no PSP headers: C and C++.
  *
- * Four kernels, all on the same contract:
+ * Three kernels, all on the same contract:
  *
  *   - the source is a w x h RGB565 picture at src_pitch_px;
  *   - the output is (2h + 1) rows of (2w + 1) columns: column 2w repeats the
@@ -12,16 +12,21 @@
  *   - nothing is written for an empty picture or a pitch that cannot hold a
  *     row.
  *
- * WRITE ORDER (the Media Engine's memory is uncached, 0x40000000): the top
- * output row streams straight to dst and the bottom row is built in a cached
- * row1[256] on the stack, then drained in one sequential pass.  Two
- * interleaved uncached streams 1 KiB apart defeat the ME's write buffer; one
- * at a time keeps its bursts whole.  A picture wider than 256 falls back to
- * interleaved direct writes.
+ * WRITE ORDER.  By default the top output row streams straight to dst and the
+ * bottom row is built in a cached row1[256] on the stack, then drained in one
+ * sequential pass: two interleaved uncached streams 1 KiB apart defeat the
+ * ME's write buffer, one at a time keeps its bursts whole.  A picture wider
+ * than 256 falls back to interleaved direct writes.
+ *
+ * SCALE2X_ME_CACHE (the Media Engine only, set by me_render_glue.cc) replaces
+ * that with cached rows: each output row is claimed dirty-exclusive
+ * (cache 0x18), written in place, and written back line by line
+ * (cache 0x1b), so the ME never pays an uncached read-modify-write and the
+ * mailbox is published only after the flushes (the glue's `sync`).
  *
  * SCALE2X_ATTR lets the includer place the kernels: video_psp.c pins them into
  * its cold tail (so the CPU fallback's code does not crowd the frontend pins),
- * the Media Engine build leaves it empty and gets them inlined at -O2.
+ * the Media Engine build leaves it empty and lets -O2 decide.
  */
 #ifndef SCALE2X_H
 #define SCALE2X_H
@@ -34,6 +39,29 @@
 
 /* The cached row1 is 256 pixels: every GBA / GB picture is at most 240 wide. */
 #define SCALE2X_ROW1 256
+
+#ifdef SCALE2X_ME_CACHE
+/* The ME's destination is CACHED memory here (me_render_glue.cc): one whole
+ * cache line at a time, claimed before it is written and written back after.
+ * A plain store to an unclaimed line would FETCH it from RAM first, only to
+ * overwrite it.  `bytes` is rounded up to whole lines; the caller keeps that
+ * inside the row's stride. */
+SCALE2X_ATTR static inline void s2x_claim_row(void *row, unsigned bytes)
+{
+   unsigned char *p = (unsigned char *)row;
+   unsigned char *end = p + ((bytes + 63u) & ~63u);
+   for (; p < end; p += 64)
+      __asm__ volatile("cache 0x18, 0(%0)" : : "r"(p) : "memory");
+}
+
+SCALE2X_ATTR static inline void s2x_flush_row(void *row, unsigned bytes)
+{
+   unsigned char *p = (unsigned char *)row;
+   unsigned char *end = p + ((bytes + 63u) & ~63u);
+   for (; p < end; p += 64)
+      __asm__ volatile("cache 0x1b, 0(%0)" : : "r"(p) : "memory");
+}
+#endif /* SCALE2X_ME_CACHE */
 
 SCALE2X_ATTR static inline int s2x_abs(int v)
 {
@@ -69,13 +97,17 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
                                                     unsigned dst_pitch_px)
 {
    unsigned x, y;
+#ifndef SCALE2X_ME_CACHE
    uint32_t row1[SCALE2X_ROW1];
    int small;
+#endif
 
    if (!src || !dst || !src_w || !src_h || !src_pitch_px ||
        dst_pitch_px < 2 * src_w + 1 || (dst_pitch_px & 1))
       return;
+#ifndef SCALE2X_ME_CACHE
    small = src_w <= SCALE2X_ROW1;
+#endif
 
    for (y = 0; y < src_h; y++)
    {
@@ -85,7 +117,14 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
       uint16_t *r0 = dst + (2 * y) * dst_pitch_px;
       uint16_t *r1 = dst + (2 * y + 1) * dst_pitch_px;
       uint32_t *o0 = (uint32_t *)r0;
+#ifdef SCALE2X_ME_CACHE
+      uint32_t *o1w = (uint32_t *)r1;
+      unsigned row_bytes = (2 * src_w + 1) * sizeof(uint16_t);
+      s2x_claim_row(r0, row_bytes);
+      s2x_claim_row(r1, row_bytes);
+#else
       uint32_t *o1w = small ? row1 : (uint32_t *)r1;
+#endif
       uint16_t e1_last = 0, e3_last = 0;
 
       for (x = 0; x < src_w; x++)
@@ -113,11 +152,14 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
          e3_last = e3;
       }
       r0[2 * src_w] = e1_last;
+#ifndef SCALE2X_ME_CACHE
       if (small)
          for (x = 0; x < src_w; x++)
             ((uint32_t *)r1)[x] = row1[x];
+#endif
       r1[2 * src_w] = e3_last;
 
+#ifndef SCALE2X_ME_CACHE
       if (y + 1 == src_h)
       {
          uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
@@ -136,6 +178,21 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
             edge[2 * src_w] = ((uint16_t *)last)[2 * src_w];
          }
       }
+#else
+      if (y + 1 == src_h)
+      {
+         uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
+         uint32_t *eo = (uint32_t *)edge, *l1 = (uint32_t *)r1;
+         s2x_claim_row(edge, row_bytes);
+         for (x = 0; x < src_w; x++)
+            eo[x] = l1[x];
+         edge[2 * src_w] = r1[2 * src_w];
+      }
+      s2x_flush_row(r0, row_bytes);
+      s2x_flush_row(r1, row_bytes);
+      if (y + 1 == src_h)
+         s2x_flush_row((uint16_t *)dst + (2 * src_h) * dst_pitch_px, row_bytes);
+#endif
    }
 }
 
@@ -191,13 +248,17 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
                                                unsigned dst_pitch_px)
 {
    unsigned x, y;
+#ifndef SCALE2X_ME_CACHE
    uint32_t row1[SCALE2X_ROW1];
    int small;
+#endif
 
    if (!src || !dst || !src_w || !src_h || !src_pitch_px ||
        dst_pitch_px < 2 * src_w + 1 || (dst_pitch_px & 1))
       return;
+#ifndef SCALE2X_ME_CACHE
    small = src_w <= SCALE2X_ROW1;
+#endif
 
    for (y = 0; y < src_h; y++)
    {
@@ -207,7 +268,14 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
       uint16_t *r0 = dst + (2 * y) * dst_pitch_px;
       uint16_t *r1 = dst + (2 * y + 1) * dst_pitch_px;
       uint32_t *o0 = (uint32_t *)r0;
+#ifdef SCALE2X_ME_CACHE
+      uint32_t *o1w = (uint32_t *)r1;
+      unsigned row_bytes = (2 * src_w + 1) * sizeof(uint16_t);
+      s2x_claim_row(r0, row_bytes);
+      s2x_claim_row(r1, row_bytes);
+#else
       uint32_t *o1w = small ? row1 : (uint32_t *)r1;
+#endif
       uint32_t p_last = 0;
       uint16_t s_last = 0;
 
@@ -240,11 +308,14 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
          o1w[x] = p_last;
       }
       r0[2 * src_w] = s_last;
+#ifndef SCALE2X_ME_CACHE
       if (small)
          for (x = 0; x < src_w; x++)
             ((uint32_t *)r1)[x] = row1[x];
+#endif
       r1[2 * src_w] = s_last;
 
+#ifndef SCALE2X_ME_CACHE
       if (y + 1 == src_h)
       {
          uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
@@ -263,6 +334,21 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
             edge[2 * src_w] = ((uint16_t *)lastr)[2 * src_w];
          }
       }
+#else
+      if (y + 1 == src_h)
+      {
+         uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
+         uint32_t *eo = (uint32_t *)edge, *l1 = (uint32_t *)r1;
+         s2x_claim_row(edge, row_bytes);
+         for (x = 0; x < src_w; x++)
+            eo[x] = l1[x];
+         edge[2 * src_w] = s_last;
+      }
+      s2x_flush_row(r0, row_bytes);
+      s2x_flush_row(r1, row_bytes);
+      if (y + 1 == src_h)
+         s2x_flush_row((uint16_t *)dst + (2 * src_h) * dst_pitch_px, row_bytes);
+#endif
    }
 }
 
@@ -311,6 +397,16 @@ SCALE2X_ATTR static inline void raa_ch(unsigned *o,
       s16 = s2x_clamp(7 * (fv - dv) - 3 * ((dv - d1v) + (f1v - fv)),
                       -lim, lim);
    }
+   if (t16 == 0 && s16 == 0)
+   {
+      /* Nothing to correct: the four outputs are the centre. */
+      unsigned v = (unsigned)ev << sh;
+      o[0] |= v;
+      o[1] |= v;
+      o[2] |= v;
+      o[3] |= v;
+      return;
+   }
    o[0] |= (unsigned)s2x_clamp((32 * ev - s16 - t16 + 16) >> 5, 0,
                               (int)mask) << sh;
    o[1] |= (unsigned)s2x_clamp((32 * ev + s16 - t16 + 16) >> 5, 0,
@@ -329,13 +425,17 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
                                                     unsigned dst_pitch_px)
 {
    unsigned x, y;
+#ifndef SCALE2X_ME_CACHE
    uint32_t row1[SCALE2X_ROW1];
    int small;
+#endif
 
    if (!src || !dst || !src_w || !src_h || !src_pitch_px ||
        dst_pitch_px < 2 * src_w + 1 || (dst_pitch_px & 1))
       return;
+#ifndef SCALE2X_ME_CACHE
    small = src_w <= SCALE2X_ROW1;
+#endif
 
    for (y = 0; y < src_h; y++)
    {
@@ -345,7 +445,14 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
       uint16_t *r0 = dst + (2 * y) * dst_pitch_px;
       uint16_t *r1 = dst + (2 * y + 1) * dst_pitch_px;
       uint32_t *o0 = (uint32_t *)r0;
+#ifdef SCALE2X_ME_CACHE
+      uint32_t *o1w = (uint32_t *)r1;
+      unsigned row_bytes = (2 * src_w + 1) * sizeof(uint16_t);
+      s2x_claim_row(r0, row_bytes);
+      s2x_claim_row(r1, row_bytes);
+#else
       uint32_t *o1w = small ? row1 : (uint32_t *)r1;
+#endif
       uint16_t e1_last = 0, e3_last = 0;
 
       for (x = 0; x < src_w; x++)
@@ -395,11 +502,14 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
          e3_last = e3;
       }
       r0[2 * src_w] = e1_last;
+#ifndef SCALE2X_ME_CACHE
       if (small)
          for (x = 0; x < src_w; x++)
             ((uint32_t *)r1)[x] = row1[x];
+#endif
       r1[2 * src_w] = e3_last;
 
+#ifndef SCALE2X_ME_CACHE
       if (y + 1 == src_h)
       {
          uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
@@ -418,146 +528,21 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
             edge[2 * src_w] = ((uint16_t *)lastr)[2 * src_w];
          }
       }
-   }
-}
-
-/* ------------------------------------------------------------------------
- * DDT 2x: distance-directed interpolation over each 2x2 source cell.
- *
- * The cell is A B / C D (clamped).  The diagonal distances wd1 = |A - D|
- * and wd2 = |B - C| (a symmetric, channel-weighted sum) decide which
- * diagonal is the edge: closer neighbours get more weight, and the two
- * distances equal is a 4x4-style blend.  Each of the four output pixels is
- * a barycentric mix of the four corners; the formulas are convex, so no
- * channel can overflow.
- * ---------------------------------------------------------------------- */
-SCALE2X_ATTR static inline unsigned ddt_diff(uint16_t p, uint16_t q)
-{
-   int c0 = (int)(p & 31) - (int)(q & 31);
-   int c1 = (int)((p >> 5) & 63) - (int)((q >> 5) & 63);
-   int c2 = (int)(p >> 11) - (int)(q >> 11);
-   return (unsigned)(s2x_abs(c0) + (s2x_abs(c1) << 1) + s2x_abs(c2));
-}
-
-SCALE2X_ATTR static inline void ddt_ch(unsigned *o, unsigned a, unsigned b,
-                                       unsigned c, unsigned d, int wd1,
-                                       int wd2, unsigned sh, unsigned mask)
-{
-   int av = (int)((a >> sh) & mask), bv = (int)((b >> sh) & mask);
-   int cv = (int)((c >> sh) & mask), dv = (int)((d >> sh) & mask);
-   int e0, e1, e2, e3;
-
-   if (wd1 < wd2)
-   {
-      e0 = (7 * av + dv + 4) >> 3;
-      e1 = (3 * av + 4 * bv + dv + 4) >> 3;
-      e2 = (3 * av + 4 * cv + dv + 4) >> 3;
-      e3 = (3 * av + 5 * dv + 4) >> 3;
-   }
-   else if (wd2 < wd1)
-   {
-      e0 = (6 * av + bv + cv + 4) >> 3;
-      e1 = (2 * av + 5 * bv + cv + 4) >> 3;
-      e2 = (2 * av + bv + 5 * cv + 4) >> 3;
-      e3 = (2 * dv + 3 * bv + 3 * cv + 4) >> 3;
-   }
-   else
-   {
-      e0 = (49 * av + 7 * bv + 7 * cv + dv + 32) >> 6;
-      e1 = (21 * av + 35 * bv + 3 * cv + 5 * dv + 32) >> 6;
-      e2 = (21 * av + 3 * bv + 35 * cv + 5 * dv + 32) >> 6;
-      e3 = (9 * av + 15 * bv + 15 * cv + 25 * dv + 32) >> 6;
-   }
-   o[0] |= (unsigned)e0 << sh;
-   o[1] |= (unsigned)e1 << sh;
-   o[2] |= (unsigned)e2 << sh;
-   o[3] |= (unsigned)e3 << sh;
-}
-
-SCALE2X_ATTR static inline void ddt2x_rgb565(const uint16_t *src,
-                                             unsigned src_w,
-                                             unsigned src_h,
-                                             unsigned src_pitch_px,
-                                             uint16_t *dst,
-                                             unsigned dst_pitch_px)
-{
-   unsigned x, y;
-   uint32_t row1[SCALE2X_ROW1];
-   int small;
-
-   if (!src || !dst || !src_w || !src_h || !src_pitch_px ||
-       dst_pitch_px < 2 * src_w + 1 || (dst_pitch_px & 1))
-      return;
-   small = src_w <= SCALE2X_ROW1;
-
-   for (y = 0; y < src_h; y++)
-   {
-      const uint16_t *re = src + y * src_pitch_px;
-      const uint16_t *rh = src + (y + 1 < src_h ? y + 1 : y) * src_pitch_px;
-      uint16_t *r0 = dst + (2 * y) * dst_pitch_px;
-      uint16_t *r1 = dst + (2 * y + 1) * dst_pitch_px;
-      uint32_t *o0 = (uint32_t *)r0;
-      uint32_t *o1w = small ? row1 : (uint32_t *)r1;
-      uint16_t e1_last = 0, e3_last = 0;
-      /* The cell's left column slides: this iteration's B, D are the next
-       * A, C. */
-      uint16_t A = re[0], C = rh[0];
-
-      for (x = 0; x < src_w; x++)
-      {
-         unsigned xp = x + 1 < src_w ? x + 1 : x;
-         uint16_t B = re[xp], D = rh[xp];
-         uint32_t p0, p1;
-         uint16_t e1, e3;
-
-         if (((A ^ B) | (A ^ C) | (A ^ D)) == 0)
-         {
-            p0 = p1 = (uint32_t)A | ((uint32_t)A << 16);
-            e1 = e3 = A;
-         }
-         else
-         {
-            int wd1 = (int)ddt_diff(A, D), wd2 = (int)ddt_diff(B, C);
-            unsigned o[4] = { 0, 0, 0, 0 };
-            ddt_ch(o, A, B, C, D, wd1, wd2, 0, 31);
-            ddt_ch(o, A, B, C, D, wd1, wd2, 5, 63);
-            ddt_ch(o, A, B, C, D, wd1, wd2, 11, 31);
-            p0 = o[0] | (o[1] << 16);
-            p1 = o[2] | (o[3] << 16);
-            e1 = (uint16_t)o[1];
-            e3 = (uint16_t)o[3];
-         }
-         o0[x] = p0;
-         o1w[x] = p1;
-         e1_last = e1;
-         e3_last = e3;
-         A = B;
-         C = D;
-      }
-      r0[2 * src_w] = e1_last;
-      if (small)
-         for (x = 0; x < src_w; x++)
-            ((uint32_t *)r1)[x] = row1[x];
-      r1[2 * src_w] = e3_last;
-
+#else
       if (y + 1 == src_h)
       {
          uint16_t *edge = dst + (2 * src_h) * dst_pitch_px;
-         uint32_t *eo = (uint32_t *)edge;
-         if (small)
-         {
-            for (x = 0; x < src_w; x++)
-               eo[x] = row1[x];
-            edge[2 * src_w] = e3_last;
-         }
-         else
-         {
-            uint32_t *lastr = (uint32_t *)(edge - dst_pitch_px);
-            for (x = 0; x < src_w; x++)
-               eo[x] = lastr[x];
-            edge[2 * src_w] = ((uint16_t *)lastr)[2 * src_w];
-         }
+         uint32_t *eo = (uint32_t *)edge, *l1 = (uint32_t *)r1;
+         s2x_claim_row(edge, row_bytes);
+         for (x = 0; x < src_w; x++)
+            eo[x] = l1[x];
+         edge[2 * src_w] = r1[2 * src_w];
       }
+      s2x_flush_row(r0, row_bytes);
+      s2x_flush_row(r1, row_bytes);
+      if (y + 1 == src_h)
+         s2x_flush_row((uint16_t *)dst + (2 * src_h) * dst_pitch_px, row_bytes);
+#endif
    }
 }
 
