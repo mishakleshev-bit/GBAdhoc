@@ -397,14 +397,12 @@ int main(void)
       }
       assert(!vid_smooth_uses_2x(VID_SMOOTH_SHARP));
       assert(vid_smooth_uses_2x(VID_SMOOTH_SCALE2X_SHARP));
-      assert(vid_smooth_uses_2x(VID_SMOOTH_CRISP2X));
-      assert(VID_SMOOTH_MODES == 5);
+      assert(VID_SMOOTH_MODES == 4);
       assert(!vid_smooth_uses_2x(VID_SMOOTH_MODES));
       assert(vid_filter_join(VID_SMOOTH_SCALE2X_SHARP, VID_FX_NONE) ==
              VID_FILTER_BILINEAR);
       assert(strcmp(vid_smooth_name(VID_SMOOTH_SCALE2X_SHARP),
                     "scale2x sharp") == 0);
-      assert(strcmp(vid_smooth_name(VID_SMOOTH_CRISP2X), "crisp 2x") == 0);
       assert(!vid_fx_offered(VID_FX_RGB, 0) && vid_fx_offered(VID_FX_RGB, 1));
       assert(!vid_fx_offered(VID_FX_RGB_VIVID, 0));
       assert(vid_fx_offered(VID_FX_VINTAGE, 0) && vid_fx_offered(VID_FX_LCD, 0));

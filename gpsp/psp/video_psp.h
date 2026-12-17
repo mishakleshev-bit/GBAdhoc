@@ -82,8 +82,7 @@ enum
     * (vid_filter_join), never as the LCD grid its number would mean as a
     * legacy filter. */
    VID_SMOOTH_SCALE2X_SHARP = 3,   /* EPX with the 90-degree corner guard  */
-   VID_SMOOTH_CRISP2X      = 4,    /* square 2x2, gentle unsharp mask      */
-   VID_SMOOTH_MODES       = 5
+   VID_SMOOTH_MODES       = 4
 };
 /* psp_config.smooth_alt: the Smoothing hotkey cycles every mode. */
 #define VID_SMOOTH_ALT_CYCLE (-1)

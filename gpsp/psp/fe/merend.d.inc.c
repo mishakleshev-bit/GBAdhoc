@@ -368,21 +368,18 @@ static void me_rend_fill_desc(int out)
    g_mer_desc->color_magic = ME_COLOR_MAGIC;
    g_mer_desc->color_mode  = video_color_mode;
    g_mer_desc->color_lut   = (unsigned)video_color_lut;
-   /* SCALE2X (me_mbox.h): three shapes, one desc.
-    *
-    *  - crisp: the HYBRID.  The ME writes crisp's 1x picture into the stage
-    *    and the GE doubles it (sharp_draw serves it), so no 2x buffer is
-    *    named at all -- scale2x_out is 0.
-    *  - sharp / reverse-AA on the engine's own stage: 2x only.  The 1x copy
-    *    was an uncached write-out nobody reads (presentation draws the 2x
-    *    stage), so `out = 0` says "skip it"; the 1x is rebuilt on demand
-    *    (mer_stage_1x_from_2x) if a menu or a look change needs it.
-    *  - anything else, a rewind slot included: write the 1x stage, and the
-    *    2x beside it when the look and the buffer allow.
-    *
-    * `scale2x_en` names the kernel and the per-stage flag keeps that code, so
-    * a look changed between post and present falls back to 1x instead of
-    * showing another kernel's picture. */
+    /* SCALE2X (me_mbox.h): two shapes, one desc.
+     *
+     *  - sharp on the engine's own stage: 2x only.  The 1x copy was an
+     *    uncached write-out nobody reads (presentation draws the 2x stage),
+     *    so `out = 0` says "skip it"; the 1x is rebuilt on demand
+     *    (mer_stage_1x_from_2x) if a menu or a look change needs it.
+     *  - anything else, a rewind slot included: write the 1x stage, and the
+     *    2x beside it when the look and the buffer allow.
+     *
+     * `scale2x_en` names the kernel and the per-stage flag keeps that code, so
+     * a look changed between post and present falls back to 1x instead of
+     * showing another kernel's picture. */
    {
       unsigned mode = mer_2x_mode();
       int own = 1;
@@ -390,16 +387,7 @@ static void me_rend_fill_desc(int out)
       own = g_mer_stage[out] == g_mer_stage_own[out];
 #endif
       g_mer_desc->scale2x_magic = ME_SCALE2X_MAGIC;
-      if (mode == ME_SCALE2X_CRISP)
-      {
-         g_mer_desc->scale2x_en    = ME_SCALE2X_CRISP;
-         g_mer_desc->scale2x_out   = 0u;
-         g_mer_desc->scale2x_pitch = 0u;
-         g_mer_stage_2x_valid[out] = 0;
-         g_mer_desc->out = (unsigned)g_mer_stage[out];
-         g_mer_stage_1x_valid[out] = 1;
-      }
-      else if (mode && g_mer_stage_2x[out])
+      if (mode && g_mer_stage_2x[out])
       {
          g_mer_desc->scale2x_en    = mode;
          g_mer_desc->scale2x_out   = (unsigned)g_mer_stage_2x[out];
@@ -447,7 +435,6 @@ static unsigned mer_2x_mode(void)
       return ME_SCALE2X_OFF;
    switch (vid_smooth())
    {
-   case VID_SMOOTH_CRISP2X:    return ME_SCALE2X_CRISP;
    default:                   return ME_SCALE2X_SHARP;
    }
 }

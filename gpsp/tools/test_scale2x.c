@@ -3,8 +3,8 @@
  * A naive reference of each kernel's rules (written out the obvious way,
  * no fast paths, no row buffering) is compared against the real one over
  * random pictures and every small size, with canaries around the written
- * region: the EPX corner guard, the crisp mask, the reverse-AA cross and the
- * and the crisp weights all have to agree bit for bit, and nothing outside
+ * region: the EPX corner guard and the edge clamping
+ * all have to agree bit for bit, and nothing outside
  * (2h + 1) rows of (2w + 1) columns may be written.  Hand-computed cases pin
  * the corners the guard exists for, and the fixed sizes cover 1x1, 2x2, 3x3,
  * the real 240x160 picture and a 260-wide one (the > 256 fallback).
@@ -61,91 +61,7 @@ static int r_clamp(int v, int lo, int hi)
    return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static unsigned r_crisp_ch(unsigned e, unsigned b, unsigned dd, unsigned f,
-                           unsigned hh, unsigned sh, unsigned mask)
-{
-   int ev  = (int)((e >> sh) & mask);
-   int lap = 4 * ev - (int)((b >> sh) & mask) - (int)((dd >> sh) & mask) -
-             (int)((f >> sh) & mask) - (int)((hh >> sh) & mask);
-   int v   = ev + (lap >> 4);
-   if (v < 0) v = 0;
-   if ((unsigned)v > mask) v = (int)mask;
-   return (unsigned)v << sh;
-}
-
-static void ref_crisp(const uint16_t *s, unsigned w, unsigned h, unsigned sp,
-                      uint16_t *d, unsigned dp)
-{
-   unsigned x, y;
-   for (y = 0; y < h; y++)
-      for (x = 0; x < w; x++)
-      {
-         unsigned xm = x ? x - 1 : 0, xp = x + 1 < w ? x + 1 : x;
-         unsigned ym = y ? y - 1 : 0, yp = y + 1 < h ? y + 1 : y;
-         unsigned e = s[y * sp + x], b = s[ym * sp + x];
-         unsigned dd = s[y * sp + xm], f = s[y * sp + xp];
-         unsigned hh = s[yp * sp + x];
-         uint16_t v = (uint16_t)(r_crisp_ch(e, b, dd, f, hh, 0, 31) |
-                                 r_crisp_ch(e, b, dd, f, hh, 5, 63) |
-                                 r_crisp_ch(e, b, dd, f, hh, 11, 31));
-         d[(2 * y) * dp + 2 * x]         = v;
-         d[(2 * y) * dp + 2 * x + 1]     = v;
-         d[(2 * y + 1) * dp + 2 * x]     = v;
-         d[(2 * y + 1) * dp + 2 * x + 1] = v;
-      }
-   for (y = 0; y < 2 * h; y++)
-      d[y * dp + 2 * w] = d[y * dp + 2 * w - 1];
-   for (x = 0; x < 2 * w + 1; x++)
-      d[(2 * h) * dp + x] = d[(2 * h - 1) * dp + x];
-}
-
 static unsigned rnd(void);
-
-/* crisp 1x is crisp 2x's top-left texel of every block: the hybrid writer
- * must agree with the 2x kernel pixel for pixel, sum what it wrote, and leave
- * the stride padding alone. */
-static void crisp1x_matches(void)
-{
-   unsigned w, h, sp, dp, x, y, i, n;
-   for (n = 0; n < 4; n++)
-   {
-      unsigned palette = n < 2 ? 3 + n * 2 : 0x10000, sum = 0, want = 0;
-      w = n == 0 ? 1 : n == 1 ? 5 : n == 2 ? 17 : 240;
-      h = n == 0 ? 1 : n == 1 ? 4 : n == 2 ? 7 : 160;
-      sp = w + (n & 1);
-      dp = (w + 5) & ~1u;   /* even: the pair stores are 32-bit */
-      {
-         uint16_t *s  = (uint16_t *)malloc(sp * h * sizeof(uint16_t));
-         uint16_t *d1 = (uint16_t *)malloc(dp * h * sizeof(uint16_t));
-         uint16_t *d2 = (uint16_t *)malloc(512u * (2 * h + 1) *
-                                           sizeof(uint16_t));
-         assert(s && d1 && d2);
-         for (i = 0; i < sp * h; i++)
-            s[i] = palette == 0x10000 ? (uint16_t)rnd()
-                                     : (uint16_t)(rnd() % palette);
-         for (i = 0; i < dp * h; i++)
-            d1[i] = CANARY;
-         crisp2x_rgb565(s, w, h, sp, d2, 512);
-         crisp1x_rgb565(s, w, h, sp, d1, dp, &sum);
-         for (y = 0; y < h; y++)
-         {
-            for (x = 0; x < w; x++)
-               assert(d1[y * dp + x] == d2[(2 * y) * 512 + 2 * x]);
-            for (x = 0; x + 1 < w; x += 2)
-               want += (unsigned)d2[(2 * y) * 512 + 2 * x] |
-                       ((unsigned)d2[(2 * y) * 512 + 2 * x + 2] << 16);
-            if (w & 1u)
-               want += d1[y * dp + w - 1];
-            for (x = w; x < dp; x++)
-               assert(d1[y * dp + x] == CANARY);
-         }
-         assert(sum == want);
-         free(s);
-         free(d1);
-         free(d2);
-      }
-   }
-}
 
 /* One picture through both, with canaries around the written region. */
 static void compare(s2x_fn kern, s2x_fn ref, const char *name, const uint16_t *s,
@@ -214,42 +130,6 @@ static void sharp_corners(void)
    assert(out[1 * 8 + 1] == 0);          /* E3 of (0,0): the line corner */
 }
 
-static void crisp_cases(void)
-{
-   uint16_t src[16 * 9], out[20 * 34];
-   unsigned i, y, x;
-
-   /* A uniform fill is left bit-identical, the edge copies included. */
-   for (i = 0; i < 16 * 9; i++)
-      src[i] = 0x1234;
-   for (i = 0; i < 20 * 34; i++)
-      out[i] = CANARY;
-   crisp2x_rgb565(src, 16, 9, 16, out, 34);
-   for (y = 0; y <= 2 * 9; y++)
-   {
-      for (x = 0; x <= 2 * 16; x++)
-         assert(out[y * 34 + x] == 0x1234);
-      assert(out[y * 34 + 33] == CANARY);
-   }
-   assert(out[19 * 34] == CANARY);
-
-   /* A checkerboard of black and white: each 2x2 block is one square, and
-    * the extremes clamp instead of wrapping. */
-   for (y = 0; y < 9; y++)
-      for (x = 0; x < 16; x++)
-         src[y * 16 + x] = ((x ^ y) & 1) ? 0xFFFF : 0x0000;
-   crisp2x_rgb565(src, 16, 9, 16, out, 34);
-   for (y = 0; y < 9; y++)
-      for (x = 0; x < 16; x++)
-      {
-         uint16_t v = out[(2 * y) * 34 + 2 * x];
-         assert(v == out[(2 * y) * 34 + 2 * x + 1]);
-         assert(v == out[(2 * y + 1) * 34 + 2 * x]);
-         assert(v == out[(2 * y + 1) * 34 + 2 * x + 1]);
-         assert(v == (((x ^ y) & 1) ? 0xFFFF : 0x0000));
-      }
-}
-
 static unsigned rnd_state = 0x12345678u;
 static unsigned rnd(void)
 {
@@ -263,7 +143,6 @@ static void random_pictures(void)
 {
    static const struct { s2x_fn kern, ref; const char *name; } k[] = {
       { scale2x_sharp_rgb565, ref_sharp, "sharp" },
-      { crisp2x_rgb565,       ref_crisp, "crisp" },
    };
    unsigned w, h, n, i, j;
 
@@ -315,8 +194,6 @@ static void guards(void)
    unsigned i;
    for (i = 0; i < 64; i++) out[i] = CANARY;
    scale2x_sharp_rgb565(src, 2, 2, 2, out, 4);      /* 4 < 2*2 + 1 */
-   crisp2x_rgb565(src, 2, 2, 2, out, 5);            /* odd pitch */
-   crisp2x_rgb565(NULL, 2, 2, 2, out, 6);
    for (i = 0; i < 64; i++)
       assert(out[i] == CANARY);
 }
@@ -324,8 +201,6 @@ static void guards(void)
 int main(void)
 {
    sharp_corners();
-   crisp_cases();
-   crisp1x_matches();
    guards();
    random_pictures();
    printf("test_scale2x: PASS\n");

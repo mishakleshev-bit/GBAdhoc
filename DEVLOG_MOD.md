@@ -745,3 +745,43 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; перезаписан `pace_frame` (0x08bc -> 0x0874); аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 113 884 B (без изменений) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 1.11 — crisp 2x удалён, scale2x sharp оптимизирован
+
+- Crisp 2x удалён полностью: `crisp2x_val/px/rgb565` и `crisp1x_pair/
+  rgb565` из `scale2x.h` (и ставший ненужным `s2x_clamp`), `ME_SCALE2X_CRISP`
+  из `me_mbox.h`, `me_run_crisp1x/me_run_crisp2x` и ветки в
+  `me_render_glue.cc`, `VID_SMOOTH_CRISP2X` из `video_psp.h`
+  (`VID_SMOOTH_MODES = 4`: nearest, bilinear, sharp bilinear, scale2x
+  sharp), ветки в `video_psp.c` (`sharp_draw` снова обслуживает только
+  `VID_FILTER_SHARP`), `ui_psp.c`, `merend.d` и тестах.
+  `ME_MBOX_VERSION = 3`, `me_render_desc` 68 B.
+- Старый CONFIG.INI: `smooth >= 4` клэмпится в nearest (`pdisp_clamp`),
+  `smooth_alt` вне диапазона чинится в -1 (`PCFG_CHK`).
+- `scale2x_sharp_rgb565`: убрана 64-битная упаковка (`s2x_sharp_px` пишет
+  прямо в `o0[x]`/`o1w[x]`), добавлен плоский fast-path пар по
+  `rb32[i] == rh32[i]` (одно 32-битное чтение `re` на 2 пикселя и копия
+  `ee` в обе строки), края и нечётный хвост идут общим путём с клампингом.
+- Профайлер Шага 1.6 (`prof_phase`, `me_prof.csv`) не тронут.
+
+### psp-objdump (ME PRX, SP)
+
+| функция | размер | кадр | lw/sw от `$sp` в горячем цикле | jal в цикле | min/max |
+|---|---:|---:|---:|---:|---:|
+| `me_render_run` | 2 176 B | 64 B | 0 | 7 в общем цикле рендера (не пиксельные) | 0 |
+| `me_run_scale2x_sharp` | 1 644 B | 80 B | 0 | 0 | 0 |
+| `me_run_crisp2x`, `me_run_crisp1x`, `me_run_reverse_aa2x` | — | — | удалены | — | — |
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `test_scale2x` (sharp против эталона, случайные/плоские/диагонали/шахматка, 1x1..9x9, 240x160, 260x4, ASan/UBSan) | PASS |
+| `video_buffers` (весь набор, `VID_SMOOTH_MODES == 4`) | PASS |
+| `test_psp_runtime`, `test_sleep_holds`, `test_sleep_quiesce`, `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 407 869 B, SHA256 `f0be8cd6629b086bd40276e112dee9a7ebe8d2a1da7385143a20899e785b27a3` |
+| `gbadhoc_me.prx` | 161 918 B, SHA256 `2f6e9978839694732e472f0f480d8e58012e1df689334d2f3c69007dd4c115b9` |
+| `gpsp_adhoc.elf` | 7 575 872 B, md5 `e2109bee5253d8edd4494f3305f5b928` |
+| `layout.lock` | `release:ok`, без `--spend-page`; перезаписаны `size frame_loop`, `pace_frame`, `netpacket_iface` через `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
