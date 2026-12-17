@@ -2,7 +2,7 @@
      tools/refactor/cutlist.txt, psp/main_psp.c, psp/fe/, the host tests that read main_psp.c or
      tools/refactor/generated/: python3 tools/refactor/fe_readme.py
      (python3 tools/refactor/fe_readme.py --check exits 1 when this file is stale).
-     inputs: cutlist.txt sha256 d6334da4b707abe3; split.py inverse of the shell sha256 f3c549e6f6ca80a5 (19262 lines) -->
+     inputs: cutlist.txt sha256 daff87bd9d10c71b; split.py inverse of the shell sha256 df2d60c5c3c925cb (19261 lines) -->
 
 # psp/fe: the fragments of main_psp.c
 
@@ -91,10 +91,10 @@ Every region, in TU order, and the host tests that read it:
 | `fn:sleep_park_hold` | `fe/power.d.inc.c:545` | `test_sleep_browser.py`, `test_sleep_quiesce.py` |
 | `fn:mer_work_heap_free` | `fe/merend.d.inc.c:16` | `test_psp_runtime.py` |
 | `fn:me_rend_suspend` | `fe/merend.d.inc.c:29` | `test_psp_runtime.py` |
-| `ff:me_rend_present` | `fe/merend.d.inc.c:585` | `run_ff_tests.py` |
-| `lowlat:me_rend_present` | `fe/merend.d.inc.c:586` | `test_lowlat_policy.py` |
-| `lowlat:me_rend_retire_if_idle` | `fe/merend.d.inc.c:633` | `test_lowlat_policy.py` |
-| `ff:me_rend_frame` | `fe/merend.d.inc.c:667` | `run_ff_tests.py` |
+| `ff:me_rend_present` | `fe/merend.d.inc.c:584` | `run_ff_tests.py` |
+| `lowlat:me_rend_present` | `fe/merend.d.inc.c:585` | `test_lowlat_policy.py` |
+| `lowlat:me_rend_retire_if_idle` | `fe/merend.d.inc.c:632` | `test_lowlat_policy.py` |
+| `ff:me_rend_frame` | `fe/merend.d.inc.c:666` | `run_ff_tests.py` |
 | `fn:net_bringup_rend_off` | `fe/link.c.inc.c:377` | (none) |
 | `spsc:gblink_publish` | `fe/audio.b.inc.c:25` | `test_spsc_mg_wiring.py` |
 | `fn:online_bringup_cancel` | `fe/link.e.inc.c:695` | `test_sleep_holds.py` |
@@ -259,7 +259,7 @@ Every F row of these modules, at its first line (TU order). A row in no `#if` gr
 | 18 | power.c | `fe/power.c.inc.c` | 1-14 | power | 1 / 0 | - |
 | 19 | display.c | `fe/display.c.inc.c` | 1-141 | display | 2 / 1 | merend 1 |
 | 20 | power.d | `fe/power.d.inc.c` | 1-595 | power | 20 / 3 | - |
-| 21 | merend.d | `fe/merend.d.inc.c` | 1-992 | merend | 14 / 14 | misc 2, harness 12 |
+| 21 | merend.d | `fe/merend.d.inc.c` | 1-991 | merend | 14 / 14 | misc 2, harness 12 |
 | 22 | misc.a | `fe/misc.a.inc.c` | 1-797 | misc | 24 / 11 | link 1, harness 7 |
 | 23 | harness.c | `fe/harness.c.inc.c` | 1-114 | harness | 3 / 6 | - |
 | 24 | misc.b | `fe/misc.b.inc.c` | 1-107 | misc | 3 / 0 | - |
@@ -409,19 +409,19 @@ Every F row of these modules, at its first line (TU order). A row in no `#if` gr
 **merend.d** (module merend):
 
 - `fe/merend.d.inc.c:438` G `g_fps_drawn` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_emu_frames` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_win_us` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_pg` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_smc` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_dma` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_fus` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_fkb` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_wide` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_xlat` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_rom` -> harness
-- `fe/merend.d.inc.c:875` G `g_fps_last_jit` -> harness
-- `fe/merend.d.inc.c:878` G `g_autoload_state` -> misc
-- `fe/merend.d.inc.c:882` G `g_autoload_from_shelf` -> misc
+- `fe/merend.d.inc.c:874` G `g_fps_emu_frames` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_win_us` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_pg` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_smc` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_dma` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_fus` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_fkb` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_wide` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_xlat` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_rom` -> harness
+- `fe/merend.d.inc.c:874` G `g_fps_last_jit` -> harness
+- `fe/merend.d.inc.c:877` G `g_autoload_state` -> misc
+- `fe/merend.d.inc.c:881` G `g_autoload_from_shelf` -> misc
 
 **misc.a** (module misc):
 
@@ -507,7 +507,7 @@ Every F row (function definition), at its first line, in TU order; `(owner)` fol
 - **power.c** (`fe/power.c.inc.c`): menu_open:7
 - **display.c** (`fe/display.c.inc.c`): me_rend_redraw:25, psp_color_preview:90
 - **power.d** (`fe/power.d.inc.c`): standby_note:16, me_standby_step:61, me_standby_down:74, me_standby_up:191, play_lock_take:265, play_lock_drop:290, power_request_poll:337, sq_audio_stop:354, sq_audio_start:372, sq_writer_stop:384, sq_writer_start:401, sq_files_close:412, sq_files_reopen:439, sq_home_stop:452, sq_home_rearm:463, sq_net_term:474, sq_note:485, sleep_quiesce_down:507, sleep_quiesce_up:522, sleep_park_hold:546
-- **merend.d** (`fe/merend.d.inc.c`): mer_work_heap_free:17, me_rend_suspend:30, me_rend_resume:81, me_rend_init:115, me_rend_fill_desc:284, mer_2x_mode:444, mer_prof_text:457, mer_prof_sample:468, mer_stage_1x_from_2x:537, mer_prof_flush_csv:558, me_rend_present:587, me_rend_retire_if_idle:634, me_rend_frame:668, plat_video_frame:884
+- **merend.d** (`fe/merend.d.inc.c`): mer_work_heap_free:17, me_rend_suspend:30, me_rend_resume:81, me_rend_init:115, me_rend_fill_desc:284, mer_2x_mode:444, mer_prof_text:456, mer_prof_sample:467, mer_stage_1x_from_2x:536, mer_prof_flush_csv:557, me_rend_present:586, me_rend_retire_if_idle:633, me_rend_frame:667, plat_video_frame:883
 - **misc.a** (`fe/misc.a.inc.c`): find_first_rom:3, make_suffixed_path:29, folders_settle:51, console_from_rom_path:91, dump_frame_bmp:101, state_preview_src:140, shot_fd_write:216, shot_folder:222, shot_write_png:243, shot_stream_png:270, shot_le32:288, shot_write_bmp_rows:298, player_screenshot:358, state_thumb_write:471, state_shot_write:529, state_save_slot_io:572, state_save_slot:605, mer_note_sum:625, shash_fnv:645, shash_dump:655, shash_open:692, shash_frame:708, shash_close:736, vhash_frame:750
 - **harness.c** (`fe/harness.c.inc.c`): eboot_crc:22, vid_prof_frame#1:53, vid_prof_frame#2:107
 - **misc.b** (`fe/misc.b.inc.c`): dump_ge_bmp:1, file_exists:12, backup_save:30

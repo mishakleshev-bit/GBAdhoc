@@ -448,7 +448,6 @@ static unsigned mer_2x_mode(void)
    switch (vid_smooth())
    {
    case VID_SMOOTH_CRISP2X:    return ME_SCALE2X_CRISP;
-   case VID_SMOOTH_REVERSE_AA: return ME_SCALE2X_RAA;
    default:                   return ME_SCALE2X_SHARP;
    }
 }

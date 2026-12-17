@@ -192,7 +192,6 @@ typedef struct me_render_desc
 #define ME_SCALE2X_OFF   0u
 #define ME_SCALE2X_SHARP 1u            /* scale2x_sharp_rgb565  */
 #define ME_SCALE2X_CRISP 2u            /* crisp2x_rgb565        */
-#define ME_SCALE2X_RAA   3u            /* reverse_aa2x_rgb565   */
 
 typedef struct me_mbox
 {

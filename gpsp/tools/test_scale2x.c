@@ -4,7 +4,7 @@
  * no fast paths, no row buffering) is compared against the real one over
  * random pictures and every small size, with canaries around the written
  * region: the EPX corner guard, the crisp mask, the reverse-AA cross and the
- * and the reverse-AA weights all have to agree bit for bit, and nothing outside
+ * and the crisp weights all have to agree bit for bit, and nothing outside
  * (2h + 1) rows of (2w + 1) columns may be written.  Hand-computed cases pin
  * the corners the guard exists for, and the fixed sizes cover 1x1, 2x2, 3x3,
  * the real 240x160 picture and a 260-wide one (the > 256 fallback).
@@ -92,74 +92,6 @@ static void ref_crisp(const uint16_t *s, unsigned w, unsigned h, unsigned sp,
          d[(2 * y) * dp + 2 * x + 1]     = v;
          d[(2 * y + 1) * dp + 2 * x]     = v;
          d[(2 * y + 1) * dp + 2 * x + 1] = v;
-      }
-   for (y = 0; y < 2 * h; y++)
-      d[y * dp + 2 * w] = d[y * dp + 2 * w - 1];
-   for (x = 0; x < 2 * w + 1; x++)
-      d[(2 * h) * dp + x] = d[(2 * h - 1) * dp + x];
-}
-
-static void r_raa_ch(int *o, int ev, int bv, int b1v, int hv, int h1v,
-                     int dv, int d1v, int fv, int f1v, int do_v, int do_h,
-                     int mask, int sh)
-{
-   int m_e = ev < mask - ev ? ev : mask - ev;
-   int t16 = 0, s16 = 0, m, lim;
-   int x1, x2;
-
-   if (do_v && m_e > 0)
-   {
-      m = m_e;
-      x1 = abs(ev - bv); x2 = abs(hv - ev);
-      if (x1 < m) m = x1;
-      if (x2 < m) m = x2;
-      lim = m << 4;
-      t16 = r_clamp(7 * (hv - bv) - 3 * ((bv - b1v) + (h1v - hv)), -lim, lim);
-   }
-   if (do_h && m_e > 0)
-   {
-      m = m_e;
-      x1 = abs(ev - dv); x2 = abs(fv - ev);
-      if (x1 < m) m = x1;
-      if (x2 < m) m = x2;
-      lim = m << 4;
-      s16 = r_clamp(7 * (fv - dv) - 3 * ((dv - d1v) + (f1v - fv)), -lim, lim);
-   }
-   o[0] |= r_clamp((32 * ev - s16 - t16 + 16) >> 5, 0, mask) << sh;
-   o[1] |= r_clamp((32 * ev + s16 - t16 + 16) >> 5, 0, mask) << sh;
-   o[2] |= r_clamp((32 * ev - s16 + t16 + 16) >> 5, 0, mask) << sh;
-   o[3] |= r_clamp((32 * ev + s16 + t16 + 16) >> 5, 0, mask) << sh;
-}
-
-static void ref_raa(const uint16_t *s, unsigned w, unsigned h, unsigned sp,
-                    uint16_t *d, unsigned dp)
-{
-   unsigned x, y;
-   for (y = 0; y < h; y++)
-      for (x = 0; x < w; x++)
-      {
-         unsigned xm = x ? x - 1 : 0, xp = x + 1 < w ? x + 1 : x;
-         unsigned ym = y ? y - 1 : 0, yp = y + 1 < h ? y + 1 : y;
-         unsigned x2m = x > 1 ? x - 2 : 0, x2p = x + 2 < w ? x + 2 : w - 1;
-         unsigned y2m = y > 1 ? y - 2 : 0, y2p = y + 2 < h ? y + 2 : h - 1;
-         int e = s[y * sp + x], b = s[ym * sp + x], hh = s[yp * sp + x];
-         int dd = s[y * sp + xm], f = s[y * sp + xp];
-         int b1 = s[y2m * sp + x], h1 = s[y2p * sp + x];
-         int d1 = s[y * sp + x2m], f1 = s[y * sp + x2p];
-         int do_v = b != e && hh != e, do_h = dd != e && f != e;
-         int o[4] = { 0, 0, 0, 0 };
-         r_raa_ch(o, e & 31, b & 31, b1 & 31, hh & 31, h1 & 31, dd & 31,
-                  d1 & 31, f & 31, f1 & 31, do_v, do_h, 31, 0);
-         r_raa_ch(o, (e >> 5) & 63, (b >> 5) & 63, (b1 >> 5) & 63,
-                  (hh >> 5) & 63, (h1 >> 5) & 63, (dd >> 5) & 63,
-                  (d1 >> 5) & 63, (f >> 5) & 63, (f1 >> 5) & 63, do_v, do_h,
-                  63, 5);
-         r_raa_ch(o, e >> 11, b >> 11, b1 >> 11, hh >> 11, h1 >> 11, dd >> 11,
-                  d1 >> 11, f >> 11, f1 >> 11, do_v, do_h, 31, 11);
-         d[(2 * y) * dp + 2 * x]         = (uint16_t)o[0];
-         d[(2 * y) * dp + 2 * x + 1]     = (uint16_t)o[1];
-         d[(2 * y + 1) * dp + 2 * x]     = (uint16_t)o[2];
-         d[(2 * y + 1) * dp + 2 * x + 1] = (uint16_t)o[3];
       }
    for (y = 0; y < 2 * h; y++)
       d[y * dp + 2 * w] = d[y * dp + 2 * w - 1];
@@ -332,7 +264,6 @@ static void random_pictures(void)
    static const struct { s2x_fn kern, ref; const char *name; } k[] = {
       { scale2x_sharp_rgb565, ref_sharp, "sharp" },
       { crisp2x_rgb565,       ref_crisp, "crisp" },
-      { reverse_aa2x_rgb565,  ref_raa,   "raa"   },
    };
    unsigned w, h, n, i, j;
 
@@ -383,7 +314,6 @@ static void guards(void)
    uint16_t out[64];
    unsigned i;
    for (i = 0; i < 64; i++) out[i] = CANARY;
-   reverse_aa2x_rgb565(src, 0, 1, 1, out, 4);
    scale2x_sharp_rgb565(src, 2, 2, 2, out, 4);      /* 4 < 2*2 + 1 */
    crisp2x_rgb565(src, 2, 2, 2, out, 5);            /* odd pitch */
    crisp2x_rgb565(NULL, 2, 2, 2, out, 6);

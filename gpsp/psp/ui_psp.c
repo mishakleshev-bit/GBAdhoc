@@ -2875,8 +2875,6 @@ static const char *set_info(int id, char *f, size_t n)
                 ? "Scale2x sharp: keeps square corners, smooths diagonals."
              : g_pcfg.smooth == VID_SMOOTH_CRISP2X
                 ? "Crisp 2x: a gentle edge boost, square pixels."
-             : g_pcfg.smooth == VID_SMOOTH_REVERSE_AA
-                ? "Reverse-AA 2x: blends along edges, not across them."
              : g_pcfg.smooth == VID_SMOOTH_BILINEAR
                 ? "Bilinear: soft, blended pixels."
                 : "Nearest: hard pixels, exactly as drawn.";

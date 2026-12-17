@@ -120,14 +120,6 @@ static __attribute__((noinline)) void me_run_crisp2x(const u16 *src, u16 *dst,
                   dst_pitch);
 }
 
-static __attribute__((noinline)) void me_run_reverse_aa2x(const u16 *src,
-                                                          u16 *dst,
-                                                          unsigned dst_pitch)
-{
-   reverse_aa2x_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH, dst,
-                       dst_pitch);
-}
-
 /* The hybrid crisp pass: the crisp 1x picture into `out`; the GE doubles it,
  * so no 2x buffer is written at all. */
 static __attribute__((noinline)) void me_run_crisp1x(const u16 *src, u16 *dst,
@@ -153,7 +145,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
     * not even be named).  Same conditions the 2x block below re-checks. */
    int want_2x_only = d->scale2x_magic == ME_SCALE2X_MAGIC &&
                       (d->scale2x_en == ME_SCALE2X_SHARP ||
-                       d->scale2x_en == ME_SCALE2X_RAA) &&
+                       d->scale2x_en == ME_SCALE2X_SHARP) &&
                       d->scale2x_out && !(d->scale2x_out & 63u) &&
                       !(d->scale2x_pitch & 31u) &&
                       d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1;
@@ -390,9 +382,6 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
          break;
       case ME_SCALE2X_CRISP:
          me_run_crisp2x(me_out, dst, d->scale2x_pitch);
-         break;
-      case ME_SCALE2X_RAA:
-         me_run_reverse_aa2x(me_out, dst, d->scale2x_pitch);
          break;
       }
 #ifdef __mips__
