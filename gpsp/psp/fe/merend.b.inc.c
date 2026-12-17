@@ -176,23 +176,6 @@ static struct fe_merend_tel
    unsigned rend_n, rend_us, rend_max;          /* ME render duration samples */
    unsigned wb_pages, wb_n;                     /* dirty VRAM pages written back */
 } merend_tel;
-/* PHASE PROFILE (me_mbox.h prof_phase, diagnostic): one render every two
- * seconds is timed from THIS CPU -- the ME has no usable clock -- by reading
- * the phase markers out of the mailbox.  The records wait in a small ring and
- * are written to me_prof.csv next to the EBOOT when the engine tears down,
- * never during play.  `txt` is the live FPS-chip suffix. */
-static struct mer_prof_rec
-{
-   unsigned mode;        /* vid_smooth() when sampled         */
-   unsigned drawn_fps;   /* the FPS chip's drawn rate then    */
-   unsigned snap_us, ppu_us, out_us, x2_us, total_us;
-} mer_prof_log[256];
-static unsigned mer_prof_n;      /* valid records in the ring          */
-static unsigned mer_prof_wr;     /* next write slot                    */
-static unsigned mer_prof_at;     /* last sample time (us), 0 = never   */
-static unsigned mer_prof_drawn;  /* last drawn fps the chip computed   */
-static char     mer_prof_txt[40];
-static void mer_prof_flush_csv(void);   /* defined with the profile */
 /* ME RENDER DURATION -- the number the whole low-latency question turns on.
  * The "~10 ms render" quoted in comments here was never measured. Uncapped
  * smooth FF reaching 120+ fps implies <=8.3 ms, and that is a LOWER bound on

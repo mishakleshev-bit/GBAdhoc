@@ -1207,10 +1207,6 @@ void frame_loop(loop_t *L, const session_ctx *S)
                               (cph_jit_total - g_fps_last_jit) * 100ull / el),
                            (unsigned)((unsigned long long)
                               (smc_flush_us - g_fps_last_fus) * 100ull / el));
-               mer_prof_drawn = drawn;
-               if (mer_prof_txt[0] && fn > 0 && fn < (int)sizeof(fbuf))
-                  snprintf(fbuf + fn, sizeof(fbuf) - (size_t)fn, "%s",
-                           mer_prof_text());
                osd_chip_fps(fbuf);
             }
             g_fps_last_pg  = gamepak_page_loads;

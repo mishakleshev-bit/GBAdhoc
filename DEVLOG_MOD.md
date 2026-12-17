@@ -785,3 +785,37 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; перезаписаны `size frame_loop`, `pace_frame`, `netpacket_iface` через `write`; аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 1.12 — диагностический профайлер снят; Этап 1 закрыт
+
+- Удалён профайлер Шага 1.6 целиком: `prof_phase` и его паддинг из
+  `me_mbox` (ящик снова 64 B, `ME_MBOX_VERSION = 3`), записи фаз в
+  `me_render_glue.cc`, `me_host_prof_phase()` / `me_host_cmd_seq()`,
+  `mer_prof_rec` / кольцо / состояние / текст, `mer_prof_sample()` /
+  `mer_prof_text()` / `mer_prof_flush_csv()`, их вызовы, суффикс
+  `ME ... ms` в FPS-чипе и заглушки в тестах. `me_render_desc` 68 B не
+  менялся.
+- Не тронуты: оптимизированный `scale2x_sharp_rgb565`, пропуск 1x-копии
+  (`d->out = 0` для 2x-only кадров), кэшируемая запись 2x
+  (`cache 0x18/0x1b`) и 4 режима сглаживания (nearest, bilinear, sharp
+  bilinear, scale2x sharp).
+
+### Этап 1: итоговые замеры на PSP Street (Metroid Fusion, бюджет 16.74 мс)
+
+| Режим | Кадр | fps | Примечание |
+|---|---:|---:|---|
+| sharp bilinear | 10.71 мс | 59 | out 0.87 мс |
+| scale2x sharp | 14.70 мс | 58-59 | x2 4.86 мс, запас +2.04 мс |
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `test_scale2x`, `video_buffers` (весь набор) | PASS |
+| `test_psp_runtime`, `test_sleep_holds`, `test_sleep_quiesce`, `test_lowlat_policy`, `run_ff_tests` | PASS |
+| `EBOOT.PBP` | 3 407 869 B, SHA256 `cd949d16b8b2784bc42d859e4f4a83e6b421b7a3cef68113ad2a1cc5385a1c20` |
+| `gbadhoc_me.prx` | 161 854 B, SHA256 `35b682b00e6aa4d9909bc8c40e35188f3471bbc017b92d0e02bc1c0a5cb0f456` |
+| `gpsp_adhoc.elf` | 7 571 440 B, md5 `d256f5f75d396b718e9712ddb98887ce` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `size frame_loop` и `pace_frame` перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 130 268 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

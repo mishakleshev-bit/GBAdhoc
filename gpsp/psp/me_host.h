@@ -74,11 +74,6 @@ int  me_host_post_pitch_copy(const void *src, void *dst,
                              unsigned rows, unsigned row_bytes,
                              unsigned src_pitch, unsigned dst_pitch);
 int  me_host_idle(void);
-/* Diagnostic (me_mbox.h prof_phase): the ME's last phase marker and the seq
- * of the last posted command, both 0 when the engine is down.  The main CPU
- * reads them through the mailbox's uncached alias. */
-unsigned me_host_prof_phase(void);
-unsigned me_host_cmd_seq(void);
 
 /* Post ME_CMD_RENDER (renderer offload) with an ME_UNCACHED me_render_desc addr;
  * caller writes back the snapshot buffers first.  me_host_result() = last

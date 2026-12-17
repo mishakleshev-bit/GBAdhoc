@@ -50,7 +50,6 @@ static void *g_mer_stage_2x[2] = { &g_mer_stage_2x_frame[0],
                                   &g_mer_stage_2x_frame[1] };
 static int g_mer_stage_2x_valid[2];
 static unsigned mer_2x_mode(void) { return 0; }
-static void mer_prof_sample(void) { }
 static int g_mer_stage_1x_valid[2];
 static void mer_stage_1x_from_2x(int st) { (void)st; }
 static void vid_draw_prestaged_2x(const void *a, unsigned b, unsigned c,

@@ -158,7 +158,6 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    fresh = (work != me_work_seen || d->work_gen != me_work_gen_seen);
 
    /* ---- phase 1: snapshot the live core arrays ------------------------- */
-   mb->prof_phase = (seq << 4) | 1u;   /* diagnostic: phase 1 starts */
    /* VRAM: copy only the pages the host marked dirty.
     *
     * A consecutive-frame compare measured 0.1-0.5 of 96 pages changing per
@@ -262,10 +261,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    /* The shared loop (video.cc): per-line registers and, with
     * ME_AFFINE_LINES, the per-line affine reference.  The desktop models
     * (ME_CAP_VALIDATE, ME_TIMING_SIM) run this same function. */
-   /* (ph2: the snapshot and its setup are done; the replay starts) */
-   mb->prof_phase = (seq << 4) | 2u;
    me_replay_lines(cap, NULL, 1);
-   mb->prof_phase = (seq << 4) | 3u;   /* the replay is done */
 
    /* The 1x side: nothing when the host wants this frame only at 2x (the 2x
     * kernel below reads me_out directly), else the pitched copy of me_out,
@@ -319,7 +315,6 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
          }
       }
    }
-   mb->prof_phase = (seq << 4) | 4u;   /* the 1x write-out is done */
    /* SCALE2X (me_mbox.h, psp/scale2x.h): the 2x picture of the frame just
     * written, into the host's 512-pitch buffer.  AFTER the write-out, so
     * `out`, its checksum and every reader of them are untouched.  The buffer
@@ -346,6 +341,5 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
       __asm__ volatile("sync" ::: "memory");
 #endif
    }
-   mb->prof_phase = (seq << 4) | 5u;   /* diagnostic: this render is over */
    return sum;
 }
