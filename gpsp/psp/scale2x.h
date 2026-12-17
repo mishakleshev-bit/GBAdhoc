@@ -68,7 +68,7 @@ S2X_HOT_INLINE int s2x_clamp(int v, int lo, int hi)
  * A plain store to an unclaimed line would FETCH it from RAM first, only to
  * overwrite it.  `bytes` is rounded up to whole lines; the caller keeps that
  * inside the row's stride. */
-SCALE2X_ATTR static inline void s2x_claim_row(void *row, unsigned bytes)
+S2X_HOT_INLINE void s2x_claim_row(void *row, unsigned bytes)
 {
    unsigned char *p = (unsigned char *)row;
    unsigned char *end = p + ((bytes + 63u) & ~63u);
@@ -76,7 +76,7 @@ SCALE2X_ATTR static inline void s2x_claim_row(void *row, unsigned bytes)
       __asm__ volatile("cache 0x18, 0(%0)" : : "r"(p) : "memory");
 }
 
-SCALE2X_ATTR static inline void s2x_flush_row(void *row, unsigned bytes)
+S2X_HOT_INLINE void s2x_flush_row(void *row, unsigned bytes)
 {
    unsigned char *p = (unsigned char *)row;
    unsigned char *end = p + ((bytes + 63u) & ~63u);
@@ -353,16 +353,19 @@ SCALE2X_ATTR static inline void crisp2x_rgb565(const uint16_t *src,
                           src_w > 1 ? re[1] : re[0], rh[0]);
       o0[0] = p_last;
       o1w[0] = p_last;
-      /* Middle: no bounds checks, D E F as sliding values. */
+      /* Middle: no bounds checks, D E F as sliding values -- one load
+       * (re[x + 1]) per pixel. */
+      if (src_w > 1)
       {
-         uint16_t d = re[0];
+         uint16_t d = re[0], e = re[1];
          for (x = 1; x + 1 < src_w; x++)
          {
-            uint16_t e = re[x];
-            p_last = crisp2x_px(e, rb[x], d, re[x + 1], rh[x]);
+            uint16_t f = re[x + 1];
+            p_last = crisp2x_px(e, rb[x], d, f, rh[x]);
             o0[x] = p_last;
             o1w[x] = p_last;
             d = e;
+            e = f;
          }
       }
       /* x = src_w - 1: F clamps to E. */
@@ -478,6 +481,43 @@ S2X_HOT_INLINE unsigned long long raa_ch(int ev, int bv, int b1v, int hv,
           ((unsigned long long)((unsigned)e2 | ((unsigned)e3 << 16)) << 32);
 }
 
+/* One output pixel pair of REVERSE-AA: E's 2x2 block, packed as
+ * (E0,E1) | (E2,E3) << 32.  D E F (and D1 F1) come from the caller, which
+ * slides them along the middle of a row; B1/H1 are read only when the
+ * vertical edge exists. */
+S2X_HOT_INLINE unsigned long long s2x_raa_px(const uint16_t *rb1,
+                                             const uint16_t *rh1,
+                                             unsigned x,
+                                             uint16_t b, uint16_t h,
+                                             uint16_t d, uint16_t e,
+                                             uint16_t f,
+                                             uint16_t d1, uint16_t f1)
+{
+   int do_v = b != e && h != e, do_h = d != e && f != e;
+   uint16_t b1 = 0, h1 = 0;
+   unsigned long long pp;
+
+   if ((!do_v && !do_h) || e == 0x0000u || e == 0xFFFFu)
+   {
+      unsigned v = e | ((unsigned)e << 16);
+      pp = (unsigned long long)v;
+      return pp | (pp << 32);
+   }
+   if (do_v)
+   {
+      b1 = rb1[x];
+      h1 = rh1[x];
+   }
+   pp  = raa_ch(e & 31, b & 31, b1 & 31, h & 31, h1 & 31, d & 31, d1 & 31,
+                f & 31, f1 & 31, do_v, do_h, 0, 31);
+   pp |= raa_ch((e >> 5) & 63, (b >> 5) & 63, (b1 >> 5) & 63, (h >> 5) & 63,
+                (h1 >> 5) & 63, (d >> 5) & 63, (d1 >> 5) & 63, (f >> 5) & 63,
+                (f1 >> 5) & 63, do_v, do_h, 5, 63);
+   pp |= raa_ch(e >> 11, b >> 11, b1 >> 11, h >> 11, h1 >> 11, d >> 11,
+                d1 >> 11, f >> 11, f1 >> 11, do_v, do_h, 11, 31);
+   return pp;
+}
+
 SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
                                                     unsigned src_w,
                                                     unsigned src_h,
@@ -517,49 +557,50 @@ SCALE2X_ATTR static inline void reverse_aa2x_rgb565(const uint16_t *src,
       unsigned long long pp;
       uint16_t e1_last = 0, e3_last = 0;
 
-      for (x = 0; x < src_w; x++)
-      {
-         unsigned xm = x ? x - 1 : 0, xp = x + 1 < src_w ? x + 1 : x;
-         unsigned x2m = x > 1 ? x - 2 : 0;
-         unsigned x2p = x + 2 < src_w ? x + 2 : src_w - 1;
-         uint16_t e = re[x], b = rb[x], h = rh[x];
-         uint16_t d = re[xm], f = re[xp];
-         int do_v = b != e && h != e, do_h = d != e && f != e;
+/* One pixel: the pair, the two writes, the right-edge values.  The values
+ * are the caller's -- clamped indices at the row's ends, sliding registers
+ * in the middle. */
+#define RAA_ROW(XX, D1, D, E, F, F1) do {                                      \
+      unsigned x_ = (XX);                                                      \
+      pp = s2x_raa_px(rb1, rh1, x_, rb[x_], rh[x_], (D), (E), (F), (D1), (F1)); \
+      o0[x_] = (uint32_t)pp;                                                    \
+      o1w[x_] = (uint32_t)(pp >> 32);                                           \
+      e1_last = (uint16_t)(pp >> 16);                                           \
+      e3_last = (uint16_t)(pp >> 48);                                           \
+   } while (0)
 
-         if ((!do_v && !do_h) || e == 0x0000u || e == 0xFFFFu)
+      if (src_w >= 6)
+      {
+         /* x = 0, 1: the clamps live only here. */
+         for (x = 0; x < 2; x++)
+            RAA_ROW(x, re[x > 1 ? x - 2 : 0], re[x ? x - 1 : 0], re[x],
+                    re[x + 1], re[x + 2]);
+         /* Middle x = 2 .. src_w - 4: no bounds checks, D1 D E F F1 slide
+          * (one read, re[x + 3], per pixel). */
          {
-            unsigned v = e | ((unsigned)e << 16);
-            pp = (unsigned long long)v;
-            pp |= pp << 32;
-         }
-         else
-         {
-            uint16_t b1 = 0, h1 = 0, d1 = 0, f1 = 0;
-            if (do_v)
+            uint16_t d1 = re[0], d = re[1], e = re[2], f = re[3], f1 = re[4];
+            for (x = 2; x + 4 <= src_w; x++)
             {
-               b1 = rb1[x];
-               h1 = rh1[x];
+               RAA_ROW(x, d1, d, e, f, f1);
+               d1 = d;
+               d = e;
+               e = f;
+               f = f1;
+               f1 = re[x + 3];
             }
-            if (do_h)
-            {
-               d1 = re[x2m];
-               f1 = re[x2p];
-            }
-            pp  = raa_ch(e & 31, b & 31, b1 & 31, h & 31, h1 & 31, d & 31,
-                         d1 & 31, f & 31, f1 & 31, do_v, do_h, 0, 31);
-            pp |= raa_ch((e >> 5) & 63, (b >> 5) & 63, (b1 >> 5) & 63,
-                         (h >> 5) & 63, (h1 >> 5) & 63, (d >> 5) & 63,
-                         (d1 >> 5) & 63, (f >> 5) & 63, (f1 >> 5) & 63,
-                         do_v, do_h, 5, 63);
-            pp |= raa_ch(e >> 11, b >> 11, b1 >> 11, h >> 11, h1 >> 11,
-                         d >> 11, d1 >> 11, f >> 11, f1 >> 11, do_v, do_h,
-                         11, 31);
          }
-         o0[x] = (uint32_t)pp;
-         o1w[x] = (uint32_t)(pp >> 32);
-         e1_last = (uint16_t)(pp >> 16);
-         e3_last = (uint16_t)(pp >> 48);
+         /* x = src_w - 3 .. src_w - 1. */
+         for (x = src_w - 3; x < src_w; x++)
+            RAA_ROW(x, re[x - 2], re[x - 1], re[x], re[x + 1 < src_w ? x + 1 : x],
+                    re[x + 2 < src_w ? x + 2 : src_w - 1]);
       }
+      else
+         for (x = 0; x < src_w; x++)
+            RAA_ROW(x, re[x > 1 ? x - 2 : 0], re[x ? x - 1 : 0], re[x],
+                    re[x + 1 < src_w ? x + 1 : x],
+                    re[x + 2 < src_w ? x + 2 : src_w - 1]);
+#undef RAA_ROW
+
       r0[2 * src_w] = e1_last;
 #ifndef SCALE2X_ME_CACHE
       if (small)

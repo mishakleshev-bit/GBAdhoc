@@ -97,6 +97,37 @@ static void me_inv(unsigned int cached_addr, int nbytes)
  * aligned destination line claimed without a fetch (me_copy.cc). */
 extern "C" void me_copy_span(void *dst, const void *src, unsigned int nbytes);
 
+/* ONE 2x KERNEL PER FUNCTION, never inlined into the renderer.
+ *
+ * On the ME the kernels are always_inline (scale2x.h S2X_HOT_INLINE), so with
+ * three of them in me_render_run the compiler had to fit three kernels' live
+ * values into one function: it spilled to the stack in the hot loops and the
+ * whole 7.5 KB body fought for the I-cache.  A noinline wrapper gives each
+ * kernel the full MIPS register file and its own compact code; me_render_run
+ * stays small.  Measured (psp-objdump): see the DEVLOG. */
+static __attribute__((noinline)) void me_run_scale2x_sharp(const u16 *src,
+                                                           u16 *dst,
+                                                           unsigned dst_pitch)
+{
+   scale2x_sharp_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
+                        dst, dst_pitch);
+}
+
+static __attribute__((noinline)) void me_run_crisp2x(const u16 *src, u16 *dst,
+                                                     unsigned dst_pitch)
+{
+   crisp2x_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH, dst,
+                  dst_pitch);
+}
+
+static __attribute__((noinline)) void me_run_reverse_aa2x(const u16 *src,
+                                                          u16 *dst,
+                                                          unsigned dst_pitch)
+{
+   reverse_aa2x_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH, dst,
+                       dst_pitch);
+}
+
 /* ME_CMD_RENDER entry (called from me_dispatch with the command's seq).
  * Returns an additive checksum of the output frame. */
 extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
@@ -312,16 +343,13 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
       switch (d->scale2x_en)
       {
       case ME_SCALE2X_SHARP:
-         scale2x_sharp_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
-                              GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+         me_run_scale2x_sharp(me_out, dst, d->scale2x_pitch);
          break;
       case ME_SCALE2X_CRISP:
-         crisp2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
-                        dst, d->scale2x_pitch);
+         me_run_crisp2x(me_out, dst, d->scale2x_pitch);
          break;
       case ME_SCALE2X_RAA:
-         reverse_aa2x_rgb565(me_out, ME_SCALE2X_W, ME_SCALE2X_H,
-                             GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+         me_run_reverse_aa2x(me_out, dst, d->scale2x_pitch);
          break;
       }
 #ifdef __mips__

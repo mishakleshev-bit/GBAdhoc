@@ -180,7 +180,7 @@ static struct mer_prof_rec
    unsigned mode;        /* vid_smooth() when sampled         */
    unsigned drawn_fps;   /* the FPS chip's drawn rate then    */
    unsigned snap_us, ppu_us, out_us, x2_us, total_us;
-} mer_prof_log[64];
+} mer_prof_log[256];
 static unsigned mer_prof_n;      /* valid records in the ring          */
 static unsigned mer_prof_wr;     /* next write slot                    */
 static unsigned mer_prof_at;     /* last sample time (us), 0 = never   */

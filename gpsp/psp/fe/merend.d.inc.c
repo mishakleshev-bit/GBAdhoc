@@ -459,6 +459,13 @@ static void mer_prof_sample(void)
       if (now - t0 >= 100000u)
          break;
    }
+   /* The poll above is bounded by 100 ms, so every phase is under it; the
+    * cap makes that explicit -- for the format's width, and so an absurd
+    * value reads as the stall it is (99.9 ms) instead of wrapping the eye. */
+   if (snap > 99999) snap = 99999;
+   if (ppu > 99999)  ppu  = 99999;
+   if (out > 99999)  out  = 99999;
+   if (x2 > 99999)   x2   = 99999;
    snprintf(mer_prof_txt, sizeof(mer_prof_txt),
             "  ME %u.%u/%u.%u/%u.%u/%u.%u", snap / 1000, (snap / 100) % 10,
             ppu / 1000, (ppu / 100) % 10, out / 1000, (out / 100) % 10,
@@ -472,8 +479,8 @@ static void mer_prof_sample(void)
       r->out_us    = out;
       r->x2_us     = x2;
       r->total_us  = total;
-      mer_prof_wr = (mer_prof_wr + 1) & 63u;
-      if (mer_prof_n < 64)
+      mer_prof_wr = (mer_prof_wr + 1) & 255u;
+      if (mer_prof_n < 256)
          mer_prof_n++;
    }
 }
@@ -496,10 +503,10 @@ static void mer_prof_flush_csv(void)
       return;
    if (ftell(fp) == 0)
       fputs("mode,drawn_fps,snap_us,ppu_us,out_us,x2_us,total_us\n", fp);
-   k = mer_prof_n == 64 ? mer_prof_wr : 0;   /* the oldest record */
+   k = mer_prof_n == 256 ? mer_prof_wr : 0;   /* the oldest record */
    for (i = 0; i < mer_prof_n; i++)
    {
-      const struct mer_prof_rec *r = &mer_prof_log[(k + i) & 63u];
+      const struct mer_prof_rec *r = &mer_prof_log[(k + i) & 255u];
       fprintf(fp, "%u,%u,%u,%u,%u,%u,%u\n", r->mode, r->drawn_fps,
               r->snap_us, r->ppu_us, r->out_us, r->x2_us, r->total_us);
    }
