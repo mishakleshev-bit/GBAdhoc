@@ -86,5 +86,8 @@ include $(PSPSDK)/lib/build.mak
 
 # AFTER the include so it does not steal the default goal (the PRX target).
 # video.cc lives in the repo root; compile it into the PRX with the render flags.
+# The renderer is the module's I-cache tenant (16 KiB on the ME), so video.o is
+# built for size (-Os); the glue keeps the profile's -O2 (scale2x lives there).
+VIDEO_CXXFLAGS = $(filter-out -O2,$(CXXFLAGS)) -Os
 video.o: ../../video.cc ../../video.h ../../video_me_log.h
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) $(VIDEO_CXXFLAGS) -c -o $@ $<

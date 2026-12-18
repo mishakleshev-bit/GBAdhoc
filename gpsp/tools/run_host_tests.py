@@ -662,7 +662,11 @@ def suites(env: Env, baseline: Path | None):
           "gcc -std=gnu99 -O2 -DGPSP_PLAYABLE -Ifrontend-common -Ipsp "
           "tools/test_display_profiles.c psp/config_psp.c psp/ctl_map.c "
           "frontend-common/fe_util.c -Wl,--wrap=fopen -o /tmp/t_dprof && "
-          "/tmp/t_dprof")
+          "/tmp/t_dprof && "
+          # video.cc's ME fast arms against the general ones: the extracted
+          # production text compiled both ways, compared bit for bit under
+          # ASan/UBSan (tools/test_me_video_fast.cc).
+          "python3 tools/tests/test_me_video_fast.py")
          % (sdk, sdk, sdk, sdk)),
 
         ("sleep_power", True, lambda: None, (

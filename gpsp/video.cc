@@ -347,6 +347,7 @@ typedef struct
 
 // Generate bit mask (bits 9th and 10th) with information about the pixel
 // status (1st and/or 2nd target) for later blending.
+/* @extract:begin me:vdtypes */
 static inline u16 color_flags(u32 layer) {
   u32 bldcnt = read_ioreg(REG_BLDCNT);
   return (
@@ -364,6 +365,7 @@ typedef enum
   STCKCOLOR,  // Stacks two indexed pixels (+flags) to apply blending
   PIXCOPY     // Special mode used for sprites, to allow for obj-window drawing
 } rendtype;
+/* @extract:end me:vdtypes */
 
 s32 affine_reference_x[2];
 s32 affine_reference_y[2];
@@ -1101,6 +1103,7 @@ static void render_scanline_affine(u32 layer,
   rdfns[fidx](layer, start, cnt, map_base, map_size, tile_base, dest_ptr, pal);
 }
 
+/* @extract:begin me:bitmap */
 template<rendtype rdmode, typename buftype, unsigned mode, typename pixfmt>
 static inline void bitmap_pixel_write(
   buftype *dst_ptr, pixfmt val, const u16 * palptr, u16 px_attr
@@ -1178,6 +1181,91 @@ static inline void render_scanline_bitmap(
     pixfmt *valptr = &src_ptr[pixel_x + (pixel_y * width)];
     pixfmt val = 0;
     u32 mctr = 0;
+#ifdef ME_PRX_BUILD
+    /* THE BITMAP BLIT, UNROLLED FOR THE ENGINE (Step 3.3).  Same pixels as
+     * the loop below, by the same helpers' rules, four indices a 32-bit
+     * source read: the renderer's hot loop is what the ME's 16 KiB I-cache
+     * is up against, and a plain bitmap is the commonest frame of a bitmap
+     * game.  The general loop stays for everything else (a scaled or
+     * rotated bitmap, mosaic, 16-bit pixels). */
+    if (!mosaic && mode == 4 && sizeof(pixfmt) == 1)
+    {
+       const u8 *s = (const u8 *)valptr;
+       u32 n = pixcnt;
+
+       /* word-align the source: at most three single pixels */
+       while (n && ((uintptr_t)s & 3u))
+       {
+          bitmap_pixel_write<rdtype, dsttype, mode, pixfmt>(
+            dst_ptr++, *s++, palptr, px_attr);
+          n--;
+       }
+       while (n >= 4)
+       {
+          u32 p4 = *(const u32 *)s;
+          if (rdtype == FULLCOLOR)
+          {
+             /* index 0 keeps the backdrop, as bitmap_pixel_write does */
+             if (p4 & 0x000000FFu) dst_ptr[0] = palptr[p4 & 0xFFu];
+             if (p4 & 0x0000FF00u) dst_ptr[1] = palptr[(p4 >> 8) & 0xFFu];
+             if (p4 & 0x00FF0000u) dst_ptr[2] = palptr[(p4 >> 16) & 0xFFu];
+             if (p4 & 0xFF000000u) dst_ptr[3] = palptr[p4 >> 24];
+          }
+          else if (rdtype == INDXCOLOR)
+          {
+             /* zero indices write nothing here either (the helper's
+              * `else if (val)` wraps every mode-4 render mode) */
+             if (p4 & 0x000000FFu) dst_ptr[0] = (u16)(p4 & 0xFFu) | px_attr;
+             if (p4 & 0x0000FF00u) dst_ptr[1] = (u16)((p4 >> 8) & 0xFFu) | px_attr;
+             if (p4 & 0x00FF0000u) dst_ptr[2] = (u16)((p4 >> 16) & 0xFFu) | px_attr;
+             if (p4 & 0xFF000000u) dst_ptr[3] = (u16)(p4 >> 24) | px_attr;
+          }
+          else /* STCKCOLOR: stack the pixel over what the line holds */
+          {
+             u32 *d = (u32 *)dst_ptr;
+             u32 i0 = p4 & 0xFFu, i1 = (p4 >> 8) & 0xFFu;
+             u32 i2 = (p4 >> 16) & 0xFFu, i3 = p4 >> 24;
+             if (i0) d[0] = i0 | px_attr | (d[0] << 16);
+             if (i1) d[1] = i1 | px_attr | (d[1] << 16);
+             if (i2) d[2] = i2 | px_attr | (d[2] << 16);
+             if (i3) d[3] = i3 | px_attr | (d[3] << 16);
+          }
+          s += 4;
+          dst_ptr += 4;
+          n -= 4;
+       }
+       while (n--)
+          bitmap_pixel_write<rdtype, dsttype, mode, pixfmt>(
+            dst_ptr++, *s++, palptr, px_attr);
+       return;
+    }
+    /* Modes 3 and 5, two direct-colour pixels a 16-bit pair: one source read,
+     * two writes (there is no backdrop case to test on this arm). */
+    if (!mosaic && sizeof(pixfmt) == 2 && rdtype == FULLCOLOR)
+    {
+       const pixfmt *s = valptr;
+       u32 n = pixcnt;
+       if (n && ((uintptr_t)s & 3u))
+       {
+          bitmap_pixel_write<rdtype, dsttype, mode, pixfmt>(
+            dst_ptr++, eswap16(*s++), palptr, px_attr);
+          n--;
+       }
+       while (n >= 2)
+       {
+          u32 p2 = *(const u32 *)s;
+          dst_ptr[0] = video_color_direct(eswap16((pixfmt)(p2 & 0xFFFFu)));
+          dst_ptr[1] = video_color_direct(eswap16((pixfmt)(p2 >> 16)));
+          s += 2;
+          dst_ptr += 2;
+          n -= 2;
+       }
+       while (n--)
+          bitmap_pixel_write<rdtype, dsttype, mode, pixfmt>(
+            dst_ptr++, eswap16(*s++), palptr, px_attr);
+       return;
+    }
+#endif
     for (u32 i = 0; pixcnt; i++, pixcnt--, valptr++) {
       // Pretty much pixel copier (counter-based mosaic: see render_affine_background)
       if (!mosaic || !mctr) {
@@ -1262,6 +1350,7 @@ static inline void render_scanline_bitmap(
     }
   }
 }
+/* @extract:end me:bitmap */
 
 // Object/Sprite rendering logic
 
@@ -2025,6 +2114,7 @@ static void order_layers(u32 layer_flags, u32 vcnt)
 // Here follow the mask value to separate/expand the color to 32 bit,
 // the mask to detect overflows in the blend operation and
 
+/* @extract:begin me:merge */
 #define BLND_MSK (SATR_MSK | SATG_MSK | SATB_MSK)
 
 #ifdef USE_XBGR1555_FORMAT
@@ -2058,6 +2148,45 @@ typedef enum
 // Bit 9 is set if the pixel belongs to a 1st target layer
 // Bit 10 is set if the pixel belongs to a 2nd target layer
 // Bit 11 is set if the pixel belongs to a ST-object
+#ifdef ME_PRX_BUILD
+/* The engine's per-pixel parts (Step 3.3), for the unrolled loop below: the
+ * very arithmetic of the general loop, in one place.  `sat` is its
+ * can_saturate arm, which is the only difference between the two. */
+template <bool sat>
+static inline u16 mb_blend_px(u32 p, u32 blend_a, u32 blend_b, const u16 *pal)
+{
+  u16 p1 = pal[(p >>  0) & 0x1FF];
+  u16 p2 = pal[(p >> 16) & 0x1FF];
+  u32 p1e = (p1 | (p1 << 16)) & BLND_MSK;
+  u32 p2e = (p2 | (p2 << 16)) & BLND_MSK;
+  u32 pfe = (((p1e * blend_a) + (p2e * blend_b)) >> 4);
+  if (sat && (pfe & (OVFR_MSK | OVFG_MSK | OVFB_MSK))) {
+    if (pfe & OVFG_MSK)
+      pfe |= SATG_MSK;
+    if (pfe & OVFR_MSK)
+      pfe |= SATR_MSK;
+    if (pfe & OVFB_MSK)
+      pfe |= SATB_MSK;
+  }
+  pfe &= BLND_MSK;
+  return (pfe >> 16) | pfe;
+}
+
+/* 1 when neither of merge_blend's two effect branches can fire for p: the
+ * guards are written exactly as the loop's, so the pair shortcut can only
+ * skip what the loop's final else would have done. */
+template <blendtype bldtype, bool st_objs>
+static inline bool mb_no_effect(u32 p)
+{
+  bool force_blend = (p & 0x04000800) == 0x04000800;
+  bool do_blend    = (p & 0x04000200) == 0x04000200;
+  if ((st_objs && force_blend) || (do_blend && bldtype == BLEND_ONLY))
+    return false;
+  if ((bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT) && (p & 0x200) == 0x200)
+    return false;
+  return true;
+}
+#endif
 template <blendtype bldtype, bool st_objs>
 static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
   u32 bldalpha = read_ioreg(REG_BLDALPHA);
@@ -2067,6 +2196,69 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
 
   bool can_saturate = blend_a + blend_b > 16;
 
+#ifdef ME_PRX_BUILD
+  /* THE ENGINE'S MERGE (Step 3.3): the same decisions as the loop below,
+   * over pointers, the loop constants hoisted, and a pair whose pixels can
+   * take no effect written as one 32-bit store. */
+  {
+    const u16 * const pal = palette_ram_converted;
+    const u32 bf_inv = 16 - brightf;
+    const u32 pa = bldtype == BLEND_DARK ? 0 : ((BLND_MSK * brightf) >> 4) & BLND_MSK;
+    const u32 *s = src + start;
+    const u32 * const s_end = src + end;
+    u16 *d = dst + start;
+
+    VP_ENTER2(VP_T_MERGE); VP_CNT(VP_C_MERGE_PX, end - start);
+    while (s < s_end) {
+      u32 p0 = s[0];
+      /* Two pixels at a time while the destination is word aligned. */
+      if (((uintptr_t)d & 3u) == 0 && s_end - s >= 2) {
+        u32 p1 = s[1];
+        if (mb_no_effect<bldtype, st_objs>(p0) &&
+            mb_no_effect<bldtype, st_objs>(p1)) {
+          *(u32 *)d = pal[p0 & 0x1FF] | ((u32)pal[p1 & 0x1FF] << 16);
+          s += 2;
+          d += 2;
+          continue;
+        }
+        if (bldtype == BLEND_ONLY &&
+            (p0 & 0x04000200) == 0x04000200 &&
+            (p1 & 0x04000200) == 0x04000200) {
+          /* Both pixels blend: the two results are one store. */
+          u16 r0 = can_saturate ? mb_blend_px<true>(p0, blend_a, blend_b, pal)
+                               : mb_blend_px<false>(p0, blend_a, blend_b, pal);
+          u16 r1 = can_saturate ? mb_blend_px<true>(p1, blend_a, blend_b, pal)
+                               : mb_blend_px<false>(p1, blend_a, blend_b, pal);
+          *(u32 *)d = r0 | ((u32)r1 << 16);
+          s += 2;
+          d += 2;
+          continue;
+        }
+      }
+      {
+        bool force_blend = (p0 & 0x04000800) == 0x04000800;
+        bool do_blend    = (p0 & 0x04000200) == 0x04000200;
+        if ((st_objs && force_blend) || (do_blend && bldtype == BLEND_ONLY)) {
+          *d++ = can_saturate ? mb_blend_px<true>(p0, blend_a, blend_b, pal)
+                              : mb_blend_px<false>(p0, blend_a, blend_b, pal);
+        }
+        else if ((bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT) &&
+                 (p0 & 0x200) == 0x200) {
+          u16 pidx = pal[p0 & 0x1FF];
+          u32 epixel = (pidx | (pidx << 16)) & BLND_MSK;
+          u32 pb = ((epixel * bf_inv) >> 4) & BLND_MSK;
+          epixel = (pa + pb) & BLND_MSK;
+          *d++ = (epixel >> 16) | epixel;
+        }
+        else {
+          *d++ = pal[p0 & 0x1FF];   // No effects
+        }
+      }
+      s++;
+    }
+    VP_LEAVE2(VP_T_MERGE);
+  }
+#else
   VP_ENTER2(VP_T_MERGE); VP_CNT(VP_C_MERGE_PX, end - start);
 
   if (can_saturate) {
@@ -2145,7 +2337,9 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
   }
 
   VP_LEAVE2(VP_T_MERGE);
+#endif
 }
+/* @extract:end me:merge */
 
 // Applies brighten/darken effect to a bunch of color-indexed pixels.
 template <blendtype bldtype>

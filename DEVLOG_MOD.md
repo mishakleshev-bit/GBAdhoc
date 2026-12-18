@@ -1359,3 +1359,66 @@ blank, BG2 off, mode 0/2, смена page bit посреди кадра, `BLDCNT
 | `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал анкер `pace_frame` 0x0878→0x08f4; пины не двигались |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.3 — универсальное ускорение video.cc на Media Engine (-Os + быстрые циклы)
+
+### Зачем
+
+Замер `perf_log.csv` на PSP Street (222 МГц): DRIV3R (`mode=4`, `why=0x49` =
+mid-frame log + OBJ + BLDCNT) и Metroid Fusion (Mode 0 + Alpha) оба идут через
+`video.cc` на ME — 122 КБ шаблонного кода против 16 КБ I-cache. Быстрый
+bitmap-путь Шагов 3.1/3.2 такие кадры не берёт по замыслу (OBJ/эффекты),
+поэтому ускоряется сам рендерер. Все правки в `video.cc` — под
+`#ifdef ME_PRX_BUILD`, EBOOT не меняется.
+
+### video.o под 16 КБ I-cache
+
+- `psp/me/Makefile`: только `video.o` собирается `-Os`
+  (`VIDEO_CXXFLAGS = $(filter-out -O2,$(CXXFLAGS)) -Os`); `me_render_glue.o`
+  (где живёт `scale2x_sharp`) остаётся `-O2`.
+- `psp-size` секции `.text`: **130 450 B** было (`-O2`, до шага) → **107 518 B**
+  стало (`-Os` с новым кодом); тот же новый исходник при `-O2` — 132 354 B,
+  то есть `-Os` экономит 24 836 B (−18.8 %). PRX целиком: 164 738 → 141 882 B.
+
+### render_scanline_bitmap (`ME_PRX_BUILD`)
+
+- В BLIT-плече для `mode == 4` (`!mosaic`): чтение выровненного `u32 p4`
+  (4 индекса), невыровненный вход и хвост — одиночными пикселями. Нулевой
+  индекс по-прежнему ничего не пишет для ВСЕХ mode-4 режимов (у helper'а это
+  `else if (val)` вокруг всей ветки): FULLCOLOR/INDXCOLOR пишут
+  `pal[idx]` / `idx | px_attr`, STCKCOLOR — `idx | px_attr | (old << 16)`.
+- Для Mode 3/5 DIRECT (`!mosaic`) пара пикселей за одно 16-битное чтение.
+
+### merge_blend (`ME_PRX_BUILD`)
+
+- Указатели вместо индексов; `pal`, `pa`, `bf_inv` вынесены из цикла.
+- Пара пикселей: если оба не могут вызвать эффект (`mb_no_effect` повторяет
+  ровно guard'ы цикла), пишется один 32-битный store
+  `pal[p0 & 0x1FF] | (pal[p1 & 0x1FF] << 16)`.
+- `BLEND_ONLY`: если оба пикселя блендятся, два результата тоже уходят одним
+  store. Общий однопиксельный путь принимает те же решения, что и раньше.
+
+### Тест
+
+- В `video.cc` размечены `@extract`-регионы `me:vdtypes` / `me:bitmap` /
+  `me:merge`; `tools/tests/test_me_video_fast.py` извлекает их и компилирует
+  `tools/test_me_video_fast.cc`: одна и та же текстовая функция дважды —
+  общая ветка и ME-ветка — в двух namespace, обе гоняются на одних входах и
+  сравниваются побитово (все `rdtype` × Mode 3/4/5, все `bldtype` ×
+  `st_objs` × `can_saturate`, разные выравнивания `start`/`end`, под
+  ASan/UBSan).
+- Этот A/B сразу поймал ошибку: INDXCOLOR в Mode 4 тоже не пишет нулевые
+  индексы (исправлено до коммита).
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_me_fast_bitmap`, новый `test_me_video_fast`), `ctl_map`, `sleep_power`, `ff`, `fe_readme` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `video.o` `.text` | 130 450 B (-O2, до) → 107 518 B (-Os, после); PRX −22 856 B |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `099db0b4b904e9c08902d3277fd092a133bd87462189dbba179521d2461598ef` — побайтово как в Шаге 3.2 |
+| `gbadhoc_me.prx` | 141 882 B, SHA256 `0af903fdc709aec8f0877c6be865f579b6eee4977e86be82bfb6f4e515f3767a` |
+| `gpsp_adhoc.elf` | 7 607 892 B, md5 `99ec15762f78812d43c4bbc6104a5dcf` (не менялся) |
+| `layout.lock` | `release:ok`, без `--spend-page`, 77 записей, 0 отличий |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
