@@ -283,7 +283,8 @@ static void perf_log_write(unsigned t_s, int mhz, int smooth,
                            unsigned core_us, unsigned me_wait_us,
                            unsigned me_busy_us, unsigned gu_us,
                            unsigned smc, unsigned dma,
-                           int gba_mode, int bld_mode, unsigned ge_why)
+                           int gba_mode, int bld_mode, unsigned ge_why,
+                           const vid_ge_ppu_prof *gp)
 {
    extern char g_dir_base[];
    char path[192];
@@ -296,10 +297,15 @@ static void perf_log_write(unsigned t_s, int mhz, int smooth,
    fseek(f, 0, SEEK_END);
    if (ftell(f) == 0)
       fprintf(f, "t_s,mhz,smooth,emu_fps,drw_fps,core_us,me_wait_us,"
-                 "me_busy_us,gu_us,smc,dma,gba_mode,bld_mode,ge_why\n");
-   fprintf(f, "%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,0x%x\n",
+                 "me_busy_us,gu_us,smc,dma,gba_mode,bld_mode,ge_why,"
+                 "ge_chk,ge_dec,ge_bld,ge_end,ge_bands,ge_nobj,ge_aff,"
+                 "ge_syncs,ge_opv\n");
+   fprintf(f, "%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,0x%x,"
+           "%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
            t_s, mhz, smooth, emu_fps, drw_fps, core_us, me_wait_us,
-           me_busy_us, gu_us, smc, dma, gba_mode, bld_mode, ge_why);
+           me_busy_us, gu_us, smc, dma, gba_mode, bld_mode, ge_why,
+           gp->chk_us, gp->dec_us, gp->bld_us, gp->end_us, gp->bands,
+           gp->nobj, gp->aff_n, gp->syncs, gp->obj_pv);
    fclose(f);
 }
 

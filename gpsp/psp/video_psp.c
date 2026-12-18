@@ -2971,6 +2971,10 @@ static ge_ppu_plan g_ge_ppu_plan;
 static uint8_t    g_ge_ppu_scratch[GE_PPU_SCR_W * GE_PPU_SCR_H]
    __attribute__((aligned(64)));
 static int        g_ge_words;    /* conservative words in the open list    */
+/* Step 3.4e: the last accepted frame's split, and the list restarts of the
+ * frame being drawn (perf_log.csv reads them through vid_ge_ppu_get_prof). */
+static vid_ge_ppu_prof g_ge_ppu_prof;
+static unsigned   g_ge_ppu_syncs;
 
 /* The target's VRAM offset: sharp_target()'s rule plus its extent. */
 static uintptr_t ge_ppu_vram_off(void)
@@ -3061,6 +3065,7 @@ static void ge_ppu_room(int words)
    }
    sceGuFinish();
    sceGuSync(0, 0);
+   g_ge_ppu_syncs++;
    sceGuStart(GU_DIRECT, gu_next_list());
    ge_ppu_target_begin();
    g_ge_words = 128;
@@ -3203,6 +3208,7 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    uint32_t bg_abgr[256], obj_abgr[256], bg0_abgr;
    uint32_t k;
    unsigned mask, eva, evb, eva_col, evb_col;
+   unsigned t0, t1, t2, t3, t4;
    int b, page, used_h = 0;
 
    in.ioregs      = ir;
@@ -3214,11 +3220,14 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    in.palette     = palette;
    in.oam         = oam;
 
+   t0 = (unsigned)sceKernelGetSystemTimeLow();
    mask = ge_ppu_check_mode4(&in, plan);
+   t1 = (unsigned)sceKernelGetSystemTimeLow();
    if (!mask &&
        ge_ppu_decode_objs(plan, vram, oam, g_ge_ppu_scratch,
                           GE_PPU_SCR_W, GE_PPU_SCR_H, &used_h) != 0)
       mask |= GE_WHY_OBJ_SCRATCH;
+   t2 = (unsigned)sceKernelGetSystemTimeLow();
    if (mask)
    {
       if (why)
@@ -3274,6 +3283,7 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
 
    vid_gu_flush();               /* no list in flight before the GE state */
    sceGuStart(GU_DIRECT, gu_next_list());
+   g_ge_ppu_syncs = 0;
    g_ge_words = 128;
    ge_ppu_target_begin();
 
@@ -3380,6 +3390,7 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
     * the ME's 2x kernel (dst_1x) or present it from this same list. */
    ge_ppu_room(1500);
    ge_ppu_target_end();
+   t3 = (unsigned)sceKernelGetSystemTimeLow();
    if (dst_1x)
    {
       /* The GE is about to DMA the picture into RAM behind the CPU's cache:
@@ -3401,7 +3412,28 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
       gu_end_list();
       vid_draw_prestaged(g_ge_ppu_tex, 240, 160);
    }
+   t4 = (unsigned)sceKernelGetSystemTimeLow();
+   g_ge_ppu_prof.chk_us = t1 - t0;
+   g_ge_ppu_prof.dec_us = t2 - t1;
+   g_ge_ppu_prof.bld_us = t3 - t2;
+   g_ge_ppu_prof.end_us = t4 - t3;
+   g_ge_ppu_prof.bands  = (unsigned)plan->bands.n;
+   g_ge_ppu_prof.nobj   = (unsigned)plan->nobj;
+   g_ge_ppu_prof.aff_n  = 0;
+   for (b = 0; b < plan->nobj; b++)
+      if (plan->obj[b].affine)
+         g_ge_ppu_prof.aff_n++;
+   g_ge_ppu_prof.syncs  = g_ge_ppu_syncs;
+   g_ge_ppu_prof.obj_pv = (unsigned)plan->obj_pal_varies;
    return 1;
+}
+
+/* The last accepted frame's split (perf_log.csv, Step 3.4e).  Cold: it is read
+ * once a second, not per frame. */
+GE_PPU_ATTR void vid_ge_ppu_get_prof(vid_ge_ppu_prof *out)
+{
+   if (out)
+      *out = g_ge_ppu_prof;
 }
 
 

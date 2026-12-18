@@ -1722,3 +1722,45 @@ ME PRX не менялся.
 | `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`; `pin ro --move` 0x08ade184 → 0x08ade384 (+512 B, gap 0), `pace_frame` 0x074c→0x07a8 и `netpacket_iface` 0x1188→0x1388 через `write`; аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 048 348 B (не менялся) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.4e — временная разбивка GE PPU в perf_log.csv
+
+Замер PSP Street (DRIV3R, 222 МГц) после 3.4d: `vid_ge_ppu_render_mode4()`
+всё ещё тратит ~7.1 мс в sharp bilinear и ~10.9 мс в scale2x sharp при
+`ge_why = 0x0`. Чтобы точно знать, какая фаза это съедает, добавлен
+временный микро-профайлер. `ge_ppu.h` и ME PRX не менялись.
+
+### vid_ge_ppu_prof (video_psp.h/.c)
+
+- Структура: `chk_us` (ge_ppu_check_mode4), `dec_us` (ge_ppu_decode_objs),
+  `bld_us` (display list + CLUT + полосы до CopyImage/present), `end_us`
+  (CopyImage/present + финальный flush), `bands`, `nobj`, `aff_n`
+  (видимые аффинные спрайты), `syncs` (перезапуски списка в
+  `ge_ppu_room()`), `obj_pv` (`obj_pal_varies`).
+- `vid_ge_ppu_render_mode4()` замеряет четыре фазы
+  `sceKernelGetSystemTimeLow()`, сбрасывает `g_ge_ppu_syncs` перед списком
+  и сохраняет всё в `static vid_ge_ppu_prof g_ge_ppu_prof` только для
+  принятого кадра (rc == 1).
+- `vid_ge_ppu_get_prof(vid_ge_ppu_prof *out)` — холодная (`noinline`,
+  `.text.fe_cold2.geppu`), поэтому горячие пины и R6 не трогаются.
+
+### perf_log.csv (loop.inc.c, pacing.a.inc.c)
+
+- `perf_log_write()` получил `const vid_ge_ppu_prof *gp`; в конец заголовка
+  и каждой строки дописаны колонки
+  `ge_chk,ge_dec,ge_bld,ge_end,ge_bands,ge_nobj,ge_aff,ge_syncs,ge_opv`.
+- Чтение `vid_ge_ppu_get_prof()` и обнуление при `g_mer_ge_why != 0` (GE не
+  рисовал кадр) живут в холодном `perf_window_tick()`
+  (`.text.fe_cold2.perfwin`).
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers`, `ctl_map`, `sleep_power`, `ff`, `fe_readme`, `ci_greps R6` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `02ee1671ff22b341a50937491d6ae9403a965b9a2f80d99b77364830d521c6b1` |
+| `gbadhoc_me.prx` | 142 274 B, SHA256 `14b4a224e60526468338966c6c4f0ec6fe3dd70f184d6043514cfcb2057df2ac` (не менялся) |
+| `gpsp_adhoc.elf` | md5 `9ae29d2f385cabdcb688e5acb7cd5276` |
+| `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`; `pin ro --move` 0x08ade384 → 0x08ade720 (+924 B, gap 0), `netpacket_iface` 0x1388 → 0x1708 через `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 048 348 B (не менялся) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

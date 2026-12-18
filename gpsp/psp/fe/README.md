@@ -2,7 +2,7 @@
      tools/refactor/cutlist.txt, psp/main_psp.c, psp/fe/, the host tests that read main_psp.c or
      tools/refactor/generated/: python3 tools/refactor/fe_readme.py
      (python3 tools/refactor/fe_readme.py --check exits 1 when this file is stale).
-     inputs: cutlist.txt sha256 0290d63a33b87610; split.py inverse of the shell sha256 84e99414d971bb5d (19357 lines) -->
+     inputs: cutlist.txt sha256 2251ec012579c6b6; split.py inverse of the shell sha256 cbeae01420461d53 (19370 lines) -->
 
 # psp/fe: the fragments of main_psp.c
 
@@ -65,8 +65,8 @@ Every region, in TU order, and the host tests that read it:
 | `fn:boot_stop_notice` | `fe/power.b.inc.c:292` | `test_sleep_holds.py` |
 | `fn:sleep_sim_me_quiet` | `fe/harness.b.inc.c:219` | `test_sleep_holds.py` |
 | `lowlat:defaults` | `fe/pacing.a.inc.c:76` | `test_lowlat_policy.py` |
-| `ff:mer_retire_early_active` | `fe/pacing.a.inc.c:306` | `run_ff_tests.py` |
-| `lowlat:mer_retire_early_active` | `fe/pacing.a.inc.c:307` | `test_lowlat_policy.py` |
+| `ff:mer_retire_early_active` | `fe/pacing.a.inc.c:312` | `run_ff_tests.py` |
+| `lowlat:mer_retire_early_active` | `fe/pacing.a.inc.c:313` | `test_lowlat_policy.py` |
 | `fn:me_rend_release_vmem` | `fe/merend.c.inc.c:165` | `test_psp_runtime.py`, `test_sleep_holds.py` |
 | `fn:me_rend_drop_vmem` | `fe/merend.c.inc.c:184` | `test_psp_runtime.py`, `test_sleep_holds.py` |
 | `fn:me_standby_down` | `fe/power.d.inc.c:73` | `test_psp_runtime.py`, `test_sleep_holds.py` |
@@ -115,12 +115,12 @@ Every region, in TU order, and the host tests that read it:
 | `lowlat:late_present` | `fe/pacing.d.inc.c:1` | `test_lowlat_policy.py` |
 | `vol:boot_apply` | `fe/boot.inc.c:169` | `test_volume.py` |
 | `sb:list_call` | `fe/session.inc.c:150` | `test_sleep_browser.py` |
-| `qs:dispatch` | `fe/loop.inc.c:539` | `test_quick_save_ask.py`, `test_state_load_ask.py` |
-| `sl:case_loadstate` | `fe/loop.inc.c:844` | `test_state_load_ask.py` |
-| `lowlat:top` | `fe/loop.inc.c:1166` | `test_lowlat_policy.py` |
-| `ff:mult_frames` | `fe/loop.inc.c:1330` | `run_ff_tests.py` |
-| `lowlat:want` | `fe/loop.inc.c:1640` | `test_lowlat_policy.py` |
-| `lowlat:wait` | `fe/loop.inc.c:1723` | `test_lowlat_policy.py` |
+| `qs:dispatch` | `fe/loop.inc.c:546` | `test_quick_save_ask.py`, `test_state_load_ask.py` |
+| `sl:case_loadstate` | `fe/loop.inc.c:851` | `test_state_load_ask.py` |
+| `lowlat:top` | `fe/loop.inc.c:1173` | `test_lowlat_policy.py` |
+| `ff:mult_frames` | `fe/loop.inc.c:1337` | `run_ff_tests.py` |
+| `lowlat:want` | `fe/loop.inc.c:1647` | `test_lowlat_policy.py` |
+| `lowlat:wait` | `fe/loop.inc.c:1730` | `test_lowlat_policy.py` |
 
 Readers that read the TU text but no region: `test_backup_save.py`, `test_net_codes.py`, `test_session_reset.py`.
 
@@ -253,7 +253,7 @@ Every F row of these modules, at its first line (TU order). A row in no `#if` gr
 | 12 | power.b | `fe/power.b.inc.c` | 1-319 | power | 6 / 3 | - |
 | 13 | harness.b | `fe/harness.b.inc.c` | 1-240 | harness | 8 / 23 | power 23 |
 | 14 | merend.b | `fe/merend.b.inc.c` | 1-236 | merend | 3 / 41 | - |
-| 15 | pacing.a | `fe/pacing.a.inc.c` | 1-338 | pacing | 9 / 46 | input 3, merend 7 |
+| 15 | pacing.a | `fe/pacing.a.inc.c` | 1-344 | pacing | 9 / 46 | input 3, merend 7 |
 | 16 | merend.c | `fe/merend.c.inc.c` | 1-222 | merend | 8 / 7 | - |
 | 17 | display.b | `fe/display.b.inc.c` | 1-68 | display | 2 / 1 | power 1 |
 | 18 | power.c | `fe/power.c.inc.c` | 1-14 | power | 1 / 0 | - |
@@ -283,7 +283,7 @@ Every F row of these modules, at its first line (TU order). A row in no `#if` gr
 | 42 | teardown | `fe/teardown.inc.c` | 1-355 | teardown | 6 / 0 | - |
 | 43 | boot | `fe/boot.inc.c` | 1-1381 | boot | 1 / 0 | - |
 | 44 | session | `fe/session.inc.c` | 1-1133 | session | 5 / 0 | - |
-| 45 | loop | `fe/loop.inc.c` | 1-1876 | loop | 4 / 0 | - |
+| 45 | loop | `fe/loop.inc.c` | 1-1883 | loop | 4 / 0 | - |
 | 46 | shell.b | `main_psp.c` | 158-246 | shell | 1 / 0 | - |
 
 ## Rows outside their owner's fragments
@@ -501,7 +501,7 @@ Every F row (function definition), at its first line, in TU order; `(owner)` fol
 - **power.b** (`fe/power.b.inc.c`): power_cb:2, pwr_hold:244, pwr_release:254, pwr_release_all:269, boot_stop_notice:293, pwr_release_kernel:308
 - **harness.b** (`fe/harness.b.inc.c`): sleep_sim_thread:88, sleep_sim_start:182, sleep_sim_fire:190, sleep_sim_window_enter#1:198, sleep_sim_lock_zero#1:205, sleep_sim_me_quiet:220, sleep_sim_window_enter#2:235, sleep_sim_lock_zero#2:236
 - **merend.b** (`fe/merend.b.inc.c`): vm_lock:99, vm_unlock:116, vm_unlock_engine:125
-- **pacing.a** (`fe/pacing.a.inc.c`): perf_core_add:251, perf_me_wait_add:257, perf_gu_add:258, perf_me_posted:260, perf_me_idle:267, perf_log_write:280, mer_retire_early_active:308, mer_lowlat_active:316, us_to_vblank:327
+- **pacing.a** (`fe/pacing.a.inc.c`): perf_core_add:251, perf_me_wait_add:257, perf_gu_add:258, perf_me_posted:260, perf_me_idle:267, perf_log_write:280, mer_retire_early_active:314, mer_lowlat_active:322, us_to_vblank:333
 - **merend.c** (`fe/merend.c.inc.c`): mer_vispost_active:38, me_rend_teardown:57, me_rend_active:98, me_rend_vmem_held:99, me_rend_presenting:115, me_rend_present_src:139, me_rend_release_vmem:166, me_rend_drop_vmem:185
 - **display.b** (`fe/display.b.inc.c`): wake_snapshot:23, wake_snapshot_from:40
 - **power.c** (`fe/power.c.inc.c`): menu_open:7
@@ -531,5 +531,5 @@ Every F row (function definition), at its first line, in TU order; `(owner)` fol
 - **teardown** (`fe/teardown.inc.c`): exit_early_begin:27, exit_early_end:52, session_end:83, inproc_unload:181, inproc_try_return:240, process_end:298
 - **boot** (`fe/boot.inc.c`): boot_run:54
 - **session** (`fe/session.inc.c`): session_select:10, session_configure:264, session_load:728, session_net_up:1049, session_pre_loop:1100
-- **loop** (`fe/loop.inc.c`): perf_window_reset:48, perf_window_tick:55, frame_loop:109, loop_reset:1844
+- **loop** (`fe/loop.inc.c`): perf_window_reset:48, perf_window_tick:55, frame_loop:116, loop_reset:1851
 - **shell.b** (`main_psp.c`): main:160

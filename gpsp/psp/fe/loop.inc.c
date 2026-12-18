@@ -80,6 +80,11 @@ static __attribute__((noinline, section(".text.fe_cold2.perfwin"))) void perf_wi
     * smaller reading is a fresh window, not a wrap. */
    drw = g_fps_drawn;
    drw = drw >= g_perf.drw0 ? drw - g_perf.drw0 : drw;
+   {
+      vid_ge_ppu_prof gp;
+      vid_ge_ppu_get_prof(&gp);
+      if (g_mer_ge_why != 0)
+         memset(&gp, 0, sizeof(gp));
    perf_log_write(++g_perf.sec,
                   scePowerGetCpuClockFrequency(),
                   g_pcfg.smooth,
@@ -102,7 +107,9 @@ static __attribute__((noinline, section(".text.fe_cold2.perfwin"))) void perf_wi
                   /* Step 3.4: the last GE PPU decision (psp/ge_ppu.h's
                    * GE_WHY_* mask; 0 = the GE drew it, 0xffffffff = not
                    * attempted -- no ME, no visible-end post). */
-                  g_mer_ge_why);
+                  g_mer_ge_why,
+                  &gp);
+   }
    perf_window_reset();
 }
 

@@ -237,6 +237,30 @@ int vid_ge_ppu_render_mode4(const void *ioregs, const void *affine_seed,
                             const uint16_t *color_lut,
                             uint16_t *dst_1x, unsigned *why);
 
+/* Step 3.4e: the last ACCEPTED GE PPU frame's phase split (microseconds) and
+ * what it drew, for perf_log.csv:
+ *   chk_us  ge_ppu_check_mode4
+ *   dec_us  ge_ppu_decode_objs
+ *   bld_us  display list + CLUT + bands, up to CopyImage/present
+ *   end_us  CopyImage/present + the final flush
+ *   bands / nobj / aff_n / obj_pv  the plan's counts (aff_n = visible affine
+ *           sprites), syncs = list restarts ge_ppu_room() made.
+ * vid_ge_ppu_get_prof copies the last value; zeroed by the reader when the GE
+ * did not draw the frame. */
+typedef struct vid_ge_ppu_prof
+{
+   unsigned chk_us;
+   unsigned dec_us;
+   unsigned bld_us;
+   unsigned end_us;
+   unsigned bands;
+   unsigned nobj;
+   unsigned aff_n;
+   unsigned syncs;
+   unsigned obj_pv;
+} vid_ge_ppu_prof;
+void vid_ge_ppu_get_prof(vid_ge_ppu_prof *out);
+
 /* ---- staging-buffer placement (ADR-0034, settled by hardware) ------------
  * The blit costs ~2.5 ms/frame on hardware and unlike the rest of the frame
  * budget it IS our code.  All three placements ship and `config.ini
