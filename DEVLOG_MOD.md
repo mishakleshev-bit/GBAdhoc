@@ -1126,3 +1126,50 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал `size frame_loop` 22340→22400 и `netpacket_iface` 0x0008→0x0030; `pace_frame` остался 0x0488 |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 2.5 — калибровка кривой PSP Street, удаление batt_log.csv; Этап 2 закрыт
+
+### Кривая батареи
+
+- `batt_volt_to_pct()` (config_psp.h) переведена на 10 откалиброванных
+  точек непрерывного разряда PSP Street (152 мин на 100 % яркости,
+  `4050 -> 3500 мВ`, ступеньки Syscon 50–100 мВ, `batt_log.csv`):
+  `3450→0, 3500→5, 3600→15, 3650→28, 3700→48, 3800→69, 3900→84,
+  4000→92, 4050→97, 4100→100`, линейная интерполяция. Ниже 3450 строго
+  0 %, выше 4100 строго 100 %.
+- Сдвиг `+80 мВ` при зарядке и потолок 99 % при `charging > 0` не
+  менялись.
+
+### Удаление временного логгера
+
+- `batt_log()` и счётчики `g_batt_log_last` / `g_batt_log_s` удалены из
+  ui_psp.c вместе с вызовом из `batt_poll()`; поля `raw_mv` и `fw_pct`
+  убраны из `g_batt` (остались `t_us`, `have`, `pct`, `plugged`, `mv`,
+  `mv_fp`, `have_mv`, `charging`, `have_pct`). Fallback на firmware
+  процент читает `scePowerGetBatteryLifePercent()` напрямую.
+- `batt_log.csv` упоминаний в cutlist/README не было.
+
+### Тесты
+
+- `test_display_profiles.c`: все десять узлов точно, клампы 3449/4101,
+  интерполяция (`3750` = 58, `3550` = 10), монотонность 3400..4200
+  шагом 10 мВ, сдвиг зарядки и потолок 99 %, `3370` при зарядке = 0.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_scale2x`, `test_display_profiles`) | PASS |
+| `ctl_map` (вкл. `test_ctl_chips`) | PASS |
+| `sleep_power` (вкл. `test_psp_runtime`) | PASS |
+| `ff` (вкл. `run_ff_tests`, `test_lowlat_policy`) | PASS |
+| `fe_readme` | PASS |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `59ece17ef1f783f576d6ff66e74f961683ba5b247a29dcd3aa52883bef7c6d07` |
+| `gbadhoc_me.prx` | 163 202 B, SHA256 `8b8cac86e686597a5952be6e9368db4a072fd22b32bfe463ef561341adbfb4c5` (не менялся) |
+| `gpsp_adhoc.elf` | 7 602 180 B, md5 `76d8b4e252eaa7ef10144d98bd49622d` |
+| `layout.lock` | `release:ok`, без `--spend-page`, 77 записей, 0 отличий |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+Этап 2 (визуальные и OSD-настройки) закрыт: ночной фильтр, батарея,
+боковой OSD, яркость и шорткаты.

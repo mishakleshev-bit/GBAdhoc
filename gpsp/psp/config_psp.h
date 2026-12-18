@@ -105,17 +105,20 @@ static inline const char *pcfg_clock_name(int mhz)
           mhz == PCFG_CLOCK_222 ? "222 MHz" : "333 MHz";
 }
 /* BATTERY PERCENTAGE FROM VOLTAGE (ui_psp.c batt_poll; pure, so the host
- * test covers it).  A calibrated 1S Li-Ion discharge curve for the PSP
- * Street's pack, piecewise linear between these measured points:
+ * test covers it).  Ten points calibrated from a continuous PSP Street
+ * discharge -- 152 minutes at 100 % brightness, 4050 -> 3500 mV, Syscon
+ * steps of 50-100 mV (batt_log.csv, Step 2.5) -- with linear interpolation
+ * between them:
  *
- *   3450 mV -> 0 %   3620 -> 10   3700 -> 25   3760 -> 45
- *   3840 -> 65      3950 -> 85   4120 -> 100
+ *   3450 -> 0    3500 -> 5    3600 -> 15   3650 -> 28   3700 -> 48
+ *   3800 -> 69   3900 -> 84   4000 -> 92   4050 -> 97   4100 -> 100
  *
- * While the charger is connected the pack reads high by the drop over the
- * charge current, so the whole curve is shifted up by 80 mV before the
- * lookup.  A charging pack never reads 100 %: it stops at 99 until the
- * charger reports done (charging == 0), because "full" while still taking
- * current is the one reading a player would act on.  Clamped to 0..100. */
+ * Below 3450 is 0 %, above 4100 is 100 %.  While the charger is connected
+ * the pack reads high by the drop over the charge current, so the whole
+ * curve is shifted up by 80 mV before the lookup.  A charging pack never
+ * reads 100 %: it stops at 99 until the charger reports done
+ * (charging == 0), because "full" while still taking current is the one
+ * reading a player would act on.  Clamped to 0..100. */
 static inline int batt_volt_to_pct(int mv, int plugged, int charging)
 {
    int pct;
@@ -123,18 +126,24 @@ static inline int batt_volt_to_pct(int mv, int plugged, int charging)
       mv += 80;
    if (mv <= 3450)
       pct = 0;
-   else if (mv <= 3620)
-      pct = (mv - 3450) * 10 / 170;
+   else if (mv <= 3500)
+      pct = (mv - 3450) * 5 / 50;
+   else if (mv <= 3600)
+      pct = 5 + (mv - 3500) * 10 / 100;
+   else if (mv <= 3650)
+      pct = 15 + (mv - 3600) * 13 / 50;
    else if (mv <= 3700)
-      pct = 10 + (mv - 3620) * 15 / 80;
-   else if (mv <= 3760)
-      pct = 25 + (mv - 3700) * 20 / 60;
-   else if (mv <= 3840)
-      pct = 45 + (mv - 3760) * 20 / 80;
-   else if (mv <= 3950)
-      pct = 65 + (mv - 3840) * 20 / 110;
-   else if (mv <= 4120)
-      pct = 85 + (mv - 3950) * 15 / 170;
+      pct = 28 + (mv - 3650) * 20 / 50;
+   else if (mv <= 3800)
+      pct = 48 + (mv - 3700) * 21 / 100;
+   else if (mv <= 3900)
+      pct = 69 + (mv - 3800) * 15 / 100;
+   else if (mv <= 4000)
+      pct = 84 + (mv - 3900) * 8 / 100;
+   else if (mv <= 4050)
+      pct = 92 + (mv - 4000) * 5 / 50;
+   else if (mv <= 4100)
+      pct = 97 + (mv - 4050) * 3 / 50;
    else
       pct = 100;
    if (charging > 0 && pct > 99)

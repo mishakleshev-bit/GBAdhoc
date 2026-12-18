@@ -1514,7 +1514,7 @@ static void ov_backdrop(int scrim)
  * worse than none. */
 static struct { unsigned t_us; int have, pct, plugged;
                 int mv, mv_fp, have_mv;
-                int raw_mv, fw_pct, charging;
+                int charging;
                 int have_pct; } g_batt;
 #ifdef GPSP_PERF_RIG
 /* Harness `ui_batt`: -1 real (default), -2 none, else percent + 1000 if on
@@ -1524,47 +1524,6 @@ void ui_batt_inject(int v) { g_batt_fake = v; g_batt.t_us = 0; }
 #else
 void ui_batt_inject(int v) { (void)v; }
 #endif
-
-/* ---- the temporary discharge log (batt_log.csv) ------------------------
- *
- * One short line a minute, appended and closed every time so a console that
- * dies of an empty pack still has every line before it on the card.  It is
- * for calibrating the PSP Street curve, so it carries both voltages and both
- * percentages; there is no UI and no event log. */
-static unsigned g_batt_log_last, g_batt_log_s;
-
-__attribute__((section(".text.fe_cold2.battlog"), noinline))
-static void batt_log(void)
-{
-   extern char g_dir_base[];
-   unsigned now = (unsigned)sceKernelGetSystemTimeLow();
-   char path[192];
-   FILE *f;
-
-   if (!now)
-      return;                       /* host stub: no clock, nothing to time */
-   if (!g_batt_log_last)
-   {
-      g_batt_log_last = now;
-      return;
-   }
-   if (now - g_batt_log_last < 60000000u)
-      return;
-   g_batt_log_last = now;
-   g_batt_log_s += 60;
-   snprintf(path, sizeof(path), "%s/batt_log.csv", g_dir_base);
-   f = fopen(path, "a");
-   if (!f)
-      return;
-   fseek(f, 0, SEEK_END);
-   if (ftell(f) == 0)
-      fprintf(f, "elapsed_s,raw_mv,ema_mv,our_pct,fw_pct,plugged,charging,"
-                 "bright\n");
-   fprintf(f, "%u,%d,%d,%d,%d,%d,%d,%d\n", g_batt_log_s, g_batt.raw_mv,
-           g_batt.mv, g_batt.pct, g_batt.fw_pct, g_batt.plugged,
-           g_batt.charging, g_pcfg.brightness);
-   fclose(f);
-}
 
 static void batt_poll(void)
 {
@@ -1588,7 +1547,6 @@ static void batt_poll(void)
    g_batt.plugged = scePowerIsPowerOnline() > 0 ||
                     scePowerIsBatteryCharging() > 0;
    g_batt.charging = scePowerIsBatteryCharging();
-   g_batt.fw_pct = scePowerGetBatteryLifePercent();
    /* The PSP Street reports the pack's voltage; a percentage from a
     * calibrated curve is far closer to the truth than the firmware's
     * coarse one.  PPSSPP and a console with no sensor answer 0 (or junk):
@@ -1598,7 +1556,6 @@ static void batt_poll(void)
       if (mv >= 2500 && mv <= 4500)
       {
          /* The EMA keeps its fraction in mv_fp: no 1-4 mV dead zone. */
-         g_batt.raw_mv = mv;
          g_batt.mv = batt_ema_step(&g_batt.mv_fp, g_batt.have_mv, mv);
          g_batt.have_mv = 1;
          pct = batt_volt_to_pct(g_batt.mv, g_batt.plugged, g_batt.charging);
@@ -1607,17 +1564,13 @@ static void batt_poll(void)
       else
       {
          g_batt.have_mv = 0;
-         g_batt.raw_mv = 0;
          g_batt.mv = 0;
-         pct = g_batt.fw_pct;
+         pct = scePowerGetBatteryLifePercent();
          g_batt.have = scePowerIsBatteryExist() > 0 && pct >= 0 && pct <= 100;
       }
    }
    if (g_batt.have)
-   {
       pct = batt_mono_pct(pct, g_batt.pct, g_batt.have_pct, g_batt.plugged);
-      batt_log();
-   }
    g_batt.pct = pct;
    /* A reading while unplugged becomes the ceiling for the next ones; the
     * charger resets it. */
