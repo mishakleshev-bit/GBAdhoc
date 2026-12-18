@@ -98,7 +98,10 @@ static __attribute__((noinline)) void perf_window_tick(void)
                   g_pcfg.console == FE_CONSOLE_GBA
                       ? (int)(io_registers[0x00] & 7) : -1,
                   g_pcfg.console == FE_CONSOLE_GBA
-                      ? (int)((io_registers[0x28] >> 6) & 3) : -1);
+                      ? (int)((io_registers[0x28] >> 6) & 3) : -1,
+                  /* Step 3.2: the last ME render's MFB_WHY_* mask (0 = the
+                   * static bitmap fast path drew it; 0xffffffff = no ME). */
+                  me_host_mfb_why());
    perf_window_reset();
 }
 

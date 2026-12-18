@@ -283,7 +283,7 @@ static void perf_log_write(unsigned t_s, int mhz, int smooth,
                            unsigned core_us, unsigned me_wait_us,
                            unsigned me_busy_us, unsigned gu_us,
                            unsigned smc, unsigned dma,
-                           int gba_mode, int bld_mode)
+                           int gba_mode, int bld_mode, unsigned mfb_why)
 {
    extern char g_dir_base[];
    char path[192];
@@ -296,10 +296,10 @@ static void perf_log_write(unsigned t_s, int mhz, int smooth,
    fseek(f, 0, SEEK_END);
    if (ftell(f) == 0)
       fprintf(f, "t_s,mhz,smooth,emu_fps,drw_fps,core_us,me_wait_us,"
-                 "me_busy_us,gu_us,smc,dma,gba_mode,bld_mode\n");
-   fprintf(f, "%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d\n",
+                 "me_busy_us,gu_us,smc,dma,gba_mode,bld_mode,mfb_why\n");
+   fprintf(f, "%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,0x%x\n",
            t_s, mhz, smooth, emu_fps, drw_fps, core_us, me_wait_us,
-           me_busy_us, gu_us, smc, dma, gba_mode, bld_mode);
+           me_busy_us, gu_us, smc, dma, gba_mode, bld_mode, mfb_why);
    fclose(f);
 }
 

@@ -118,10 +118,12 @@ static __attribute__((noinline)) void me_run_scale2x_sharp(const u16 *src,
  * modes 3/4/5 with only BG2, no OBJ, no window, no colour effect and an
  * identity affine transform on every line.  me_fast_bitmap.h holds the
  * checks and the loops; this names the engine's inputs.  Returns 1 when it
- * drew the frame -- the caller then skips the replay -- and 0 to replay.
+ * drew the frame -- the caller then skips the replay -- and 0 to replay,
+ * with *why the MFB_WHY_* mask (Step 3.2).
  * noinline: it runs once a frame and must stay compact (16 KiB I-cache). */
 static __attribute__((noinline)) int me_fast_bitmap(const me_capture_frame *cap,
-                                                   u16 *out)
+                                                   u16 *out,
+                                                   uint32_t *why)
 {
    return mfb_draw(cap->ioregs,
                    cap->affine_seed,
@@ -136,7 +138,7 @@ static __attribute__((noinline)) int me_fast_bitmap(const me_capture_frame *cap,
                    0, 0,
 #endif
                    out, me_work_vram, palette_ram_converted,
-                   video_color_mode, video_color_lut);
+                   video_color_mode, video_color_lut, why);
 }
 
 /* ME_CMD_RENDER entry (called from me_dispatch with the command's seq).
@@ -287,8 +289,14 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    /* The shared loop (video.cc): per-line registers and, with
     * ME_AFFINE_LINES, the per-line affine reference.  The desktop models
     * (ME_CAP_VALIDATE, ME_TIMING_SIM) run this same function. */
-   if (!me_fast_bitmap(cap, me_out))
-      me_replay_lines(cap, NULL, 1);
+   {
+      uint32_t why = 0;
+      if (!me_fast_bitmap(cap, me_out, &why))
+         me_replay_lines(cap, NULL, 1);
+      /* Step 3.2: the last render's reject mask, for the host's
+       * perf_log.csv (me_host_mfb_why).  One uncached word a frame. */
+      mb->mfb_why = why;
+   }
 
    /* The 1x side: nothing when the host wants this frame only at 2x (the 2x
     * kernel below reads me_out directly), else the pitched copy of me_out,

@@ -27,6 +27,10 @@
  * lists: with OBJ disabled nothing renders or blends them, and the next
  * render re-latches reg[OAM_UPDATED] from its own capture.
  *
+ * mfb_why: the refusal is a bit mask (MFB_WHY_*), OR-ed over every check, so
+ * one run says everything that is wrong with the frame instead of only the
+ * first thing.  0 means the frame was drawn.
+ *
  * Header-only and free of PSP calls: tools/test_me_fast_bitmap.c runs it on
  * the host against a model of what video.cc draws for the same frame.
  */
@@ -54,51 +58,78 @@
 #define MFB_PITCH 240
 #define MFB_LINES 160
 
+/* mfb_why: why the frame was refused (OR of these; 0 = it was drawn). */
+#define MFB_WHY_LOG    0x001u  /* mid-frame log nonzero or overflowed       */
+#define MFB_WHY_MODE   0x002u  /* DISPCNT mode is not 3, 4 or 5             */
+#define MFB_WHY_BG2    0x004u  /* BG2 off, or DISPCNT changes between lines */
+#define MFB_WHY_OBJ    0x008u  /* OBJ enabled                              */
+#define MFB_WHY_WIN    0x010u  /* WIN0/WIN1/OBJWIN enabled                 */
+#define MFB_WHY_BLANK  0x020u  /* forced blank                             */
+#define MFB_WHY_BLD    0x040u  /* BLDCNT nonzero                           */
+#define MFB_WHY_MOSAIC 0x080u  /* BG2 mosaic                               */
+#define MFB_WHY_AFFINE 0x100u  /* affine matrix not identity, or a shift   */
+
 /* Draw the whole frame into `out` (240 x 160, GBA_SCREEN_PITCH rows) when it
  * is the plain static bitmap described above; returns 1 then, 0 (nothing
  * written) otherwise.  `ioregs` is the capture's per-line LCD register file;
  * `affine_seed` is its {BG2X, BG3X, BG2Y, BG3Y} at line 0; `affine_line` its
  * per-line {BG2X, BG3X, BG2Y, BG3Y} (NULL when not captured); `pal` is the
  * converted palette, `vram` the renderer's VRAM copy (96 KiB), `color_mode` /
- * `color_lut` the presentation colour. */
+ * `color_lut` the presentation colour.  `why` (optional) receives the
+ * MFB_WHY_* mask. */
 static int mfb_draw(const uint16_t ioregs[][MFB_IOREGS],
                     const int32_t *affine_seed,
                     const int32_t (*affine_line)[4],
                     uint32_t log_n, uint32_t log_flags,
                     uint16_t *out, const uint8_t *vram, const uint16_t *pal,
-                    uint32_t color_mode, const uint16_t *color_lut)
+                    uint32_t color_mode, const uint16_t *color_lut,
+                    uint32_t *why)
 {
    uint32_t d0 = ioregs[0][MFB_DISPCNT];
-   uint32_t mode = d0 & 7u;
+   uint32_t mask = 0;
+   uint32_t mode;
    uint32_t page;
    const uint8_t *src;
    int y, x;
 
    if (log_n || (log_flags & MFB_LOGF_OVERFLOW))
-      return 0;
-   if (mode < 3u || mode > 5u)
-      return 0;
-   if ((d0 & 0x0400u) == 0 || (d0 & (0x0080u | 0x1000u | 0xE000u)) != 0)
-      return 0;
+      mask |= MFB_WHY_LOG;
    if (affine_seed[0] != 0 || affine_seed[2] != 0)
-      return 0;
+      mask |= MFB_WHY_AFFINE;
    /* The whole frame must be one unchanging plain BG2 bitmap.  The BG0/BG1/
     * BG3 enable bits are not checked: in modes 3-5 active_layers masks them
     * out (video.cc), so they cannot reach the output. */
    for (y = 0; y < MFB_LINES; y++)
    {
-      if ((uint32_t)ioregs[y][MFB_DISPCNT] != d0 ||
-          ioregs[y][MFB_BLDCNT] != 0 ||
-          (ioregs[y][MFB_BG2CNT] & 0x40u) != 0 ||
-          (uint32_t)ioregs[y][MFB_BG2PA] != 0x0100u ||
+      uint32_t d = ioregs[y][MFB_DISPCNT];
+      if ((d & 7u) < 3u || (d & 7u) > 5u)
+         mask |= MFB_WHY_MODE;
+      if (d != d0 || (d & 0x0400u) == 0)
+         mask |= MFB_WHY_BG2;
+      if (d & 0x1000u)
+         mask |= MFB_WHY_OBJ;
+      if (d & 0xE000u)
+         mask |= MFB_WHY_WIN;
+      if (d & 0x0080u)
+         mask |= MFB_WHY_BLANK;
+      if (ioregs[y][MFB_BLDCNT] != 0)
+         mask |= MFB_WHY_BLD;
+      if (ioregs[y][MFB_BG2CNT] & 0x40u)
+         mask |= MFB_WHY_MOSAIC;
+      if ((uint32_t)ioregs[y][MFB_BG2PA] != 0x0100u ||
           ioregs[y][MFB_BG2PB] != 0 ||
           ioregs[y][MFB_BG2PC] != 0 ||
           (uint32_t)ioregs[y][MFB_BG2PD] != 0x0100u)
-         return 0;
+         mask |= MFB_WHY_AFFINE;
       if (affine_line &&
           (affine_line[y][0] != 0 || affine_line[y][2] != (y << 8)))
-         return 0;
+         mask |= MFB_WHY_AFFINE;
    }
+   if (why)
+      *why = mask;
+   if (mask)
+      return 0;
+   mode = d0 & 7u;
 
    /* The renderer: fill_line_background() of every line, then the BLIT
     * bitmap loop of render_scanline_bitmap() (identity transform takes the

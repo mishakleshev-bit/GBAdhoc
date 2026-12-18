@@ -1299,3 +1299,63 @@ blank, BG2 off, mode 0/2, смена page bit посреди кадра, `BLDCNT
 | `layout.lock` | `release:ok`, без `--spend-page`, 77 записей, 0 отличий (пины не двигались) |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.2 — маска отказа mfb_why в perf_log.csv
+
+### Зачем
+
+Замер на PSP Street (DRIV3R, 222 МГц, езда, `mode=4`): `me_busy_us`
+19.0–20.3 мс, как до Шага 3.1, то есть `mfb_draw()` отклоняет кадры езды.
+Вместо догадок каждый отказ теперь несёт причину.
+
+### mfb_why
+
+`mfb_draw()` получил необязательный `uint32_t *why`: OR всех сработавших
+проверок (0 = кадр нарисован быстрым путём).
+
+| бит | значение |
+|---|---|
+| `0x001` | `log_n != 0` или `ME_LOGF_OVERFLOW` |
+| `0x002` | режим не 3/4/5 |
+| `0x004` | BG2 выключен или `DISPCNT` меняется между строками |
+| `0x008` | OBJ включён |
+| `0x010` | окна WIN0/WIN1/OBJWIN |
+| `0x020` | Forced Blank |
+| `0x040` | `BLDCNT != 0` |
+| `0x080` | mosaic на BG2 |
+| `0x100` | неединичная аффинная матрица или сдвиг (`affine_seed` / `affine_line`) |
+
+Проверки больше не выходят на первой неудаче: маска копится по всем 160
+строкам, поэтому одна строка лога говорит всё, что не так с кадром.
+
+### Доставка на хост
+
+- `me_mbox` (me_mbox.h): в конец добавлено `volatile unsigned int mfb_why`
+  (как `bright_*`); `ME_MBOX_VERSION = 3` не менялся, `me_render_desc` не
+  менялся (static_assert `<= 128 B` в glue держит).
+- `me_render_glue.cc`: после быстрого пути или replay `mb->mfb_why = why`.
+- `me_host.h/.c`: `me_host_mfb_why()` читает последнее значение (`~0u`,
+  пока ME не поднят).
+- `perf_log.csv` (Шаг 3.0): в конец строки добавлена колонка `mfb_why`
+  (`0x%x`), заголовок обновлён холодным писателем `perf_log_write()`:
+  `t_s,mhz,smooth,emu_fps,drw_fps,core_us,me_wait_us,me_busy_us,gu_us,smc,dma,gba_mode,bld_mode,mfb_why`
+
+### Тест
+
+`tools/test_me_fast_bitmap.c`: при каждом отказе сверяется ТОЧНАЯ маска
+(`0x01` log/overflow, `0x06` mode, `0x04` page/BG2, `0x0c` OBJ, `0x14` WIN,
+`0x24` blank, `0x40` BLDCNT, `0x80` mosaic, `0x100` affine/seed/line), при
+успешном кадре — 0. У мутаций `DISPCNT` на одной строке бит `0x004`
+выставляется вместе с причиной: `DISPCNT` действительно разный по строкам.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_me_fast_bitmap` с масками), `ctl_map`, `sleep_power`, `ff`, `fe_readme` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `099db0b4b904e9c08902d3277fd092a133bd87462189dbba179521d2461598ef` |
+| `gbadhoc_me.prx` | 164 738 B, SHA256 `6d5ef87bef0f1738544d1172eef03333f408feee740f0286fdb92f33de8c26f5` (`me_fast_bitmap` 1 408 B, `me_render_run` 2 152 B) |
+| `gpsp_adhoc.elf` | 7 607 892 B, md5 `99ec15762f78812d43c4bbc6104a5dcf` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал анкер `pace_frame` 0x0878→0x08f4; пины не двигались |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

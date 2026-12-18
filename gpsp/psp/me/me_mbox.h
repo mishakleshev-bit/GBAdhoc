@@ -236,6 +236,12 @@ typedef struct me_mbox
    volatile unsigned int bright_seq;
    volatile unsigned int bright_ack;
    volatile int          bright_orig;
+   /* --- Step 3.2: the last render's fast-path reject mask -----------------
+    * me_fast_bitmap.h's MFB_WHY_* bits, written by the ME once per render:
+    * 0 = the static bitmap fast path drew the frame.  Appended like the
+    * brightness fields, so ME_MBOX_VERSION stays 3 and an older host simply
+    * never reads it. */
+   volatile unsigned int mfb_why;
 } me_mbox;
 
 /* Uncached alias helper — valid for user main-RAM pointers on both cores. */

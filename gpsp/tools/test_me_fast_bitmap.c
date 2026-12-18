@@ -105,6 +105,7 @@ static void run_one(unsigned mode, unsigned page, unsigned color_mode)
 {
    const u16 *clut = color_mode == VIDEO_COLOR_GBA ? lut : NULL;
    unsigned i;
+   uint32_t why = ~0u;
    int rc;
 
    setup(mode, page);
@@ -112,17 +113,20 @@ static void run_one(unsigned mode, unsigned page, unsigned color_mode)
    for (i = 0; i < sizeof(out) / sizeof(out[0]); i++)
       out[i] = 0xDEAD;
    rc = mfb_draw(ioregs, affine_seed, affine_line, 0, 0, out, vram, pal,
-                 color_mode, clut);
+                 color_mode, clut, &why);
    CHECK(rc == 1, "fast path refused an eligible frame");
+   CHECK(why == 0, "an eligible frame reports a reason");
    CHECK(memcmp(out, ref, sizeof(ref)) == 0, "picture differs from the model");
    for (i = MFB_PITCH * MFB_LINES; i < sizeof(out) / sizeof(out[0]); i++)
       CHECK(out[i] == 0xDEAD, "row 160 was written");
 }
 
-/* One mutation of an eligible frame: the path must refuse and write nothing. */
-static void refusal(void (*mutate)(void), const char *what)
+/* One mutation of an eligible frame: the path must refuse, write nothing,
+ * and report exactly `expect` in mfb_why. */
+static void refusal(void (*mutate)(void), const char *what, uint32_t expect)
 {
    unsigned i;
+   uint32_t why = 0;
    int rc;
 
    setup(4, 0);
@@ -130,8 +134,9 @@ static void refusal(void (*mutate)(void), const char *what)
    for (i = 0; i < sizeof(out) / sizeof(out[0]); i++)
       out[i] = 0xDEAD;
    rc = mfb_draw(ioregs, affine_seed, affine_line, 0, 0, out, vram, pal,
-                 VIDEO_COLOR_NATIVE, NULL);
+                 VIDEO_COLOR_NATIVE, NULL, &why);
    CHECK(rc == 0, what);
+   CHECK(why == expect, what);
    for (i = 0; i < sizeof(out) / sizeof(out[0]); i++)
       if (out[i] != 0xDEAD)
       {
@@ -178,38 +183,49 @@ int main(void)
     * accepted as the identity */
    setup(4, 0);
    reference(4, VIDEO_COLOR_NATIVE, NULL);
-   CHECK(mfb_draw(ioregs, affine_seed, NULL, 0, 0, out, vram, pal,
-                  VIDEO_COLOR_NATIVE, NULL) == 1,
-         "no per-line affine: seed identity refused");
+   {
+      uint32_t why = ~0u;
+      CHECK(mfb_draw(ioregs, affine_seed, NULL, 0, 0, out, vram, pal,
+                     VIDEO_COLOR_NATIVE, NULL, &why) == 1,
+            "no per-line affine: seed identity refused");
+      CHECK(why == 0, "no per-line affine: a reason reported");
+   }
    CHECK(memcmp(out, ref, sizeof(ref)) == 0, "no per-line affine picture");
 
    /* the log, before any register check */
    setup(4, 0);
-   CHECK(mfb_draw(ioregs, affine_seed, affine_line, 1, 0, out, vram, pal,
-                  VIDEO_COLOR_NATIVE, NULL) == 0, "mid-frame log accepted");
-   CHECK(mfb_draw(ioregs, affine_seed, affine_line, 0, MFB_LOGF_OVERFLOW, out,
-                  vram, pal, VIDEO_COLOR_NATIVE, NULL) == 0,
-         "overflowed log accepted");
+   {
+      uint32_t why = 0;
+      CHECK(mfb_draw(ioregs, affine_seed, affine_line, 1, 0, out, vram, pal,
+                     VIDEO_COLOR_NATIVE, NULL, &why) == 0,
+            "mid-frame log accepted");
+      CHECK(why == MFB_WHY_LOG, "mid-frame log mask");
+      why = 0;
+      CHECK(mfb_draw(ioregs, affine_seed, affine_line, 0, MFB_LOGF_OVERFLOW,
+                     out, vram, pal, VIDEO_COLOR_NATIVE, NULL, &why) == 0,
+            "overflowed log accepted");
+      CHECK(why == MFB_WHY_LOG, "overflowed log mask");
+   }
 
-   refusal(m_obj,    "OBJ enabled");
-   refusal(m_win0,   "WINDOW0 enabled");
-   refusal(m_win1,   "WINDOW1 enabled");
-   refusal(m_winobj, "OBJ window enabled");
-   refusal(m_blank,  "forced blank");
-   refusal(m_bg2off, "BG2 off");
-   refusal(m_mode0,  "mode 0");
-   refusal(m_mode2,  "mode 2");
-   refusal(m_page,   "page bit changed mid-frame");
-   refusal(m_bld,    "BLDCNT set");
-   refusal(m_mosaic, "BG2 mosaic");
-   refusal(m_pa,     "BG2PA scaled");
-   refusal(m_pb,     "BG2PB set");
-   refusal(m_pc,     "BG2PC set");
-   refusal(m_pd,     "BG2PD scaled");
-   refusal(m_seedx,  "BG2X nonzero");
-   refusal(m_seedy,  "BG2Y nonzero");
-   refusal(m_linex,  "per-line X reload");
-   refusal(m_liney,  "per-line Y reload");
+   refusal(m_obj,    "OBJ enabled",            MFB_WHY_OBJ | MFB_WHY_BG2);
+   refusal(m_win0,   "WINDOW0 enabled",        MFB_WHY_WIN | MFB_WHY_BG2);
+   refusal(m_win1,   "WINDOW1 enabled",        MFB_WHY_WIN | MFB_WHY_BG2);
+   refusal(m_winobj, "OBJ window enabled",     MFB_WHY_WIN | MFB_WHY_BG2);
+   refusal(m_blank,  "forced blank",           MFB_WHY_BLANK | MFB_WHY_BG2);
+   refusal(m_bg2off, "BG2 off",                MFB_WHY_BG2);
+   refusal(m_mode0,  "mode 0",                 MFB_WHY_MODE | MFB_WHY_BG2);
+   refusal(m_mode2,  "mode 2",                 MFB_WHY_MODE | MFB_WHY_BG2);
+   refusal(m_page,   "page bit changed mid-frame", MFB_WHY_BG2);
+   refusal(m_bld,    "BLDCNT set",             MFB_WHY_BLD);
+   refusal(m_mosaic, "BG2 mosaic",            MFB_WHY_MOSAIC);
+   refusal(m_pa,     "BG2PA scaled",           MFB_WHY_AFFINE);
+   refusal(m_pb,     "BG2PB set",              MFB_WHY_AFFINE);
+   refusal(m_pc,     "BG2PC set",              MFB_WHY_AFFINE);
+   refusal(m_pd,     "BG2PD scaled",           MFB_WHY_AFFINE);
+   refusal(m_seedx,  "BG2X nonzero",           MFB_WHY_AFFINE);
+   refusal(m_seedy,  "BG2Y nonzero",           MFB_WHY_AFFINE);
+   refusal(m_linex,  "per-line X reload",      MFB_WHY_AFFINE);
+   refusal(m_liney,  "per-line Y reload",      MFB_WHY_AFFINE);
 
    if (fails)
    {

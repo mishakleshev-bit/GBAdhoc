@@ -455,6 +455,11 @@ void me_host_diag(unsigned *cmd_seq, unsigned *done_seq, unsigned *input_seq,
    if (heartbeat) *heartbeat = mb ? mb->heartbeat : 0u;
 }
 
+unsigned me_host_mfb_why(void)
+{
+   return g_mb ? g_mb->mfb_why : ~0u;
+}
+
 /* ---- watchdog ---------------------------------------------------------- */
 
 #define ME_WD_STALE_LIMIT 30    /* frames with a frozen heartbeat = wedged */

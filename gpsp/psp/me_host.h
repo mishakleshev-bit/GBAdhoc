@@ -107,6 +107,11 @@ int  me_host_watchdog_frame(void);
 void me_host_diag(unsigned *cmd_seq, unsigned *done_seq, unsigned *input_seq,
                   unsigned *heartbeat);
 
+/* Step 3.2: the last render's fast-path reject mask (me_fast_bitmap.h's
+ * MFB_WHY_*), 0 when the static bitmap fast path drew it; ~0u while the ME
+ * is down.  A diagnostic for perf_log.csv, nothing reads it for decisions. */
+unsigned me_host_mfb_why(void);
+
 #ifdef __cplusplus
 }
 #endif
