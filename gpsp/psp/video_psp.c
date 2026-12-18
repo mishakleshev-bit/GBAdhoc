@@ -3515,7 +3515,8 @@ GE_PPU_COMPACT void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int bank,
          cnt++;
    if (!cnt)
       return;
-   ge_ppu_room(32 + cnt * 4);
+   /* 2 vertices of 10 B (u,v,x,y,z) = 5 words a tile, plus the draw call. */
+   ge_ppu_room(32 + cnt * 6);
    /* ge_ppu_room may have restarted the list (its scissor is the screen). */
    sceGuScissor(0, y0, 240, y1 - y0);
    if (bank >= 0)
@@ -3539,8 +3540,14 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
 {
    int n = ge_ppu_bg_band(plan, ir, vram, bg, y0, y1, g_ge_tiles,
                          GE_PPU_TILE_MAX);
+   const uint16_t *slot;
+   int i;
    if (n <= 0)
       return;
+   /* The walk names GBA tiles; the GE samples the atlas by slot. */
+   slot = plan->bg_is8bpp[bg] ? g_ge_slot8[bg] : g_ge_slot4[bg];
+   for (i = 0; i < n; i++)
+      g_ge_tiles[i].tile = slot[g_ge_tiles[i].tile];
    ge_ppu_room(320);            /* the CLUT upload below has no room check */
    if (plan->bg_is8bpp[bg])
    {
