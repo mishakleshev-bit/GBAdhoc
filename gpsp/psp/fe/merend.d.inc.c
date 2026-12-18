@@ -317,6 +317,8 @@ static void me_rend_fill_desc(int out, int ge_from_out)
     * capture are not written back for it. */
    if (!ge_from_out)
    {
+   /* GE frames leave the ME's OBJ priority list behind along with its VRAM. */
+   g_mer_cap[g_mer_cur]->oam_updated |= g_mer_full_copy;
    if (g_mer_full_copy || !g_mer_dirty_cfg)
    {
       /* Mirror not trustworthy: copy everything and tell the ME to do the
@@ -684,7 +686,6 @@ static void me_rend_frame(int emulated)
          unsigned mode = mer_2x_mode();
          uint16_t *dst1 = (mode && g_mer_stage_2x[out]) ? g_mer_stage[out]
                                                        : NULL;
-         unsigned why = ~0u;
          unsigned ge_t0 = (unsigned)sceKernelGetSystemTimeLow();
          int ge_rc = vid_ge_ppu_render_mode4(
                 g_mer_cap[g_mer_cur]->ioregs,
@@ -699,13 +700,12 @@ static void me_rend_frame(int emulated)
                 g_mer_cap[g_mer_cur]->log_flags,
                 palette_ram_converted, vram, oam_ram,
                 (unsigned)video_color_mode, video_color_lut,
-                dst1, &why);
+                dst1, &g_mer_ge_why);
          if (ge_rc)
          {
             /* The GE PPU's CPU time, in the same gu_us column
              * as the GE submit it replaces. */
             perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - ge_t0);
-            g_mer_ge_why = why;              /* 0: drawn on the GE */
             if (dst1)
                ge_from_out = 1;              /* 1x in the stage: ME 2x only */
             else
@@ -723,8 +723,6 @@ static void me_rend_frame(int emulated)
                goto present;
             }
          }
-         else
-            g_mer_ge_why = why;
       }
       me_rend_fill_desc(out, ge_from_out);
       if (ge_from_out)

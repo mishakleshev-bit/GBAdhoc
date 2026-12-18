@@ -14,6 +14,16 @@
  * SDK's psptypes.h here, as they do in every PSP TU). */
 #include <psptypes.h>
 #include "../video_color.h"
+#ifdef __PSP__
+#define GE_PPU_SECTION __attribute__((section(".text.fe_cold2.geppu"), noinline))
+#define GE_PPU_ATTR static GE_PPU_SECTION
+#define GE_PPU_EXPORT __attribute__((optimize("Os"))) GE_PPU_SECTION
+#define GE_PPU_COMPACT __attribute__((optimize("Os"))) GE_PPU_ATTR
+#else
+#define GE_PPU_ATTR static inline
+#define GE_PPU_COMPACT static inline
+#define GE_PPU_EXPORT
+#endif
 #include "ge_ppu.h"
 /* The 2x kernels and their CPU fallback are cold code: pinned into the
  * frontend's cold tail so they cannot crowd the layout pins, and compiled
@@ -2958,12 +2968,6 @@ static void present_2x(const uint16_t *tex, unsigned w, const vid_geo *g)
 #define GE_PPU_SCR_W 256
 #define GE_PPU_SCR_H 256
 
-#if defined(__PSP__) || defined(GPSP_PLAYABLE)
-#define GE_PPU_ATTR __attribute__((section(".text.fe_cold2.geppu"), noinline))
-#else
-#define GE_PPU_ATTR
-#endif
-
 static uintptr_t  g_ge_ppu_off;
 static uint16_t  *g_ge_ppu_tex;   /* uncached VRAM pointer, NULL = none     */
 static int        g_ge_ppu_tried;
@@ -2977,7 +2981,7 @@ static vid_ge_ppu_prof g_ge_ppu_prof;
 static unsigned   g_ge_ppu_syncs;
 
 /* The target's VRAM offset: sharp_target()'s rule plus its extent. */
-static uintptr_t ge_ppu_vram_off(void)
+GE_PPU_COMPACT uintptr_t ge_ppu_vram_off(void)
 {
    uintptr_t off = vram_free_base() + (uintptr_t)AMB_TEX_BYTES;
    off = (off + 0x1FFFu) & ~(uintptr_t)0x1FFFu;     /* sharp_target()'s */
@@ -2987,7 +2991,7 @@ static uintptr_t ge_ppu_vram_off(void)
 
 /* A converted-format pixel as the GE's ABGR8888, presentation colour applied
  * (the same model video.cc transforms with, video_color.h). */
-static unsigned ge_ppu_abgr(uint16_t c, unsigned alpha, unsigned mode,
+GE_PPU_COMPACT unsigned ge_ppu_abgr(uint16_t c, unsigned alpha, unsigned mode,
                             const uint16_t *lut)
 {
    unsigned r, g, b;
@@ -3012,7 +3016,7 @@ static unsigned ge_ppu_abgr(uint16_t c, unsigned alpha, unsigned mode,
 /* Upload a 256-entry ABGR8888 CLUT.  The data lives in the display list
  * itself (sceGuGetMemory): a static buffer would be reused while the GE is
  * still reading it from a queued list. */
-static void ge_ppu_clut_upload(const uint32_t abgr[256])
+GE_PPU_COMPACT void ge_ppu_clut_upload(const uint32_t abgr[256])
 {
    void *raw = sceGuGetMemory(256 * sizeof(uint32_t) + 16u);
    uint32_t *clut;
@@ -3025,9 +3029,10 @@ static void ge_ppu_clut_upload(const uint32_t abgr[256])
    sceGuClutLoad(256 / 8, clut);
 }
 
-static void ge_ppu_target_begin(void)
+GE_PPU_COMPACT void ge_ppu_target_begin(void)
 {
    sceGuDrawBufferList(GU_PSM_5650, (void *)g_ge_ppu_off, GE_PPU_TEX_W);
+   sceGuDisable(GU_CULL_FACE);
    sceGuScissor(0, 0, 240, 160);
    sceGuSendCommandi(GE_CMD_REGION1, 0);
    sceGuSendCommandi(GE_CMD_REGION2, ((160 - 1) << 10) | (240 - 1));
@@ -3037,7 +3042,7 @@ static void ge_ppu_target_begin(void)
    sceGuAlphaFunc(GU_NOTEQUAL, 0, 0xFF);
 }
 
-static void ge_ppu_target_end(void)
+GE_PPU_COMPACT void ge_ppu_target_end(void)
 {
    sceGuDisable(GU_ALPHA_TEST);
    sceGuDisable(GU_BLEND);
@@ -3056,7 +3061,7 @@ static void ge_ppu_target_end(void)
  * this list and open the next one (GU state persists; only the target and
  * scissor have to be re-issued).  gu_list holds 8192 words; the cap leaves
  * ~1000 for the list's own overhead and the final present / CopyImage. */
-static void ge_ppu_room(int words)
+GE_PPU_COMPACT void ge_ppu_room(int words)
 {
    if (g_ge_words + words <= 7200)
    {
@@ -3073,7 +3078,7 @@ static void ge_ppu_room(int words)
 
 /* An untextured rectangle in ABGR8888.  Leaves texture and the alpha test
  * off so the fill can never sample whatever was bound last. */
-static void ge_ppu_fill(int x0, int y0, int x1, int y1, unsigned col)
+GE_PPU_COMPACT void ge_ppu_fill(int x0, int y0, int x1, int y1, unsigned col)
 {
    cvtx_t *v;
    sceGuDisable(GU_TEXTURE_2D);
@@ -3088,7 +3093,7 @@ static void ge_ppu_fill(int x0, int y0, int x1, int y1, unsigned col)
 }
 
 /* The shared texture state for an indexed source. */
-static void ge_ppu_tex8(const void *tex, int tbw, int th)
+GE_PPU_COMPACT void ge_ppu_tex8(const void *tex, int tbw, int th)
 {
    sceGuEnable(GU_TEXTURE_2D);
    sceGuTexMode(GU_PSM_T8, 0, 0, GU_FALSE);
@@ -3104,7 +3109,7 @@ static void ge_ppu_tex8(const void *tex, int tbw, int th)
  * the log really wrote are converted again.  Returns the number of BG-half
  * entries that changed, so a band with none can be merged into the previous
  * one. */
-static int ge_ppu_apply_abgr(const ge_ppu_log_entry *log, uint32_t from,
+GE_PPU_COMPACT int ge_ppu_apply_abgr(const ge_ppu_log_entry *log, uint32_t from,
                              uint32_t to, uint32_t bg[256], uint32_t obj[256],
                              uint32_t *bg0, int has_obj, unsigned mode,
                              const uint16_t *lut)
@@ -3133,35 +3138,21 @@ static int ge_ppu_apply_abgr(const ge_ppu_log_entry *log, uint32_t from,
  * `front` = priority <= BG2's (after the bitmap), else > (before it).
  * Higher-priority-number sprites (further back) first; inside one priority
  * OAM 127 -> 0, so OAM 0 ends up on top, as on the GBA. */
-static void ge_ppu_obj_pass(int front, int y0, int y1,
+GE_PPU_COMPACT void ge_ppu_obj_pass(int front, int y0, int y1,
                             const uint32_t obj_abgr[256],
                             unsigned eva_col, unsigned evb_col)
 {
    ge_ppu_plan *p = &g_ge_ppu_plan;
    int pmin = front ? 0 : p->bg2_prio + 1;
    int pmax = front ? p->bg2_prio : 3;
-   int any = 0, i, pr;
+   int started = 0, i, pr;
 
-   for (i = 0; i < p->nobj && !any; i++)
-   {
-      int x0, oy0, x1, oy1;
-      if (p->obj[i].prio < pmin || p->obj[i].prio > pmax)
-         continue;
-      if (ge_ppu_obj_rect(&p->obj[i], &x0, &oy0, &x1, &oy1) &&
-          oy1 > y0 && oy0 < y1)
-         any = 1;
-   }
-   if (!any)
-      return;
-   ge_ppu_room(320);
-   ge_ppu_clut_upload(obj_abgr);
-   ge_ppu_tex8(g_ge_ppu_scratch, GE_PPU_SCR_W, GE_PPU_SCR_H);
-   sceGuTexFlush();
    for (pr = pmax; pr >= pmin; pr--)
       for (i = p->nobj - 1; i >= 0; i--)
       {
          ge_ppu_obj *o = &p->obj[i];
          int x0, oy0, x1, oy1, sy0, sy1;
+         float xy[4][2];
          if (o->prio != pr)
             continue;
          if (!ge_ppu_obj_rect(o, &x0, &oy0, &x1, &oy1))
@@ -3170,7 +3161,17 @@ static void ge_ppu_obj_pass(int front, int y0, int y1,
          sy1 = oy1 < y1 ? oy1 : y1;
          if (sy0 >= sy1)
             continue;
-         ge_ppu_room(24);
+         if (o->affine && !ge_ppu_affine_corners(o, xy))
+            continue;
+         if (!started)
+         {
+            ge_ppu_room(320);
+            ge_ppu_clut_upload(obj_abgr);
+            ge_ppu_tex8(g_ge_ppu_scratch, GE_PPU_SCR_W, GE_PPU_SCR_H);
+            sceGuTexFlush();
+            started = 1;
+         }
+         ge_ppu_room(o->affine ? 40 : 24);
          if (o->st)
          {
             sceGuEnable(GU_BLEND);
@@ -3178,18 +3179,40 @@ static void ge_ppu_obj_pass(int front, int y0, int y1,
          }
          else
             sceGuDisable(GU_BLEND);
-         sharp_quad(o->tex_x, o->tex_y + (sy0 - oy0),
-                    o->tex_x + (x1 - x0), o->tex_y + (sy1 - oy0),
-                    x0, sy0, x1, sy1);
+         if (o->affine)
+         {
+            struct { uint16_t u, v; float x, y, z; } *verts;
+            int j;
+            verts = sceGuGetMemory(4 * sizeof(*verts));
+            for (j = 0; j < 4; j++)
+            {
+               verts[j].u = o->tex_x + ((j & 1) ? o->w : 0);
+               verts[j].v = o->tex_y + ((j & 2) ? o->h : 0);
+               verts[j].x = xy[j][0];
+               verts[j].y = xy[j][1];
+               verts[j].z = 0.0f;
+            }
+            sceGuScissor(x0, sy0, x1 - x0, sy1 - sy0);
+            sceGuDrawArray(GU_TRIANGLE_STRIP,
+                           GU_TEXTURE_16BIT | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
+                           4, 0, verts);
+            sceGuScissor(0, 0, 240, 160);
+         }
+         else
+            sharp_quad(o->tex_x, o->tex_y + (sy0 - oy0),
+                       o->tex_x + (x1 - x0), o->tex_y + (sy1 - oy0),
+                       x0, sy0, x1, sy1);
       }
-   sceGuDisable(GU_BLEND);
+   if (started)
+      sceGuDisable(GU_BLEND);
 }
 
 /* THE ENTRY: draw a Mode 4 frame with the GE when ge_ppu.h's plan says it can.
  * Returns 1 when it drew (and, with dst_1x, copied the 1x picture there), 0
  * when it did not -- *why then holds the GE_WHY_* mask (0 is only possible
  * with 1).  dst_1x == NULL presents the picture itself, from the same list. */
-GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
+GE_PPU_EXPORT
+int vid_ge_ppu_render_mode4(const void *ioregs,
                                        const void *affine_seed,
                                        const void *affine_line,
                                        const void *logp,
@@ -3209,7 +3232,8 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    uint32_t k;
    unsigned mask, eva, evb, eva_col, evb_col;
    unsigned t0, t1, t2, t3, t4;
-   int b, page, used_h = 0;
+   int b, used_h = 0;
+   int page = (ir[0][GE_REG_DISPCNT] & 0x10u) ? 0xA000 : 0;
 
    in.ioregs      = ir;
    in.affine_seed = (const int32_t *)affine_seed;
@@ -3223,8 +3247,13 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    t0 = (unsigned)sceKernelGetSystemTimeLow();
    mask = ge_ppu_check_mode4(&in, plan);
    t1 = (unsigned)sceKernelGetSystemTimeLow();
+   g_ge_ppu_prof.bldc = plan->bldc;
+   /* GE texture addresses must be 16-byte aligned. The tile loads also
+    * rely on alignment, so check before decoding anything. */
+   if (!mask && ((uintptr_t)(vram + page) & 15u))
+      mask = GE_WHY_LOG;
    if (!mask &&
-       ge_ppu_decode_objs(plan, vram, oam, g_ge_ppu_scratch,
+       ge_ppu_decode_objs(plan, vram, g_ge_ppu_scratch,
                           GE_PPU_SCR_W, GE_PPU_SCR_H, &used_h) != 0)
       mask |= GE_WHY_OBJ_SCRATCH;
    t2 = (unsigned)sceKernelGetSystemTimeLow();
@@ -3267,15 +3296,6 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
 
    /* The bitmap page the frame draws from, coherent for the GE (the CPU
     * wrote it through its D-cache); the decoded sprite scratch too. */
-   page = (ir[0][GE_REG_DISPCNT] & 0x10u) ? 0xA000 : 0x0000;
-   /* The GE texture base must be 16-byte aligned; a shifted texture is a
-    * silently wrong picture, so refuse instead. */
-   if (((uintptr_t)(vram + page) & 15u) != 0)
-   {
-      if (why)
-         *why = GE_WHY_LOG;
-      return 0;
-   }
    sceKernelDcacheWritebackRange((void *)(vram + page), 0x9600);
    if (used_h > 0)
       sceKernelDcacheWritebackRange(g_ge_ppu_scratch,
@@ -3306,30 +3326,20 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
          ge_ppu_fill(0, 0, 240, 160, bg0_abgr);
       else
       {
-         /* The backdrop moves: draw it band by band BEFORE the sprites (it
-          * is under them), then put the line-0 palette back for the bitmap
-          * pass. */
+         /* Replay backdrop writes without changing the bitmap CLUT. */
          uint32_t kk = plan->bands.k0[0];
-         uint32_t bg_save[256];
-         uint32_t bg0_save = bg0_abgr;
-         memcpy(bg_save, bg_abgr, sizeof(bg_save));
          for (b = 0; b < plan->bands.n; b++)
          {
             int yy0 = plan->bands.y0[b];
             int yy1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1]
                                              : GE_PPU_LINES;
-            if (b)
-            {
-               ge_ppu_apply_abgr(log, kk, plan->bands.k0[b], bg_abgr,
-                                 obj_abgr, &bg0_abgr, plan->nobj,
-                                 color_mode, color_lut);
-               kk = plan->bands.k0[b];
-            }
+            for (; kk < plan->bands.k0[b]; kk++)
+               if ((log[kk].tag >> 8) == GE_LOG_PAL)
+                  bg0_abgr = ge_ppu_abgr((uint16_t)log[kk].new_v, 0xFFu,
+                                        color_mode, color_lut);
             ge_ppu_room(16);
             ge_ppu_fill(0, yy0, 240, yy1, bg0_abgr);
          }
-         memcpy(bg_abgr, bg_save, sizeof(bg_abgr));
-         bg0_abgr = bg0_save;
       }
       ge_ppu_obj_pass(0, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
       ge_ppu_tex8(vram + page, 240, 256);
@@ -3428,9 +3438,9 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    return 1;
 }
 
-/* The last accepted frame's split (perf_log.csv, Step 3.4e).  Cold: it is read
- * once a second, not per frame. */
-GE_PPU_ATTR void vid_ge_ppu_get_prof(vid_ge_ppu_prof *out)
+/* The latest blend diagnostic and the last accepted frame's phase split. */
+GE_PPU_EXPORT
+void vid_ge_ppu_get_prof(vid_ge_ppu_prof *out)
 {
    if (out)
       *out = g_ge_ppu_prof;

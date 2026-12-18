@@ -219,8 +219,12 @@ static void test_reg_refusals(void)
    ioregs[50][GE_REG_BG2CNT] |= 0x40;
    CHECK(check(0, 0) == GE_WHY_MOSAIC, "BG2 mosaic accepted");
    setup();
-   ioregs[50][GE_REG_BLDCNT] = 0x40;
+   ioregs[50][GE_REG_BLDCNT] = 0x41;
+   ioregs[80][GE_REG_BLDCNT] = 0x80;
    CHECK(check(0, 0) == GE_WHY_BLD, "brightness effect accepted");
+   CHECK(plan.bldc == ((50u << 16) | 0x41u), "first blend refusal");
+   ioregs[0][GE_REG_BLDCNT] = 0x2044;
+   CHECK(check(0, 0) == GE_WHY_BLD && plan.bldc == 0x2044, "line 0 refusal");
    setup();
    ioregs[50][GE_REG_BG2PA] = 0x0080;
    CHECK(check(0, 0) == GE_WHY_AFFINE, "scaled BG2 accepted");
@@ -268,8 +272,14 @@ static void test_obj_refusals(void)
    }
    CHECK(check(0, 0) == 0, "ST-OBJ over BG2 refused");
    CHECK(plan.st_obj == 1, "ST-OBJ flagged");
+   CHECK(plan.bldc == 0, "accepted ST-OBJ has no blend refusal");
    ioregs[50][GE_REG_BLDALPHA] = 0x0808;  /* a per-line EVA/EVB change */
+   ioregs[80][GE_REG_BLDCNT] |= 0x40;
    CHECK(check(0, 0) == GE_WHY_BLD, "per-line BLDALPHA accepted");
+   CHECK(plan.bldc == ((50u << 16) | 0x0800u), "earlier ST-OBJ refusal");
+   ioregs[0][GE_REG_BLDCNT] = 0x10;
+   CHECK(check(0, 0) == GE_WHY_BLD && plan.bldc == 0x10,
+         "line 0 ST-OBJ target refusal");
 }
 
 static void test_obj_dispcnt(void)
@@ -310,7 +320,7 @@ static void test_decode(void)
          for (x = 0; x < 4; x++)
             tile[y * 4 + x] = (uint8_t)(0x21 * (x + 1));  /* pixels 1,2 / 3,4 ... */
       CHECK(check(0, 0) == 0, "decode frame refused");
-      CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 64,
+      CHECK(ge_ppu_decode_objs(&plan, vram, scratch, 256, 64,
                                &used_h) == 0,
             "sprite did not fit the scratch");
       CHECK(used_h == 8, "used height of one 8x8 sprite");
@@ -337,7 +347,7 @@ static void test_decode(void)
          for (x = 0; x < 8; x++)
             tile[y * 8 + x] = (uint8_t)(y * 8 + x + 1);
       CHECK(check(0, 0) == 0, "8 bpp decode frame refused");
-      CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 64,
+      CHECK(ge_ppu_decode_objs(&plan, vram, scratch, 256, 64,
                                &used_h) == 0,
             "8 bpp sprite did not fit");
       for (y = 0; y < 8; y++)
@@ -347,74 +357,65 @@ static void test_decode(void)
    }
 }
 
-/* Affine OBJ decoding against render_affine_object()'s own arithmetic: the
- * sprite centre is the reference point and the parameter set's matrix maps
- * screen deltas to source pixels. */
 static void test_affine_decode(void)
 {
    static uint8_t vram[1024 * 96];
-   static uint8_t scratch[256 * 256];
-   ge_ppu_obj *o;
-   int y, x, used_h = -1;
+   static uint8_t scratch[256 * 16];
+   static const struct {
+      int16_t dx, dmx, dy, dmy;
+      int dbl;
+      float xy[4][2];
+   } cases[] = {
+      { 0, 256, -256, 0, 0,
+        {{8.5625f, 0.5f}, {8.5625f, 8.5f}, {0.5625f, 0.5f}, {0.5625f, 8.5f}} },
+      { 128, 0, 0, 128, 1,
+        {{0.5f, 0.5f}, {16.5f, 0.5f}, {0.5f, 16.5f}, {16.5f, 16.5f}} },
+      { 256, 0, 0, 256, 1,
+        {{4.5f, 4.5f}, {12.5f, 4.5f}, {4.5f, 12.5f}, {12.5f, 12.5f}} },
+      { -256, 0, 0, 256, 0,
+        {{8.5625f, 0.5f}, {0.5625f, 0.5f}, {8.5625f, 8.5f}, {0.5625f, 8.5f}} },
+   };
+   unsigned i;
+   int x, y;
+   float xy[4][2];
 
    setup();
    for (y = 0; y < GE_PPU_LINES; y++)
       ioregs[y][GE_REG_DISPCNT] |= 0x1000;
-   memset(vram, 0, sizeof(vram));
-   /* 8x8 4 bpp, bank 0, tile 512, affine, parameter set 1, at (0, 0) */
-   oam[0] = 0x0100;
-   oam[1] = (uint16_t)(1 << 9);
-   oam[2] = 0x200;
-   oam[16 + 3]  = 0x0000;      /* dx  */
-   oam[16 + 7]  = 0x0100;      /* dmx */
-   oam[16 + 11] = 0xFF00;      /* dy = -0x100 */
-   oam[16 + 15] = 0x0000;      /* dmy */
+   oam[2] = 0xF200;
+   for (i = 0; i < 64; i++)
+      vram[0x14000 + i] = (uint8_t)(17 * i + 3);
+   for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
    {
-      uint8_t *tile = vram + 0x10000 + 512 * 32;
+      const ge_ppu_obj *o = &plan.obj[0];
+      int j, used_h = -1;
+      /* Clip the screen rectangle without shrinking its base texture. */
+      oam[0] = (uint16_t)(253 | 0x0100 | (cases[i].dbl ? 0x0200 : 0) |
+                           ((i & 1) ? 0x2000 : 0));
+      oam[1] = (1 << 9) | 507;
+      oam[16 + 3] = (uint16_t)cases[i].dx;
+      oam[16 + 7] = (uint16_t)cases[i].dmx;
+      oam[16 + 11] = (uint16_t)cases[i].dy;
+      oam[16 + 15] = (uint16_t)cases[i].dmy;
+      memset(scratch, 0xEE, sizeof(scratch));
+      CHECK(check(0, 0) == 0 && plan.nobj == 1, "affine OBJ planned");
+      CHECK(ge_ppu_decode_objs(&plan, vram, scratch, 256, 8, &used_h) == 0,
+            "affine base should fit in 8 rows");
+      CHECK(used_h == 8 && o->vis_w == 8 && o->vis_h == 8, "affine base size");
       for (y = 0; y < 8; y++)
-         for (x = 0; x < 8; x += 2)
-            tile[y * 4 + x / 2] =
-               (uint8_t)((((x + y) & 7) + 1) | ((((x + 1 + y) & 7) + 1) << 4));
+         for (x = 0; x < 8; x++)
+            CHECK(scratch[y * 256 + x] == ge_ppu_obj_index(vram, o, x, y, plan.obj_1d),
+                  "affine decode differs from base tiles");
+      CHECK(scratch[8] == 0xEE && scratch[8 * 256] == 0xEE,
+            "affine decode wrote beyond the base");
+      CHECK(ge_ppu_affine_corners(o, xy), "nondegenerate affine projection");
+      for (j = 0; j < 4; j++)
+         CHECK(xy[j][0] == cases[i].xy[j][0] - 5 &&
+               xy[j][1] == cases[i].xy[j][1] - 3, "affine corner coordinates");
    }
-   memset(scratch, 0xEE, sizeof(scratch));
-   CHECK(check(0, 0) == 0, "affine decode frame refused");
-   CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 256,
-                            &used_h) == 0, "affine sprite did not fit");
-   CHECK(used_h == 8, "affine used height");
-   o = &plan.obj[0];
-   CHECK(scratch[4 * 256 + 4] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 4, plan.obj_1d),
-         "affine centre");
-   CHECK(scratch[4 * 256 + 5] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 3, plan.obj_1d),
-         "affine +x samples -y (90 degrees)");
-   CHECK(scratch[4 * 256 + 3] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 5, plan.obj_1d),
-         "affine -x samples +y (90 degrees)");
-
-   /* double size: 16x16 on screen, centre at (8, 8), source 8x8 */
-   oam[0] = (uint16_t)(0x0100 | 0x0200);
-   memset(scratch, 0xEE, sizeof(scratch));
-   CHECK(check(0, 0) == 0, "double-size frame refused");
-   CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 256,
-                            &used_h) == 0, "double-size sprite did not fit");
-   CHECK(used_h == 16, "double-size used height");
-   o = &plan.obj[0];
-   CHECK(scratch[8 * 256 + 8] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 4, plan.obj_1d),
-         "double-size centre");
-   CHECK(scratch[0] == 0, "double-size corner is not transparent");
-
-   /* scale by two on the x axis and the y axis (dx/dmy = 0.5) */
-   oam[16 + 3] = 0x0080;       /* dx  */
-   oam[16 + 7] = 0x0000;       /* dmx */
-   oam[16 + 11] = 0x0000;      /* dy  */
-   oam[16 + 15] = 0x0080;      /* dmy */
-   memset(scratch, 0xEE, sizeof(scratch));
-   CHECK(check(0, 0) == 0, "scaled frame refused");
-   CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 256,
-                            &used_h) == 0, "scaled sprite did not fit");
-   o = &plan.obj[0];
-   CHECK(scratch[8 * 256 + 10] == (uint8_t)ge_ppu_obj_index(vram, o, 5, 4, plan.obj_1d),
-         "2x scale samples +1 x");
-   CHECK(scratch[10 * 256 + 8] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 5, plan.obj_1d),
-         "2x scale samples +1 y");
+   oam[16 + 3] = oam[16 + 7] = oam[16 + 11] = oam[16 + 15] = 256;
+   CHECK(check(0, 0) == 0 && plan.nobj == 1, "singular affine OBJ planned");
+   CHECK(!ge_ppu_affine_corners(&plan.obj[0], xy), "singular affine projection");
 }
 
 static void test_scratch(void)
@@ -429,63 +430,56 @@ static void test_scratch(void)
    memset(vram, 0, sizeof(vram));
    oam[0] = 0; oam[1] = 0; oam[2] = 0x200;
    CHECK(check(0, 0) == 0, "scratch frame refused");
-   CHECK(ge_ppu_decode_objs(&plan, vram, oam, small, 256, 4, &used_h) == -1,
+   CHECK(ge_ppu_decode_objs(&plan, vram, small, 256, 4, &used_h) == -1,
          "an 8x8 sprite fit in 4 rows");
 }
 
-/* The hoisted regular decode must be bit-identical to ge_ppu_obj_index(),
- * over random sprites: every shape/size, 4/8 bpp, both mappings, both flips,
- * palette banks, offscreen and wrapped positions. */
+/* Both bpp and mappings, all shapes/sizes and flips, partial tile rows at
+ * either edge, and tiles that wrap past the end of OBJ VRAM. */
 static void test_fast_decode_matches(void)
 {
    static uint8_t vram[1024 * 96];
-   static uint8_t scratch[256 * 256];
+   static uint8_t scratch[73 * 64];
    unsigned s = 12345, i;
    int n, y, x;
 
-   setup();
-   for (y = 0; y < GE_PPU_LINES; y++)
-      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
    for (i = 0; i < sizeof(vram); i++)
    {
       s = s * 1664525u + 1013904223u;
       vram[i] = (uint8_t)(s >> 24);
    }
-   for (n = 0; n < 64; n++)
+   for (n = 0; n < 3 * 4 * 2 * 2 * 4 * 3; n++)
    {
-      ge_ppu_obj *o;
+      int shape = n % 3, size = n / 3 % 4, bpp8 = n / 12 % 2;
+      int mapping = n / 24 % 2, flip = n / 48 % 4, clip = n / 192;
+      int xpos = clip == 0 ? 20 : (clip == 1 ? 509 : 235);
+      int ypos = clip == 0 ? 20 : (clip == 1 ? 253 : 155);
+      const ge_ppu_obj *o = &plan.obj[0];
       int x0, y0, x1, y1;
-      s = s * 1664525u + 1013904223u;
-      oam[0] = (uint16_t)(((s >> 16) & 0xFF) | ((n % 3) << 14)); /* y, shape */
-      oam[1] = (uint16_t)(20 | (((n / 3) % 4) << 14) |
-                         (((n >> 2) & 3) << 12));       /* x, size, flips */
-      oam[2] = (uint16_t)((512 + (n * 7) % 512) |
-                         ((n & 0xF) << 12) | ((n & 1) << 13));
-      ioregs[0][GE_REG_DISPCNT] =
-         (uint16_t)((ioregs[0][GE_REG_DISPCNT] & ~0x0040u) |
-                    (((n >> 1) & 1) << 6));
+      setup();
       for (y = 0; y < GE_PPU_LINES; y++)
-         ioregs[y][GE_REG_DISPCNT] =
-            (uint16_t)((ioregs[y][GE_REG_DISPCNT] & ~0x0040u) |
-                       (((n >> 1) & 1) << 6));
-      CHECK(check(0, 0) == 0, "random decode frame refused");
-      if (plan.nobj != 1)
-         continue;                     /* random y can put it offscreen */
-      CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 256,
-                               NULL) == 0, "random sprite did not fit");
-      o = &plan.obj[0];
+         ioregs[y][GE_REG_DISPCNT] |= (uint16_t)(0x1000 | (mapping << 6));
+      oam[0] = (uint16_t)(ypos | (shape << 14) | (bpp8 << 13));
+      oam[1] = (uint16_t)(xpos | (size << 14) | (flip << 12));
+      oam[2] = (uint16_t)(0x3FF | ((n & 0xF) << 12));
+      CHECK(check(0, 0) == 0 && plan.nobj == 1, "regular OBJ planned");
+      memset(scratch, 0xEE, sizeof(scratch));
+      CHECK(ge_ppu_decode_objs(&plan, vram, scratch, 73, 64, NULL) == 0,
+            "regular sprite did not fit");
       if (!ge_ppu_obj_rect(o, &x0, &y0, &x1, &y1))
          continue;
       for (y = y0; y < y1; y++)
+      {
+         const uint8_t *row = scratch + (o->tex_y + y - y0) * 73 + o->tex_x;
          for (x = x0; x < x1; x++)
          {
             int ux, uy;
-            uint8_t want;
             ge_ppu_obj_src(o, x, y, &ux, &uy);
-            want = (uint8_t)ge_ppu_obj_index(vram, o, ux, uy, plan.obj_1d);
-            CHECK(scratch[(o->tex_y + y - y0) * 256 + o->tex_x + x - x0] == want,
+            CHECK(row[x - x0] == ge_ppu_obj_index(vram, o, ux, uy, plan.obj_1d),
                   "fast decode differs from ge_ppu_obj_index");
          }
+         CHECK(row[x1 - x0] == 0xEE, "decode wrote past the clipped row");
+      }
    }
 }
 

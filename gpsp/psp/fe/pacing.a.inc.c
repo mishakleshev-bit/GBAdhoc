@@ -277,7 +277,7 @@ static void perf_me_idle(void)
 /* Cold: format one row and append it to <base>/perf_log.csv, the header
  * when the file is empty.  It takes every value, so it carries no PSP call
  * of its own and a host test can run it as it is. */
-__attribute__((section(".text.fe_cold2.perflog"), noinline))
+__attribute__((section(".text.sorted.fe_perf"), noinline))
 static void perf_log_write(unsigned t_s, int mhz, int smooth,
                            unsigned emu_fps, unsigned drw_fps,
                            unsigned core_us, unsigned me_wait_us,
@@ -299,13 +299,13 @@ static void perf_log_write(unsigned t_s, int mhz, int smooth,
       fprintf(f, "t_s,mhz,smooth,emu_fps,drw_fps,core_us,me_wait_us,"
                  "me_busy_us,gu_us,smc,dma,gba_mode,bld_mode,ge_why,"
                  "ge_chk,ge_dec,ge_bld,ge_end,ge_bands,ge_nobj,ge_aff,"
-                 "ge_syncs,ge_opv\n");
+                 "ge_syncs,ge_opv,ge_bldc\n");
    fprintf(f, "%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,0x%x,"
-           "%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+           "%u,%u,%u,%u,%u,%u,%u,%u,%u,0x%x\n",
            t_s, mhz, smooth, emu_fps, drw_fps, core_us, me_wait_us,
            me_busy_us, gu_us, smc, dma, gba_mode, bld_mode, ge_why,
            gp->chk_us, gp->dec_us, gp->bld_us, gp->end_us, gp->bands,
-           gp->nobj, gp->aff_n, gp->syncs, gp->obj_pv);
+           gp->nobj, gp->aff_n, gp->syncs, gp->obj_pv, gp->bldc);
    fclose(f);
 }
 

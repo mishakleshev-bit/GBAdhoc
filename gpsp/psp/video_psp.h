@@ -245,8 +245,8 @@ int vid_ge_ppu_render_mode4(const void *ioregs, const void *affine_seed,
  *   end_us  CopyImage/present + the final flush
  *   bands / nobj / aff_n / obj_pv  the plan's counts (aff_n = visible affine
  *           sprites), syncs = list restarts ge_ppu_room() made.
- * vid_ge_ppu_get_prof copies the last value; zeroed by the reader when the GE
- * did not draw the frame. */
+ *   bldc: line << 16 | BLDCNT for the latest attempt's first blend refusal,
+ *         or 0 if none. Unlike the phase split it is recorded on fallback. */
 typedef struct vid_ge_ppu_prof
 {
    unsigned chk_us;
@@ -258,6 +258,7 @@ typedef struct vid_ge_ppu_prof
    unsigned aff_n;
    unsigned syncs;
    unsigned obj_pv;
+   unsigned bldc;
 } vid_ge_ppu_prof;
 void vid_ge_ppu_get_prof(vid_ge_ppu_prof *out);
 

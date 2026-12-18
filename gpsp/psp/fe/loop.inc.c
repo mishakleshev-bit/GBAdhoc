@@ -52,7 +52,7 @@ static void perf_window_reset(void)
    g_perf.sec = sec;
 }
 
-static __attribute__((noinline, section(".text.fe_cold2.perfwin"))) void perf_window_tick(void)
+static __attribute__((noinline, section(".text.sorted.fe_perf"))) void perf_window_tick(void)
 {
    unsigned now = (unsigned)sceKernelGetSystemTimeLow();
    unsigned el, drw;
@@ -84,7 +84,9 @@ static __attribute__((noinline, section(".text.fe_cold2.perfwin"))) void perf_wi
       vid_ge_ppu_prof gp;
       vid_ge_ppu_get_prof(&gp);
       if (g_mer_ge_why != 0)
-         memset(&gp, 0, sizeof(gp));
+         memset(&gp, 0, offsetof(vid_ge_ppu_prof, bldc));
+      if (g_mer_ge_why == ~0u)
+         gp.bldc = 0;
    perf_log_write(++g_perf.sec,
                   scePowerGetCpuClockFrequency(),
                   g_pcfg.smooth,

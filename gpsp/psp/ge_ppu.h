@@ -39,6 +39,12 @@
 #ifndef GE_PPU_H
 #define GE_PPU_H
 
+#ifndef GE_PPU_ATTR
+#define GE_PPU_ATTR static inline
+#define GE_PPU_COMPACT static inline
+#endif
+
+#include <stddef.h>
 #include <stdint.h>
 
 #define GE_PPU_IOREGS 64
@@ -125,8 +131,8 @@ typedef struct ge_ppu_obj
    uint8_t  aff_param;/* affine parameter set (attr1 bits 9-13)          */
    uint8_t  oam;      /* OAM entry number                               */
    uint16_t tile;     /* attr2 tile number, masked for bpp / mapping    */
-   /* Filled by ge_ppu_decode_objs: where the visible part was placed in the
-    * T8 scratch and how big it is. */
+   int16_t aff_dx, aff_dmx, aff_dy, aff_dmy;
+   /* Where the clipped regular sprite or the affine base image is packed. */
    uint16_t tex_x, tex_y;
    uint8_t  vis_w, vis_h;
 } ge_ppu_obj;
@@ -141,6 +147,7 @@ typedef struct ge_ppu_plan
    int          obj_pal_varies; /* OBJ half of the palette changes mid-frame */
    int          pal0_moves;  /* the backdrop colour changes mid-frame    */
    int          st_obj;     /* some semi-transparent OBJ               */
+   uint32_t     bldc;       /* first blend refusal: line << 16 | BLDCNT */
    int          nobj;
    ge_ppu_obj   obj[128];
 } ge_ppu_plan;
@@ -157,61 +164,46 @@ typedef struct ge_ppu_input
    const uint16_t *oam;             /* 512 halfwords                         */
 } ge_ppu_input;
 
-/* Apply one line's palette entries to `pal`; advances *k past every entry of
- * the line (whatever its region).  Returns 1 when a palette entry applied. */
-static inline int ge_ppu_pal_line(const ge_ppu_log_entry *log, uint32_t n,
-                                  uint32_t *k, int y, uint16_t pal[512])
-{
-   int hit = 0;
-   while (*k < n && ge_ppu_log_line(&log[*k]) == (uint32_t)y)
-   {
-      if (ge_ppu_log_region(&log[*k]) == GE_LOG_PAL)
-      {
-         uint32_t idx = ge_ppu_log_index(&log[*k]);
-         if (idx < 512)
-         {
-            pal[idx] = (uint16_t)log[*k].new_v;
-            hit = 1;
-         }
-      }
-      (*k)++;
-   }
-   return hit;
-}
-
-/* Recover line 0's palette from the line-160 one by undoing the log, then
- * split [0, 160) into bands at every line with palette writes.  pal0 gets the
- * palette line 0 draws with (line 0's own entries included). */
-static inline void ge_ppu_pal_plan(const ge_ppu_log_entry *log, uint32_t n,
+/* The log is ordered by line. Undo it to recover the line-0 palette, then
+ * find each band and its cursor after all writes on the starting line. */
+GE_PPU_COMPACT void ge_ppu_pal_plan(const ge_ppu_log_entry *log, uint32_t n,
                                    const uint16_t *end_pal,
                                    ge_ppu_bands *b, uint16_t pal0[512])
 {
-   uint16_t pal[512];
-   uint32_t i, k = 0;
-   int y, nb = 0;
+   uint32_t k = 0, i;
+   int nb = 1;
 
-   for (i = 0; i < 512; i++)
-      pal[i] = end_pal[i];
+   __builtin_memcpy(pal0, end_pal, 512 * sizeof(*pal0));
    for (i = n; i-- > 0; )
-      if (ge_ppu_log_region(&log[i]) == GE_LOG_PAL)
+      if (ge_ppu_log_region(&log[i]) == GE_LOG_PAL && ge_ppu_log_index(&log[i]) < 512)
+         pal0[ge_ppu_log_index(&log[i])] = (uint16_t)log[i].old_v;
+   b->y0[0] = 0;
+   b->k0[0] = 0;
+   while (k < n)
+   {
+      unsigned line = ge_ppu_log_line(&log[k]);
+      int hit = 0;
+      if (line >= GE_PPU_LINES)
+         break;
+      do
       {
-         uint32_t idx = ge_ppu_log_index(&log[i]);
-         if (idx < 512)
-            pal[idx] = (uint16_t)log[i].old_v;
-      }
-   ge_ppu_pal_line(log, n, &k, 0, pal);
-   for (i = 0; i < 512; i++)
-      pal0[i] = pal[i];
-   b->y0[nb] = 0;
-   b->k0[nb] = k;
-   nb++;
-   for (y = 1; y < GE_PPU_LINES; y++)
-      if (ge_ppu_pal_line(log, n, &k, y, pal))
+         unsigned idx = ge_ppu_log_index(&log[k]);
+         if (ge_ppu_log_region(&log[k]) == GE_LOG_PAL && idx < 512)
+         {
+            if (!line)
+               pal0[idx] = (uint16_t)log[k].new_v;
+            hit = 1;
+         }
+         k++;
+      } while (k < n && ge_ppu_log_line(&log[k]) == line);
+      if (!line)
+         b->k0[0] = k;
+      else if (hit)
       {
-         b->y0[nb] = (uint16_t)y;
-         b->k0[nb] = k;
-         nb++;
+         b->y0[nb] = (uint16_t)line;
+         b->k0[nb++] = k;
       }
+   }
    b->n = nb;
 }
 
@@ -289,6 +281,10 @@ static inline int ge_ppu_obj_parse(const uint16_t *oam, int i, int obj_1d,
    {
       o->affine = (uint8_t)(dbl ? 2 : 1);
       o->aff_param = (uint8_t)((a1 >> 9) & 0x1F);
+      o->aff_dx  = (int16_t)oam[o->aff_param * 16 + 3];
+      o->aff_dmx = (int16_t)oam[o->aff_param * 16 + 7];
+      o->aff_dy  = (int16_t)oam[o->aff_param * 16 + 11];
+      o->aff_dmy = (int16_t)oam[o->aff_param * 16 + 15];
       o->flip = 0;
    }
    else
@@ -350,14 +346,46 @@ static inline uint32_t ge_ppu_obj_index(const uint8_t *vram,
    return idx;
 }
 
-/* Decode every planned sprite into a T8 scratch (sw x sh, row-major), so one
- * 256-entry OBJ CLUT serves 4 and 8 bpp.  `oam` is the 512-halfword table the
- * affine parameter sets live in.  Returns 0 when all fit, -1 when the scratch
- * ran out (the caller then falls back; the check cannot know the packing).
- * *out_used_h (optional) receives the shelf-packed height actually used, 0
- * with no sprites, so the caller can write back only those lines. */
-static inline int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
-                                     const uint16_t *oam,
+/* The OAM matrix maps screen deltas to 8.8 source coordinates. Invert it
+ * for the GE strip (TL, TR, BL, BR). The GBA samples at integer screen
+ * coordinates, so put its origin at the GE's half-integer pixel centre. */
+GE_PPU_COMPACT int ge_ppu_affine_corners(const ge_ppu_obj *o, float xy[4][2])
+{
+   int64_t det = (int64_t)o->aff_dx * o->aff_dmy -
+                 (int64_t)o->aff_dmx * o->aff_dy;
+   float scale, cx, cy;
+   int i;
+
+   if (!det)
+      return 0;
+   scale = 256.0f / (float)det;
+   cx = o->x + (o->affine == 2 ? o->w : o->w / 2) + 0.5f;
+   cy = o->y + (o->affine == 2 ? o->h : o->h / 2) + 0.5f;
+   /* GE triangles include left/top edges. On a reversed axis shift the
+    * strip by one subpixel, so it covers source 0 and the far edge does
+    * not read the next texture in the atlas. */
+   if ((!o->aff_dmx && !o->aff_dy) || (!o->aff_dx && !o->aff_dmy))
+   {
+      if ((o->aff_dx | o->aff_dy) < 0)
+         cx += 0.0625f;
+      if ((o->aff_dmx | o->aff_dmy) < 0)
+         cy += 0.0625f;
+   }
+   for (i = 0; i < 4; i++)
+   {
+      int u = (i & 1) ? o->w / 2 : -o->w / 2;
+      int v = (i & 2) ? o->h / 2 : -o->h / 2;
+      xy[i][0] = cx + (o->aff_dmy * u - o->aff_dmx * v) * scale;
+      xy[i][1] = cy + (o->aff_dx * v - o->aff_dy * u) * scale;
+   }
+   return 1;
+}
+
+/* Decode the visible regular rectangle or the full affine base into T8.
+ * The tile-row addresses are aligned and no row crosses the OBJ VRAM wrap.
+ * PSP callers pass word-aligned VRAM. Fixed-size copies also allow
+ * unaligned scratch offsets after clipping. */
+GE_PPU_ATTR int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
                                      uint8_t *scratch, int sw, int sh,
                                      int *out_used_h)
 {
@@ -366,104 +394,142 @@ static inline int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
    for (i = 0; i < p->nobj; i++)
    {
       ge_ppu_obj *o = &p->obj[i];
-      int x0, y0, x1, y1, tx, ty;
-      if (!ge_ppu_obj_rect(o, &x0, &y0, &x1, &y1))
-         return -1;
-      o->vis_w = (uint8_t)(x1 - x0);
-      o->vis_h = (uint8_t)(y1 - y0);
-      if (x + o->vis_w > sw)
-      {
-         x = 0;
-         y += rh;
-         rh = 0;
-      }
-      if (y + o->vis_h > sh)
-         return -1;
-      o->tex_x = (uint16_t)x;
-      o->tex_y = (uint16_t)y;
+      int x0, y0, x1, y1, ty;
+      int is8 = o->bpp == 8, hflip = o->flip & 1, vflip = o->flip & 2;
+      unsigned row_bytes = is8 ? 8u : 4u;
+      unsigned tile_bytes = row_bytes * 8;
+      unsigned pitch = p->obj_1d ? (o->w / 8) * tile_bytes : 1024u;
+      unsigned base = o->tile * 32u;
+      uint8_t lut[16];
+
       if (o->affine)
       {
-         /* render_affine_object() of video.cc, pixel for pixel: the sprite's
-          * centre is its reference point, the matrix maps screen deltas to
-          * source coordinates (8.8 fixed point). */
-         int32_t dx  = (int16_t)oam[o->aff_param * 16 + 3];
-         int32_t dmx = (int16_t)oam[o->aff_param * 16 + 7];
-         int32_t dy  = (int16_t)oam[o->aff_param * 16 + 11];
-         int32_t dmy = (int16_t)oam[o->aff_param * 16 + 15];
-         int32_t mid_x = ((o->affine == 2 ? o->w * 2 : o->w) >> 1);
-         int32_t mid_y = ((o->affine == 2 ? o->h * 2 : o->h) >> 1);
-         for (ty = 0; ty < o->vis_h; ty++)
-         {
-            int32_t yd = (y0 + ty) - (o->y + mid_y);
-            int32_t xd0 = x0 - (o->x + mid_x);
-            int32_t sx = ((int32_t)o->w << 7) + yd * dmx + xd0 * dx;
-            int32_t sy = ((int32_t)o->h << 7) + yd * dmy + xd0 * dy;
-            uint8_t *row = scratch + (size_t)(y + ty) * sw + x;
-            for (tx = 0; tx < o->vis_w; tx++)
-            {
-               uint32_t ux = (uint32_t)(sx >> 8);
-               uint32_t uy = (uint32_t)(sy >> 8);
-               row[tx] = (ux < o->w && uy < o->h)
-                  ? (uint8_t)ge_ppu_obj_index(vram, o, (int)ux, (int)uy,
-                                             p->obj_1d)
-                  : 0u;
-               sx += dx;
-               sy += dy;
-            }
-         }
+         x0 = y0 = 0;
+         x1 = o->w;
+         y1 = o->h;
       }
       else
       {
-         /* The regular sprite, hoisted: the tile row's byte offset once per
-          * row, then a byte walk per pixel (bit-identical to
-          * ge_ppu_obj_index() above, which the test cross-checks). */
-         uint32_t base_off = (uint32_t)o->tile * 32u;
-         uint32_t tile_bsize = o->bpp == 8 ? 64u : 32u;
-         uint32_t pitch = p->obj_1d ? (uint32_t)(o->w >> 3) * tile_bsize
-                                   : 1024u;
-         for (ty = 0; ty < o->vis_h; ty++)
+         if (!ge_ppu_obj_rect(o, &x0, &y0, &x1, &y1))
+            return -1;
+         x0 -= o->x;
+         x1 -= o->x;
+         y0 -= o->y;
+         y1 -= o->y;
+      }
+      o->vis_w = (uint8_t)(x1 - x0);
+      o->vis_h = (uint8_t)(y1 - y0);
+      /* Align the destination of each full tile row, including after a
+       * partial tile at the sprite's left edge. */
+      x += (x0 - x) & 3;
+      if (x + o->vis_w > sw)
+      {
+         x = x0 & 3;
+         y += rh;
+         rh = 0;
+      }
+      if (x + o->vis_w > sw || y + o->vis_h > sh)
+         return -1;
+      o->tex_x = (uint16_t)x;
+      o->tex_y = (uint16_t)y;
+      if (!is8)
+      {
+         int c;
+         lut[0] = 0;
+         for (c = 1; c < 16; c++)
+            lut[c] = (uint8_t)(o->bank * 16 + c);
+      }
+      for (ty = y0; ty < y1; ty++)
+      {
+         int tx = x0;
+         unsigned uy = vflip ? o->h - 1 - ty : ty;
+         unsigned row = base + (uy / 8) * pitch + (uy & 7) * row_bytes;
+         uint8_t *dst = scratch + (size_t)(y + ty - y0) * sw + x;
+         do
          {
-            int sy = y0 + ty;
-            int uy = (o->flip & 2) ? o->h - 1 - (sy - o->y) : sy - o->y;
-            uint32_t row_off = base_off + (uint32_t)(uy >> 3) * pitch +
-                               (uint32_t)(uy & 7) * (o->bpp == 8 ? 8u : 4u);
-            uint8_t *drow = scratch + (size_t)(y + ty) * sw + x;
-            for (tx = 0; tx < o->vis_w; tx++)
+            unsigned tile = hflip ? (o->w - 1 - tx) / 8 : tx / 8;
+            const uint8_t *src = vram + 0x10000u +
+                                 ((row + tile * tile_bytes) & 0x7FFFu);
+            int first = tx & 7;
+            int n = 8 - first;
+#ifdef __PSP__
+            src = __builtin_assume_aligned(src, 4);
+#endif
+            if (n > x1 - tx)
+               n = x1 - tx;
+            if (is8)
             {
-               int sx = x0 + tx;
-               int ux = (o->flip & 1) ? o->w - 1 - (sx - o->x) : sx - o->x;
-               uint32_t off = row_off + (uint32_t)(ux >> 3) * tile_bsize +
-                              (uint32_t)((ux & 7) >> (o->bpp == 8 ? 0 : 1));
-               uint8_t byte = vram[0x10000u + (off & 0x7FFFu)];
-               uint32_t idx;
-               if (o->bpp == 8)
-                  idx = byte;
+               if (!hflip && n == 8)
+               {
+                  /* The PSP's scratch base and pitch are word-aligned. */
+#ifdef __PSP__
+                  __builtin_memcpy(__builtin_assume_aligned(dst, 4), src, 8);
+#else
+                  __builtin_memcpy(dst, src, 8);
+#endif
+               }
                else
                {
-                  idx = (uint32_t)(byte >> (((ux & 1) ? 1 : 0) * 4)) & 0xFu;
-                  idx = idx ? (uint32_t)o->bank * 16u + idx : 0u;
+                  int pos = hflip ? 7 - first : first;
+                  int step = hflip ? -1 : 1;
+                  int j;
+                  for (j = 0; j < n; j++, pos += step)
+                     dst[j] = src[pos];
                }
-               drow[tx] = (uint8_t)idx;
             }
-         }
+            else
+            {
+               uint32_t bits;
+               __builtin_memcpy(&bits, src, 4);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+               bits = __builtin_bswap32(bits);
+#endif
+               if (hflip)
+               {
+                  bits = __builtin_bswap32(bits);
+                  bits = ((bits & 0x0F0F0F0Fu) << 4) |
+                         ((bits & 0xF0F0F0F0u) >> 4);
+               }
+               if (n == 8)
+               {
+                  dst[0] = lut[(bits >> 0) & 15];
+                  dst[1] = lut[(bits >> 4) & 15];
+                  dst[2] = lut[(bits >> 8) & 15];
+                  dst[3] = lut[(bits >> 12) & 15];
+                  dst[4] = lut[(bits >> 16) & 15];
+                  dst[5] = lut[(bits >> 20) & 15];
+                  dst[6] = lut[(bits >> 24) & 15];
+                  dst[7] = lut[bits >> 28];
+               }
+               else
+               {
+                  int j;
+                  bits >>= first * 4;
+                  for (j = 0; j < n; j++, bits >>= 4)
+                     dst[j] = lut[bits & 15];
+               }
+            }
+            tx += n;
+            dst += n;
+         } while (tx < x1);
       }
       x += o->vis_w;
       if (o->vis_h > rh)
          rh = o->vis_h;
    }
    if (out_used_h)
-      *out_used_h = p->nobj ? y + rh : 0;
+      *out_used_h = y + rh;
    return 0;
 }
 
 /* THE CHECK: fill *plan and return the GE_WHY_* mask (0 = draw it on the GE).
  * Reads only the capture and the line-160 memory; no PSP call. */
-static inline uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
+GE_PPU_COMPACT uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
                                           ge_ppu_plan *plan)
 {
    uint32_t why = 0, k;
    uint16_t d0;
-   int y, i;
+   int y, i, bld_line = GE_PPU_LINES;
 
    if (!in->log || (in->log_flags & GE_LOGF_OVERFLOW))
       why |= GE_WHY_LOG;
@@ -488,8 +554,8 @@ static inline uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
          why |= GE_WHY_OBJ_DISPCNT;        /* 1D/2D mapping changed  */
       if (r[GE_REG_BG2CNT] & 0x40u)
          why |= GE_WHY_MOSAIC;
-      if (r[GE_REG_BLDCNT] & 0xC0u)
-         why |= GE_WHY_BLD;
+      if ((r[GE_REG_BLDCNT] & 0xC0u) && bld_line == GE_PPU_LINES)
+         bld_line = y;
       if (r[GE_REG_BG2PA] != 0x0100u || r[GE_REG_BG2PB] != 0u ||
           r[GE_REG_BG2PC] != 0u || r[GE_REG_BG2PD] != 0x0100u)
          why |= GE_WHY_AFFINE;
@@ -558,17 +624,7 @@ static inline uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
             /* visible but unsupported: the parse set the mask */
          }
          else if (r > 0)
-         {
-            if (plan->obj[plan->nobj].st)
-            {
-               uint16_t bt = in->ioregs[0][GE_REG_BLDCNT];
-               /* 2nd target: bit 8 backdrop, bit 11 BG2. */
-               if (!(bt & 0x0900u))
-                  why |= GE_WHY_BLD;
-               plan->st_obj = 1;
-            }
-            plan->nobj++;
-         }
+            plan->st_obj |= plan->obj[plan->nobj++].st;
       }
    }
    /* A semi-transparent OBJ is drawn with one EVA/EVB pair and one target
@@ -577,10 +633,18 @@ static inline uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
    {
       uint16_t b0 = in->ioregs[0][GE_REG_BLDCNT];
       uint16_t a0 = in->ioregs[0][GE_REG_BLDALPHA];
-      for (y = 0; y < GE_PPU_LINES; y++)
+      if (!(b0 & 0x0900u))
+         bld_line = 0;
+      for (y = 1; y < bld_line; y++)
          if (in->ioregs[y][GE_REG_BLDCNT] != b0 ||
              in->ioregs[y][GE_REG_BLDALPHA] != a0)
-            why |= GE_WHY_BLD;
+            bld_line = y;
+   }
+   plan->bldc = 0;
+   if (bld_line < GE_PPU_LINES)
+   {
+      why |= GE_WHY_BLD;
+      plan->bldc = ((uint32_t)bld_line << 16) | in->ioregs[bld_line][GE_REG_BLDCNT];
    }
    return why;
 }
