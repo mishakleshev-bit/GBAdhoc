@@ -3006,12 +3006,36 @@ static int        g_ge_ppu_tried;
 static ge_ppu_plan g_ge_ppu_plan;
 static uint8_t    g_ge_ppu_scratch[GE_PPU_SCR_W * GE_PPU_SCR_H]
    __attribute__((aligned(64)));
-/* Modes 3/5 (Step 4.1): the GBA's 15-bit bitmap page, converted to the GE's
- * GU_PSM_5650 at the target's 256 stride.  One static buffer of the largest
- * bitmap (Mode 3, 240x160); Mode 5 uses the first 128 rows. */
-static uint16_t   g_ge_ppu_bm16[GE_PPU_TEX_W * GE_PPU_TEX_H]
-   __attribute__((aligned(64)));
+/* The CPU-written texture storage, never two uses at once:
+ *   - Modes 3/5 (Step 4.1): the GBA's 15-bit bitmap page converted to the
+ *     GE's GU_PSM_5650 at the target's 256 stride (Mode 3 uses 160 rows);
+ *   - Mode 0 (Step 4.2a): the 4 and 8 bpp tile atlases (1024 tiles each),
+ *     filled with only the tiles the frame references. */
+#define GE_PPU_T4_BYTES (1024 * 32)
+#define GE_PPU_T8_BYTES (1024 * 64)
+#define GE_PPU_TILE_SLOTS 1024
+
+static union
+{
+   uint16_t bm16[GE_PPU_TEX_W * GE_PPU_TEX_H];
+   struct
+   {
+      uint8_t t4[GE_PPU_T4_BYTES];
+      uint8_t t8[GE_PPU_T8_BYTES];
+   } atlas;
+} g_ge_ppu_pool __attribute__((aligned(64)));
+
+/* Mode 0: per BG, GBA tile number -> atlas slot (0xFFFF = not converted yet)
+ * and the frame's atlas fill.  A tile is converted once, on first use. */
+static uint16_t   g_ge_slot4[4][1024];
+static uint16_t   g_ge_slot8[4][1024];
+static int        g_ge_n4, g_ge_n8;
+static ge_ppu_tile g_ge_tiles[GE_PPU_TILE_MAX];
+static uint32_t   g_ge_t4_abgr[256];
 static int        g_ge_words;    /* conservative words in the open list    */
+/* The CLUT the GE holds (GE_CLUT_*), -1 = unknown; see ge_ppu_clut_use. */
+enum { GE_CLUT_BG_T8 = 0, GE_CLUT_BG_T4 = 1, GE_CLUT_OBJ = 2 };
+static int        g_ge_clut_cur = -1;
 /* Step 3.4e: the last accepted frame's split, and the list restarts of the
  * frame being drawn (perf_log.csv reads them through vid_ge_ppu_get_prof). */
 static vid_ge_ppu_prof g_ge_ppu_prof;
@@ -3101,6 +3125,15 @@ GE_PPU_COMPACT void ge_ppu_clut_upload(const uint32_t abgr[256])
    sceGuClutLoad(256 / 8, clut);
 }
 
+/* Upload a CLUT only when the next draw needs a different one. */
+GE_PPU_COMPACT void ge_ppu_clut_use(int id, const uint32_t abgr[256])
+{
+   if (g_ge_clut_cur == id)
+      return;
+   ge_ppu_clut_upload(abgr);
+   g_ge_clut_cur = id;
+}
+
 GE_PPU_COMPACT void ge_ppu_target_begin(void)
 {
    sceGuDrawBufferList(GU_PSM_5650, (void *)g_ge_ppu_off, GE_PPU_TEX_W);
@@ -3173,6 +3206,7 @@ GE_PPU_COMPACT void ge_ppu_tex8(const void *tex, int tbw, int th)
    sceGuTexFilter(GU_NEAREST, GU_NEAREST);
    sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
    sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+   sceGuClutMode(GU_PSM_8888, 0, 0xFF, 0);
    sceGuEnable(GU_ALPHA_TEST);
 }
 
@@ -3203,6 +3237,7 @@ GE_PPU_COMPACT int ge_ppu_apply_abgr(const ge_ppu_log_entry *log, uint32_t from,
          else if (idx < 512 && has_obj)
             obj[idx - 256] = ge_ppu_abgr(v, idx > 256 ? 0xFFu : 0u, mode, lut);
       }
+   g_ge_clut_cur = -1;      /* the CLUT contents just changed */
    return nbg;
 }
 
@@ -3238,13 +3273,13 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, int y0, int y1,
          if (!started)
          {
             ge_ppu_room(320);
-            ge_ppu_clut_upload(obj_abgr);
+            ge_ppu_clut_use(GE_CLUT_OBJ, obj_abgr);
             ge_ppu_tex8(g_ge_ppu_scratch, GE_PPU_SCR_W, GE_PPU_SCR_H);
             sceGuTexFlush();
             started = 1;
          }
          ge_ppu_room(o->affine ? 40 : 24);
-         if (o->st)
+         if (o->st && p->st_blend)
          {
             sceGuEnable(GU_BLEND);
             sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
@@ -3338,7 +3373,7 @@ GE_PPU_COMPACT void ge_ppu_bm_convert(const uint8_t *vram, unsigned page,
    for (y = 0; y < h; y++)
    {
       const uint16_t *s = (const uint16_t *)(vram + page + (unsigned)y * (unsigned)w * 2u);
-      uint16_t *d = g_ge_ppu_bm16 + (unsigned)y * GE_PPU_TEX_W;
+      uint16_t *d = g_ge_ppu_pool.bm16 + (unsigned)y * GE_PPU_TEX_W;
       if (color_mode == 0)
          for (x = 0; x < w; x += 2)
          {
@@ -3362,7 +3397,7 @@ GE_PPU_COMPACT void ge_ppu_bm_quad(int w, int h, int y0, int y1)
       y1 = h;
    sceGuEnable(GU_TEXTURE_2D);
    sceGuTexMode(GU_PSM_5650, 0, 0, GU_FALSE);
-   sceGuTexImage(0, GE_PPU_TEX_W, GE_PPU_TEX_H, GE_PPU_TEX_W, g_ge_ppu_bm16);
+   sceGuTexImage(0, GE_PPU_TEX_W, GE_PPU_TEX_H, GE_PPU_TEX_W, g_ge_ppu_pool.bm16);
    sceGuTexFilter(GU_NEAREST, GU_NEAREST);
    sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
    sceGuTexWrap(GU_CLAMP, GU_CLAMP);
@@ -3412,6 +3447,210 @@ GE_PPU_COMPACT void ge_ppu_bitmap_modes(const ge_ppu_plan *plan,
       ge_ppu_room(40);
       ge_ppu_bm_quad(bw, bh, y0, y1);
       ge_ppu_obj_pass(1, y0, y1, obj_abgr, eva_col, evb_col);
+   }
+}
+
+/* ---- Mode 0 (Step 4.2a): the four text BGs on the GE -------------------- */
+
+/* One atlas tile as a GU_SPRITES vertex: 16-bit texcoords and positions. */
+typedef struct
+{
+   uint16_t u, v;
+   int16_t  x, y, z;
+} ge_tile_vtx;
+
+/* The 4 bpp bank CLUT: every bank's index 0 is transparent. */
+GE_PPU_COMPACT void ge_ppu_t4_palette(const uint32_t bg[256])
+{
+   int i;
+   for (i = 0; i < 256; i++)
+      g_ge_t4_abgr[i] = (i & 15) ? bg[i] : (bg[i] & 0x00FFFFFFu);
+}
+
+GE_PPU_COMPACT void ge_ppu_tex_t4(void)
+{
+   sceGuEnable(GU_TEXTURE_2D);
+   sceGuTexMode(GU_PSM_T4, 0, 0, GU_FALSE);
+   sceGuTexImage(0, 256, 256, 256, g_ge_ppu_pool.atlas.t4);
+   sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+   sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
+   sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+   sceGuEnable(GU_ALPHA_TEST);
+}
+
+GE_PPU_COMPACT void ge_ppu_tex_t8(void)
+{
+   sceGuEnable(GU_TEXTURE_2D);
+   sceGuTexMode(GU_PSM_T8, 0, 0, GU_FALSE);
+   sceGuTexImage(0, 256, 256, 256, g_ge_ppu_pool.atlas.t8);
+   sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+   sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
+   sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+   sceGuEnable(GU_ALPHA_TEST);
+}
+
+/* One tile as two sprite vertices: the quad is the full 8x8 and the caller's
+ * scissor clips it, so the texel mapping stays exactly 1:1.  A flip swaps the
+ * texture coordinates (the GE interpolates them in either direction). */
+GE_PPU_COMPACT void ge_ppu_tile_emit(ge_tile_vtx *v, const ge_ppu_tile *t)
+{
+   int u0 = (t->tile & 31) * 8, v0 = (t->tile >> 5) * 8;
+   int u1 = u0 + 8, v1 = v0 + 8, s;
+   if (t->flip & 1) { s = u0; u0 = u1; u1 = s; }
+   if (t->flip & 2) { s = v0; v0 = v1; v1 = s; }
+   v[0].u = (uint16_t)u0; v[0].v = (uint16_t)v0;
+   v[0].x = t->x; v[0].y = t->y; v[0].z = 0;
+   v[1].u = (uint16_t)u1; v[1].v = (uint16_t)v1;
+   v[1].x = (int16_t)(t->x + 8); v[1].y = (int16_t)(t->y + 8); v[1].z = 0;
+}
+
+/* Draw the tiles of one bank (-1 = all, for 8 bpp) as one GU_SPRITES call. */
+GE_PPU_COMPACT void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int bank,
+                                     int y0, int y1)
+{
+   ge_tile_vtx *v;
+   int i, cnt = 0, w = 0;
+   for (i = 0; i < n; i++)
+      if (bank < 0 || tiles[i].bank == bank)
+         cnt++;
+   if (!cnt)
+      return;
+   ge_ppu_room(32 + cnt * 4);
+   /* ge_ppu_room may have restarted the list (its scissor is the screen). */
+   sceGuScissor(0, y0, 240, y1 - y0);
+   if (bank >= 0)
+      sceGuClutMode(GU_PSM_8888, 0, 0x0Fu, (unsigned)bank);
+   else
+      sceGuClutMode(GU_PSM_8888, 0, 0xFFu, 0);
+   v = (ge_tile_vtx *)sceGuGetMemory((unsigned)cnt * 2u * sizeof(ge_tile_vtx));
+   for (i = 0; i < n; i++)
+      if (bank < 0 || tiles[i].bank == bank)
+         ge_ppu_tile_emit(v + 2 * w++, &tiles[i]);
+   sceGuDrawArray(GU_SPRITES,
+                  GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
+                  cnt * 2, 0, v);
+}
+
+/* One text BG layer of the band [y0, y1). */
+GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
+                            const uint16_t (*ir)[GE_PPU_IOREGS],
+                            const uint8_t *vram, int bg, int y0, int y1,
+                            const uint32_t bg_abgr[256])
+{
+   int n = ge_ppu_bg_band(plan, ir, vram, bg, y0, y1, g_ge_tiles,
+                         GE_PPU_TILE_MAX);
+   if (n <= 0)
+      return;
+   ge_ppu_room(320);            /* the CLUT upload below has no room check */
+   if (plan->bg_is8bpp[bg])
+   {
+      ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
+      ge_ppu_tex_t8();
+      sceGuTexFlush();
+      ge_ppu_tile_batch(g_ge_tiles, n, -1, y0, y1);
+   }
+   else
+   {
+      int bank;
+      ge_ppu_t4_palette(bg_abgr);
+      ge_ppu_clut_use(GE_CLUT_BG_T4, g_ge_t4_abgr);
+      ge_ppu_tex_t4();
+      sceGuTexFlush();
+      for (bank = 0; bank < 16; bank++)
+         ge_ppu_tile_batch(g_ge_tiles, n, bank, y0, y1);
+   }
+}
+
+/* Convert every tile the frame references into its atlas slot.  Runs before
+ * the display list: the GE reads the atlas while the CPU must not rewrite
+ * it.  Returns -1 when an atlas is full (the frame falls back). */
+GE_PPU_COMPACT int ge_ppu_atlas_build(const ge_ppu_plan *plan,
+                              const uint16_t (*ir)[GE_PPU_IOREGS],
+                              const uint8_t *vram)
+{
+   int b, bg, i;
+
+   g_ge_n4 = g_ge_n8 = 0;
+   for (bg = 0; bg < 4; bg++)
+   {
+      if (!(plan->bg_mask & (1u << bg)))
+         continue;
+      for (i = 0; i < 1024; i++)
+         g_ge_slot4[bg][i] = g_ge_slot8[bg][i] = 0xFFFF;
+   }
+   for (b = 0; b < plan->bands.n; b++)
+   {
+      int y0 = plan->bands.y0[b];
+      int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1] : GE_PPU_LINES;
+      for (bg = 0; bg < 4; bg++)
+      {
+         int is8, n, t;
+         uint16_t *slot;
+         uint8_t *atlas;
+         if (!(plan->bg_mask & (1u << bg)))
+            continue;
+         is8 = plan->bg_is8bpp[bg];
+         n = ge_ppu_bg_band(plan, ir, vram, bg, y0, y1, g_ge_tiles,
+                            GE_PPU_TILE_MAX);
+         if (n < 0)
+            return -1;
+         slot = is8 ? g_ge_slot8[bg] : g_ge_slot4[bg];
+         atlas = is8 ? g_ge_ppu_pool.atlas.t8 : g_ge_ppu_pool.atlas.t4;
+         for (t = 0; t < n; t++)
+         {
+            unsigned tile = g_ge_tiles[t].tile;
+            int s;
+            if (slot[tile] != 0xFFFF)
+               continue;
+            if ((is8 ? g_ge_n8 : g_ge_n4) >= GE_PPU_TILE_SLOTS)
+               return -1;
+            s = is8 ? g_ge_n8++ : g_ge_n4++;
+            slot[tile] = (uint16_t)s;
+            ge_ppu_tile_copy(vram, (uint32_t)plan->bg_char_base[bg] * 0x4000u,
+                             tile, is8, (unsigned)s, atlas);
+         }
+      }
+   }
+   return 0;
+}
+
+/* The whole Mode 0 frame: one band at a time, its layers back to front. */
+GE_PPU_COMPACT void ge_ppu_mode0_frame(const ge_ppu_plan *plan,
+                              const uint16_t (*ir)[GE_PPU_IOREGS],
+                              const uint8_t *vram,
+                              const ge_ppu_log_entry *log,
+                              unsigned color_mode, const uint16_t *color_lut,
+                              uint32_t bg_abgr[256], uint32_t obj_abgr[256],
+                              uint32_t *bg0_abgr,
+                              unsigned eva_col, unsigned evb_col)
+{
+   int b;
+   uint32_t k = plan->bands.k0[0];
+
+   for (b = 0; b < plan->bands.n; b++)
+   {
+      int y0 = plan->bands.y0[b];
+      int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1] : GE_PPU_LINES;
+      uint8_t order[8];
+      int n, i;
+
+      if (b)
+      {
+         ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr, obj_abgr,
+                           bg0_abgr, plan->nobj, color_mode, color_lut);
+         k = plan->bands.k0[b];
+      }
+      ge_ppu_room(16);
+      ge_ppu_fill(0, y0, 240, y1, *bg0_abgr);
+      n = ge_ppu_layer_order(plan, order, 8);
+      for (i = 0; i < n; i++)
+      {
+         if (order[i] & GE_PPU_OBJ_LAYER)
+            ge_ppu_obj_range(order[i] & 3, order[i] & 3, y0, y1, obj_abgr,
+                             eva_col, evb_col);
+         else
+            ge_ppu_bg_layer(plan, ir, vram, order[i], y0, y1, bg_abgr);
+      }
    }
 }
 
@@ -3507,16 +3746,17 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    /* The bitmap page the frame draws from, coherent for the GE (the CPU
     * wrote it through its D-cache); the decoded sprite scratch too.  Modes
     * 3/5 are converted to the GE's 5650 first and only that buffer is read
-    * by the GE, so the GBA page needs no writeback there. */
+    * by the GE, so the GBA page needs no writeback there.  Mode 0's atlases
+    * were built above. */
    if (plan->mode == 4u)
       sceKernelDcacheWritebackRange((void *)(vram + page), 0x9600);
-   else
+   else if (plan->mode != 0u)
    {
       ge_ppu_bm_convert(vram, plan->mode == 3u ? 0u : (unsigned)page,
                         plan->mode == 3u ? 240 : 160,
                         plan->mode == 3u ? 160 : 128,
                         color_mode, color_lut);
-      sceKernelDcacheWritebackRange(g_ge_ppu_bm16,
+      sceKernelDcacheWritebackRange(g_ge_ppu_pool.bm16,
                                     (plan->mode == 3u ? 160u : 128u) *
                                     GE_PPU_TEX_W * 2u);
    }
@@ -3525,6 +3765,23 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
                                     (unsigned)used_h * GE_PPU_SCR_W);
 
    vid_gu_flush();               /* no list in flight before the GE state */
+   /* Mode 0 fills its tile atlases only now (the previous list may still be
+    * reading them) and before this frame's list starts: the GE may read the
+    * atlas while the CPU must never rewrite it. */
+   if (plan->mode == 0u)
+   {
+      if (ge_ppu_atlas_build(plan, ir, vram) != 0)
+      {
+         if (why) *why = GE_WHY_ATLAS;
+         return 0;
+      }
+      if (g_ge_n4)
+         sceKernelDcacheWritebackRange(g_ge_ppu_pool.atlas.t4,
+                                       ((unsigned)g_ge_n4 + 31u) / 32u * 1024u);
+      if (g_ge_n8)
+         sceKernelDcacheWritebackRange(g_ge_ppu_pool.atlas.t8,
+                                       ((unsigned)g_ge_n8 + 31u) / 32u * 2048u);
+   }
    sceGuStart(GU_DIRECT, gu_next_list());
    g_ge_ppu_syncs = 0;
    g_ge_words = 128;
@@ -3536,7 +3793,11 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    if (plan->nobj)
       memcpy(obj_abgr, g_ge_obj_abgr_cache, sizeof(obj_abgr));
 
-   if (plan->mode != 4u)
+   g_ge_clut_cur = -1;
+   if (plan->mode == 0u)
+      ge_ppu_mode0_frame(plan, ir, vram, log, color_mode, color_lut,
+                         bg_abgr, obj_abgr, &bg0_abgr, eva_col, evb_col);
+   else if (plan->mode != 4u)
       ge_ppu_bitmap_modes(plan, log, color_mode, color_lut, bg_abgr, obj_abgr,
                           &bg0_abgr, eva_col, evb_col);
    else if (!plan->obj_pal_varies)
@@ -3568,7 +3829,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
       sceGuTexFlush();
       k = plan->bands.k0[0];
       ge_ppu_room(300);
-      ge_ppu_clut_upload(bg_abgr);
+      ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
       {
          int start = 0;
          for (b = 1; b < plan->bands.n; b++)
@@ -3582,7 +3843,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
             ge_ppu_room(600);    /* the old band's quad + the new CLUT */
             ge_ppu_bg_quad(start, plan->bands.y0[b]);
             start = plan->bands.y0[b];
-            ge_ppu_clut_upload(bg_abgr);
+            ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
          }
          ge_ppu_room(300);
          ge_ppu_bg_quad(start, GE_PPU_LINES);
@@ -3609,7 +3870,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
          ge_ppu_fill(0, y0, 240, y1, bg0_abgr);
          ge_ppu_obj_pass(0, y0, y1, obj_abgr, eva_col, evb_col);
          ge_ppu_room(300);
-         ge_ppu_clut_upload(bg_abgr);
+         ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
          ge_ppu_tex8(vram + page, 240, 256);
          sceGuTexFlush();
          ge_ppu_bg_quad(y0, y1);

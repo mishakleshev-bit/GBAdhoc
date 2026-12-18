@@ -35,6 +35,14 @@
  *     mapping, normal or semi-transparent.  OBJ mosaic is refused only when
  *     REG_MOSAIC's OBJ size is nonzero (video.cc ignores size 0 too).
  *
+ * MODE 0 (Step 4.2a): the four text BG layers.  The enable mask, OBJ enable
+ * and 1D/2D bit, and every enabled BG's control word (priority, char and map
+ * base, size, bpp) hold over the frame; mosaic is off.  HOFS/VOFS are NOT
+ * required to hold: a change starts a new band (ge_ppu_mode0_bands), up to
+ * GE_PPU_MODE0_MAX_BANDS bands, so a per-line raster effect falls back.  The
+ * map walk (ge_ppu_bg_band) is the GBA's 32x32 screenblock layout for all four
+ * map sizes; VRAM writes to any byte a visible BG can fetch force a fallback.
+ *
  * The palette bands: the log carries, for every palette write, the value
  * BEFORE it (old_v, the line-0 side) and from its line on (new_v).  Undoing
  * the log over the line-160 palette recovers line 0's, exactly as video.cc's
@@ -60,7 +68,18 @@
 
 /* gba_memory.h's REG_* indices (the GBA register block video.cc reads). */
 #define GE_REG_DISPCNT 0x00
+#define GE_REG_BG0CNT  0x04
+#define GE_REG_BG1CNT  0x05
 #define GE_REG_BG2CNT  0x06
+#define GE_REG_BG3CNT  0x07
+#define GE_REG_BG0HOFS 0x08
+#define GE_REG_BG0VOFS 0x09
+#define GE_REG_BG1HOFS 0x0A
+#define GE_REG_BG1VOFS 0x0B
+#define GE_REG_BG2HOFS 0x0C
+#define GE_REG_BG2VOFS 0x0D
+#define GE_REG_BG3HOFS 0x0E
+#define GE_REG_BG3VOFS 0x0F
 #define GE_REG_BG2PA   0x10
 #define GE_REG_BG2PB   0x11
 #define GE_REG_BG2PC   0x12
@@ -112,6 +131,10 @@ static inline uint32_t ge_ppu_log_index(const ge_ppu_log_entry *e)
 #define GE_WHY_OBJ     0x0400u  /* OBJ window, or active OBJ mosaic          */
 #define GE_WHY_OBJ_SCRATCH 0x0800u /* no room for the OBJ picture in scratch */
 #define GE_WHY_OBJ_DISPCNT 0x1000u /* OBJ enable or 1D/2D mapping changed    */
+#define GE_WHY_BG_CNT  0x2000u  /* Mode 0: a BG's control word or the enable
+                                  mask changed mid-frame                  */
+#define GE_WHY_BANDS   0x4000u  /* Mode 0: more scroll/palette bands than the cap */
+#define GE_WHY_ATLAS   0x8000u  /* Mode 0: the tile atlas has no room      */
 
 /* The band split: band i covers [y0[i], y0[i + 1]) (the last one ends at
  * GE_PPU_LINES); k0[i] is the log cursor at its start -- the entries of
@@ -155,9 +178,18 @@ typedef struct ge_ppu_plan
    int          obj_pal_varies; /* OBJ half of the palette changes mid-frame */
    int          pal0_moves;  /* the backdrop colour changes mid-frame    */
    int          st_obj;     /* some semi-transparent OBJ               */
+   int          st_blend;   /* ST OBJs really blend (their below layer
+                               is a 2nd target)                        */
    uint32_t     bldc;       /* first blend refusal: line << 16 | BLDCNT */
    int          nobj;
    ge_ppu_obj   obj[128];
+   /* Mode 0 (Step 4.2a): the four text BG layers, constant over the frame. */
+   uint8_t      bg_mask;       /* DISPCNT & 0x0F00 >> 8                 */
+   uint8_t      bg_prio[4];
+   uint8_t      bg_char_base[4];   /* 0..3, x 0x4000                    */
+   uint8_t      bg_screen_base[4]; /* 0..31, x 0x800                    */
+   uint8_t      bg_screen_size[4]; /* 0..3 (256x256 .. 512x512)          */
+   uint8_t      bg_is8bpp[4];
 } ge_ppu_plan;
 
 typedef struct ge_ppu_input
@@ -587,6 +619,189 @@ static inline int ge_ppu_vram_range(uint32_t b, uint32_t base, uint32_t bytes)
    return base + bytes > 0x18000u && b + 0x18000u - base < bytes;
 }
 
+/* ---- Mode 0 (Step 4.2a): four scrolling text BG layers -------------------
+ *
+ * Everything below is pure C over the capture: which tile of which map block
+ * covers a band, the entry's flip and bank, the 64 KiB BG area's wrap, the
+ * layer order, and how many bands a frame's HOFS/VOFS writes may split it
+ * into.  video_psp.c turns those tiles into GE sprites; test_ge_ppu.c
+ * rasterizes them and compares against video.cc's own rules.
+ */
+#define GE_PPU_MODE0_MAX_BANDS 16
+#define GE_PPU_TILE_MAX 704      /* a 160-line band: 32 columns x 21 rows + 1 */
+#define GE_PPU_OBJ_LAYER 0x10    /* layer order marker: OBJ of priority n   */
+
+/* Screenblocks a map spans: 256x256, 512x256, 256x512, 512x512. */
+static const uint8_t ge_ppu_sb_blocks[4] = { 1, 2, 2, 4 };
+
+/* One 8x8 tile of a text BG as the GE draws it: a sprite whose texel (0,0)
+ * is the tile's GBA top-left (flips are applied by the caller swapping the
+ * texture coordinates).  x and y can be negative (the tile starts left of,
+ * or above, the screen/band) -- the caller's scissor clips it. */
+typedef struct ge_ppu_tile
+{
+   int16_t  x, y;
+   uint16_t tile;   /* GBA tile number 0..1023 */
+   uint8_t  bank;   /* 4 bpp palette bank */
+   uint8_t  flip;   /* 1 = hflip, 2 = vflip */
+} ge_ppu_tile;
+
+/* Copy one 8x8 GBA tile into atlas slot `slot` of a 256-texel-wide atlas:
+ * 32 bytes at 4 bpp (128-byte rows), 64 at 8 (256-byte rows).  The BG area
+ * is 64 KiB and the PPU's fetch wraps inside it, so the copy does too (the
+ * same wrap the map walk assumes). */
+static inline void ge_ppu_tile_copy(const uint8_t *vram, uint32_t char_base,
+                                   unsigned tile, int is8bpp, unsigned slot,
+                                   uint8_t *atlas)
+{
+   uint32_t off = char_base + (uint32_t)tile * (is8bpp ? 64u : 32u);
+   unsigned row_bytes = is8bpp ? 8u : 4u;
+   unsigned stride = is8bpp ? 256u : 128u;
+   unsigned tu = (slot & 31u) * 8u, tv = (slot >> 5) * 8u;
+   int r, i;
+   for (r = 0; r < 8; r++)
+   {
+      uint8_t *d = atlas + (tv + (unsigned)r) * stride + tu / (is8bpp ? 1u : 2u);
+      for (i = 0; i < (int)row_bytes; i++)
+         d[i] = vram[(off + (uint32_t)r * row_bytes + (uint32_t)i) & 0xFFFFu];
+   }
+}
+
+/* Every tile of BG `bg` that can cover the band [y0, y1), top to bottom and
+ * left to right: the GBA's 32x32 screenblock layout for all four map sizes,
+ * the band's HOFS/VOFS, wrapping modulo the map, both bpp.  Returns the
+ * count, -1 when `cap` is too small. */
+static inline int ge_ppu_bg_band(const ge_ppu_plan *p,
+                                const uint16_t (*ir)[GE_PPU_IOREGS],
+                                const uint8_t *vram, int bg, int y0, int y1,
+                                ge_ppu_tile *out, int cap)
+{
+   uint16_t cnt = ir[y0][GE_REG_BG0CNT + bg];
+   int size = (cnt >> 14) & 3;
+   int map_w = (size & 1) ? 512 : 256;
+   int map_h = (size & 2) ? 512 : 256;
+   int hofs = ir[y0][GE_REG_BG0HOFS + 2 * bg] & 511;
+   int vofs = ir[y0][GE_REG_BG0VOFS + 2 * bg] & 511;
+   uint32_t sbase = (uint32_t)((cnt >> 8) & 0x1F) * 0x800u;
+   int n = 0, sy = y0;
+
+   (void)p;
+   while (sy < y1)
+   {
+      int ty = (vofs + sy) & (map_h - 1);
+      int mrow = ty >> 3;
+      int yb = sy + 8 - (ty & 7);
+      int yt = sy - (ty & 7);
+      int tc = hofs >> 3;
+      int x = (tc << 3) - hofs;
+      if (yb > y1)
+         yb = y1;
+      while (x < GE_PPU_PITCH)
+      {
+         int mcol = tc & (map_w / 8 - 1);
+         uint32_t sb = (uint32_t)(mrow & 31) * 32u + (uint32_t)(mcol & 31);
+         const uint16_t *map;
+         uint16_t entry;
+         if (size & 1)
+            sb += (uint32_t)((mcol >> 5) & 1) * 1024u;
+         if (size & 2)
+            sb += (uint32_t)((mrow >> 5) & 1) * ((size & 1) ? 2048u : 1024u);
+         map = (const uint16_t *)(vram + ((sbase + sb * 2u) & 0xFFFFu));
+         entry = *map;
+         if (n >= cap)
+            return -1;
+         out[n].x = (int16_t)x;
+         out[n].y = (int16_t)yt;
+         out[n].tile = entry & 0x3FFu;
+         out[n].bank = (uint8_t)(entry >> 12);
+         out[n].flip = (uint8_t)(((entry & 0x400u) ? 1 : 0) |
+                                ((entry & 0x800u) ? 2 : 0));
+         n++;
+         x += 8;
+         tc++;
+      }
+      sy = yb;
+   }
+   return n;
+}
+
+/* The draw order inside one band, back to front, as the GBA composites it:
+ * priority 3..0, BG number 3..0 within a priority, then the OBJs of that
+ * priority on top.  A BG entry is its number 0..3; an OBJ entry is
+ * GE_PPU_OBJ_LAYER | priority.  Returns the count, -1 if `cap` is too small. */
+static inline int ge_ppu_layer_order(const ge_ppu_plan *p, uint8_t *out,
+                                     int cap)
+{
+   uint8_t omask = 0;
+   int n = 0, prio, bg, i;
+   for (i = 0; i < p->nobj; i++)
+      omask |= (uint8_t)(1u << p->obj[i].prio);
+   for (prio = 3; prio >= 0; prio--)
+   {
+      for (bg = 3; bg >= 0; bg--)
+         if ((p->bg_mask & (1u << bg)) && p->bg_prio[bg] == prio)
+         {
+            if (n >= cap)
+               return -1;
+            out[n++] = (uint8_t)bg;
+         }
+      if (p->obj_on && (omask & (1u << prio)))
+      {
+         if (n >= cap)
+            return -1;
+         out[n++] = (uint8_t)(GE_PPU_OBJ_LAYER | prio);
+      }
+   }
+   return n;
+}
+
+/* Mode 0's band split: the palette bands ge_ppu_pal_plan finds, plus a band
+ * at every line an ENABLED BG's HOFS or VOFS changes.  Fills p->bands and
+ * p->pal0; returns 0, or -1 when the frame needs more than
+ * GE_PPU_MODE0_MAX_BANDS (a per-line raster effect falls back to the ME). */
+static inline int ge_ppu_mode0_bands(const ge_ppu_input *in, ge_ppu_plan *p)
+{
+   uint8_t hit[GE_PPU_LINES];
+   int y, b, nst = 0;
+
+   ge_ppu_pal_plan(in->log, in->log_n, in->palette, &p->bands, p->pal0);
+   __builtin_memset(hit, 0, sizeof(hit));
+   hit[0] = 1;
+   for (b = 0; b < p->bands.n; b++)
+      hit[p->bands.y0[b]] = 1;
+   for (y = 1; y < GE_PPU_LINES; y++)
+      for (b = 0; b < 4; b++)
+      {
+         if (!(p->bg_mask & (1u << b)))
+            continue;
+         if ((in->ioregs[y][GE_REG_BG0HOFS + 2 * b] & 511u) !=
+                (in->ioregs[y - 1][GE_REG_BG0HOFS + 2 * b] & 511u) ||
+             (in->ioregs[y][GE_REG_BG0VOFS + 2 * b] & 511u) !=
+                (in->ioregs[y - 1][GE_REG_BG0VOFS + 2 * b] & 511u))
+            hit[y] = 1;
+      }
+   for (y = 0; y < GE_PPU_LINES; y++)
+      if (hit[y])
+         nst++;
+   if (nst > GE_PPU_MODE0_MAX_BANDS)
+      return -1;
+   p->bands.n = nst;
+   nst = 0;
+   {
+      uint32_t k = 0;
+      for (y = 0; y < GE_PPU_LINES; y++)
+         if (hit[y])
+         {
+            while (k < in->log_n && ge_ppu_log_line(&in->log[k]) <= (uint32_t)y)
+               k++;
+            p->bands.y0[nst] = (uint16_t)y;
+            p->bands.k0[nst] = k;
+            nst++;
+         }
+   }
+   return 0;
+}
+
 /* THE CHECK: fill *plan and return the GE_WHY_* mask (0 = draw it on the GE).
  * Reads only the capture and the line-160 memory; no PSP call. */
 GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
@@ -594,15 +809,26 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
 {
    uint32_t why = 0, k, mode;
    uint16_t d0;
-   int y, i, bld_line = GE_PPU_LINES;
+   int y, i, b, bld_line = GE_PPU_LINES;
 
    if (!in->log || (in->log_flags & GE_LOGF_OVERFLOW))
       why |= GE_WHY_LOG;
    d0 = in->ioregs[0][GE_REG_DISPCNT];
    mode = d0 & 7u;
    plan->mode = (uint8_t)mode;
-   if (mode != 3u && mode != 4u && mode != 5u)
-      why |= GE_WHY_MODE;      /* Mode 0 is Step 4.2a's; others never draw */
+   if (mode != 0u && mode != 3u && mode != 4u && mode != 5u)
+      why |= GE_WHY_MODE;
+   /* Mode 0's four layers, read from line 0 (BGxCNT is required constant). */
+   plan->bg_mask = (uint8_t)((d0 >> 8) & 0x0Fu);
+   for (b = 0; b < 4; b++)
+   {
+      uint16_t cnt = in->ioregs[0][GE_REG_BG0CNT + b];
+      plan->bg_prio[b] = (uint8_t)(cnt & 3u);
+      plan->bg_char_base[b] = (uint8_t)((cnt >> 2) & 3u);
+      plan->bg_screen_base[b] = (uint8_t)((cnt >> 8) & 0x1Fu);
+      plan->bg_screen_size[b] = (uint8_t)((cnt >> 14) & 3u);
+      plan->bg_is8bpp[b] = (uint8_t)((cnt >> 7) & 1u);
+   }
    for (y = 0; y < GE_PPU_LINES; y++)
    {
       const uint16_t *r = in->ioregs[y];
@@ -617,24 +843,41 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
          why |= GE_WHY_OBJ_DISPCNT;        /* OBJ enabled mid-frame  */
       if ((d ^ d0) & 0x0040u)
          why |= GE_WHY_OBJ_DISPCNT;        /* 1D/2D mapping changed  */
-      /* The bitmap modes all draw BG2, with an identity affine mapping.
-       * Mode 3's bitmap is fixed at 0x0000; Modes 4/5 show one page. */
-      if (!(d & 0x0400u))
-         why |= GE_WHY_BG2;
-      if (mode != 3u && ((d ^ d0) & 0x0010u))
-         why |= GE_WHY_MODE;               /* the bitmap page changed */
-      if (r[GE_REG_BG2CNT] & 0x40u)
-         why |= GE_WHY_MOSAIC;
-      if (r[GE_REG_BG2PA] != 0x0100u || r[GE_REG_BG2PB] != 0u ||
-          r[GE_REG_BG2PC] != 0u || r[GE_REG_BG2PD] != 0x0100u)
-         why |= GE_WHY_AFFINE;
-      if (in->affine_line &&
-          (in->affine_line[y][0] != 0 || in->affine_line[y][2] != (y << 8)))
-         why |= GE_WHY_AFFINE;
+      if (mode == 0u)
+      {
+         /* The enable mask and every enabled BG's control word hold; its
+          * mosaic is off (per-line HOFS/VOFS is the one thing followed). */
+         if ((d ^ d0) & 0x0F00u)
+            why |= GE_WHY_BG_CNT;
+         for (b = 0; b < 4; b++)
+            if ((d0 & (0x0100u << b)) && r[GE_REG_BG0CNT + b] !=
+                                           in->ioregs[0][GE_REG_BG0CNT + b])
+               why |= GE_WHY_BG_CNT;
+         for (b = 0; b < 4; b++)
+            if ((d0 & (0x0100u << b)) && (r[GE_REG_BG0CNT + b] & 0x40u))
+               why |= GE_WHY_MOSAIC;
+      }
+      else
+      {
+         /* The bitmap modes all draw BG2, with an identity affine mapping.
+          * Mode 3's bitmap is fixed at 0x0000; Modes 4/5 show one page. */
+         if (!(d & 0x0400u))
+            why |= GE_WHY_BG2;
+         if (mode != 3u && ((d ^ d0) & 0x0010u))
+            why |= GE_WHY_MODE;            /* the bitmap page changed */
+         if (r[GE_REG_BG2CNT] & 0x40u)
+            why |= GE_WHY_MOSAIC;
+         if (r[GE_REG_BG2PA] != 0x0100u || r[GE_REG_BG2PB] != 0u ||
+             r[GE_REG_BG2PC] != 0u || r[GE_REG_BG2PD] != 0x0100u)
+            why |= GE_WHY_AFFINE;
+         if (in->affine_line &&
+             (in->affine_line[y][0] != 0 || in->affine_line[y][2] != (y << 8)))
+            why |= GE_WHY_AFFINE;
+      }
       if ((r[GE_REG_BLDCNT] & 0xC0u) && bld_line == GE_PPU_LINES)
          bld_line = y;
    }
-   if (in->affine_seed[0] != 0 || in->affine_seed[2] != 0)
+   if (mode != 0u && (in->affine_seed[0] != 0 || in->affine_seed[2] != 0))
       why |= GE_WHY_AFFINE;
 
    plan->obj_pal_varies = 0;
@@ -646,11 +889,33 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
       uint32_t region = ge_ppu_log_region(e), idx = ge_ppu_log_index(e);
       if (region == GE_LOG_VRAM)
       {
-         uint32_t b = idx * 4u;
-         uint32_t vis = ge_ppu_bitmap_page(mode, in->ioregs[0]);
-         if (ge_ppu_vram_range(b, vis, ge_ppu_bitmap_bytes(mode)))
-            why |= GE_WHY_VRAMLOG;
-         if ((d0 & 0x1000u) && ge_ppu_vram_range(b, 0x10000u, 0x8000u))
+         uint32_t bo = idx * 4u;
+         if (mode == 0u)
+         {
+            /* Every byte a visible BG can fetch (char data and map, the BG
+             * area wrapping at 64 KiB) forces a fallback. */
+            for (b = 0; b < 4; b++)
+            {
+               uint32_t cb, sb, nb, sz;
+               if (!(plan->bg_mask & (1u << b)) || bo >= 0x10000u)
+                  continue;
+               cb = (uint32_t)plan->bg_char_base[b] * 0x4000u;
+               sz = plan->bg_is8bpp[b] ? 0x10000u : 0x8000u;
+               if (((bo - cb) & 0xFFFFu) < sz)
+                  why |= GE_WHY_VRAMLOG;
+               sb = (uint32_t)plan->bg_screen_base[b] * 0x800u;
+               nb = (uint32_t)ge_ppu_sb_blocks[plan->bg_screen_size[b]] * 0x800u;
+               if (((bo - sb) & 0xFFFFu) < nb)
+                  why |= GE_WHY_VRAMLOG;
+            }
+         }
+         else
+         {
+            uint32_t vis = ge_ppu_bitmap_page(mode, in->ioregs[0]);
+            if (ge_ppu_vram_range(bo, vis, ge_ppu_bitmap_bytes(mode)))
+               why |= GE_WHY_VRAMLOG;
+         }
+         if ((d0 & 0x1000u) && ge_ppu_vram_range(bo, 0x10000u, 0x8000u))
             why |= GE_WHY_VRAMLOG;
       }
       else if (region == GE_LOG_OAM || region == GE_LOG_OAMREP)
@@ -671,8 +936,14 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
    plan->obj_1d = (d0 & 0x0040u) != 0;
    plan->obj_on = (d0 & 0x1000u) != 0;
    plan->st_obj = 0;
-   ge_ppu_pal_plan(in->log, in->log_n, in->palette, &plan->bands,
-                   plan->pal0);
+   if (mode == 0u)
+   {
+      if (ge_ppu_mode0_bands(in, plan) != 0)
+         why |= GE_WHY_BANDS;
+   }
+   else
+      ge_ppu_pal_plan(in->log, in->log_n, in->palette, &plan->bands,
+                      plan->pal0);
 
    plan->nobj = 0;
    if (plan->obj_on)
@@ -698,12 +969,28 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
    }
    /* A semi-transparent OBJ is drawn with one EVA/EVB pair and one target
     * mask; per-line changes of either are not followed. */
+   plan->st_blend = 0;
    if (plan->st_obj)
    {
       uint16_t b0 = in->ioregs[0][GE_REG_BLDCNT];
       uint16_t a0 = in->ioregs[0][GE_REG_BLDALPHA];
-      if (!(b0 & 0x2400u))            /* 2nd target: BG2 or backdrop */
-         bld_line = 0;
+      if (mode == 0u)
+      {
+         /* The GE blends one OBJ over whatever is below it: every layer
+          * that can be below (the enabled BGs and the backdrop) must agree
+          * on the 2nd-target bit, and blending happens only when it is set. */
+         unsigned t2 = (b0 >> 13) & 1u;
+         for (b = 0; b < 4; b++)
+            if ((plan->bg_mask & (1u << b)) && (((b0 >> (8 + b)) & 1u) != t2))
+               bld_line = 0;
+         plan->st_blend = (int)t2;
+      }
+      else
+      {
+         if (!(b0 & 0x2400u))         /* 2nd target: BG2 or backdrop */
+            bld_line = 0;
+         plan->st_blend = 1;
+      }
       for (y = 1; y < bld_line; y++)
          if (in->ioregs[y][GE_REG_BLDCNT] != b0 ||
              in->ioregs[y][GE_REG_BLDALPHA] != a0)

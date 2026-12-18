@@ -638,6 +638,413 @@ static void test_fast_decode_matches(void)
    }
 }
 
+/* ---- Mode 0 (Step 4.2a): the four text layers ---------------------------- */
+
+static uint8_t g_vram[1024 * 96];
+
+/* An eligible Mode 0 frame with only BG0 enabled, plain 4 bpp at the origin.
+ * Every OAM entry is disabled first: in Mode 0 a zeroed entry IS a visible
+ * 8x8 sprite (unlike the bitmap modes, which reject tiles 0-511). */
+static void mode0_setup(uint16_t bg0cnt, uint16_t hofs, uint16_t vofs)
+{
+   int y, i;
+   setup();
+   for (i = 0; i < 128; i++)
+      oam[i * 4] = 0x0200;
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x0100;      /* BG0 on, mode 0 */
+      ioregs[y][GE_REG_BG0CNT] = bg0cnt;
+      ioregs[y][GE_REG_BG0HOFS] = hofs;
+      ioregs[y][GE_REG_BG0VOFS] = vofs;
+   }
+}
+
+/* One GBA BG pixel at (x, y), read straight from the map and char data:
+ * 0 = transparent, else the 8 bpp index or the 4 bpp bank*16+index.  This is
+ * video.cc's render_scanline_text_fast read pixel by pixel, written out. */
+static unsigned ref_bg_pixel(int bg, int x, int y, int regline)
+{
+   unsigned cnt = ioregs[regline][GE_REG_BG0CNT + bg];
+   int is8 = (int)((cnt >> 7) & 1), size = (int)(cnt >> 14);
+   int map_w = (size & 1) ? 512 : 256, map_h = (size & 2) ? 512 : 256;
+   int hofs = ioregs[regline][GE_REG_BG0HOFS + 2 * bg] & 511;
+   int vofs = ioregs[regline][GE_REG_BG0VOFS + 2 * bg] & 511;
+   unsigned tx = (unsigned)(x + hofs) & (unsigned)(map_w - 1);
+   unsigned ty = (unsigned)(y + vofs) & (unsigned)(map_h - 1);
+   unsigned sb = ((ty >> 3) & 31) * 32 + ((tx >> 3) & 31);
+   unsigned char_base = (cnt >> 2) & 3;
+   unsigned entry, tile, bank, off, byte, px, py, p;
+   if (size & 1)
+      sb += (((tx >> 3) >> 5) & 1) * 1024;
+   if (size & 2)
+      sb += (((ty >> 3) >> 5) & 1) * ((size & 1) ? 2048 : 1024);
+   sb += ((cnt >> 8) & 31) * 1024;
+   entry = ((const uint16_t *)g_vram)[sb & 0x7FFF];
+   tile = entry & 0x3FF;
+   bank = entry >> 12;
+   px = tx & 7; py = ty & 7;
+   if (entry & 0x400) px = 7 - px;
+   if (entry & 0x800) py = 7 - py;
+   off = (char_base * 0x4000 + tile * (is8 ? 64u : 32u) + py * (is8 ? 8u : 4u) +
+          (is8 ? px : px >> 1)) & 0xFFFF;
+   byte = g_vram[off];
+   p = is8 ? byte : ((px & 1) ? byte >> 4 : byte & 0xF);
+   return p ? (is8 ? p : bank * 16 + p) : 0;
+}
+
+/* One GBA tile pixel from char data (the GE model reads the same tile). */
+static unsigned tile_pixel(unsigned tile, unsigned py, unsigned px, int is8,
+                           unsigned char_base)
+{
+   unsigned off = (char_base * 0x4000 + tile * (is8 ? 64u : 32u) +
+                   py * (is8 ? 8u : 4u) + (is8 ? px : px >> 1)) & 0xFFFF;
+   unsigned byte = g_vram[off];
+   return is8 ? byte : ((px & 1) ? byte >> 4 : byte & 0xF);
+}
+
+/* What the GE draws for BG `bg` in [y0, y1): rasterize the header's tile
+ * quads with nearest sampling, swapped UVs for flips, scissor clipping. */
+static void ge_model_bg(int bg, int y0, int y1, unsigned *out)
+{
+   ge_ppu_tile tiles[GE_PPU_TILE_MAX];
+   int n = ge_ppu_bg_band(&plan, ioregs, g_vram, bg, y0, y1, tiles,
+                         GE_PPU_TILE_MAX);
+   int is8 = plan.bg_is8bpp[bg];
+   unsigned char_base = plan.bg_char_base[bg];
+   int i, px, py;
+   CHECK(n >= 0, "tile walk overflowed");
+   for (i = 0; i < n; i++)
+   {
+      const ge_ppu_tile *t = &tiles[i];
+      for (py = 0; py < 8; py++)
+         for (px = 0; px < 8; px++)
+         {
+            int sx = t->x + px, sy = t->y + py;
+            unsigned ux = (t->flip & 1) ? 7u - (unsigned)px : (unsigned)px;
+            unsigned uy = (t->flip & 2) ? 7u - (unsigned)py : (unsigned)py;
+            unsigned p;
+            if (sx < 0 || sx >= 240 || sy < y0 || sy >= y1)
+               continue;
+            p = tile_pixel(t->tile, uy, ux, is8, char_base);
+            if (p)
+               out[sy * 240 + sx] = is8 ? p : t->bank * 16 + p;
+         }
+   }
+}
+
+static void test_mode0_plan(void)
+{
+   int y;
+   mode0_setup(0, 0, 0);
+   CHECK(check(0, 0) == 0, "a clean Mode 0 frame is refused");
+   CHECK(plan.mode == 0, "Mode 0 planned");
+   CHECK(plan.bg_mask == 1 && plan.bg_prio[0] == 0, "BG0 metadata");
+   ioregs[50][GE_REG_DISPCNT] |= 0x0200;
+   CHECK(check(0, 0) == GE_WHY_BG_CNT, "mid-frame BG enable accepted");
+   mode0_setup(0, 0, 0);
+   ioregs[50][GE_REG_BG0CNT] = 0x0002;
+   CHECK(check(0, 0) == GE_WHY_BG_CNT, "mid-frame BGxCNT accepted");
+   mode0_setup(0x40, 0, 0);
+   CHECK(check(0, 0) == GE_WHY_MOSAIC, "BG mosaic accepted");
+   mode0_setup(0, 0, 0);
+   ioregs[50][GE_REG_DISPCNT] |= 0x2000;
+   CHECK(check(0, 0) == GE_WHY_WIN, "Mode 0 window accepted");
+   mode0_setup(0, 0, 0);
+   ioregs[50][GE_REG_DISPCNT] |= 0x0080;
+   CHECK(check(0, 0) == GE_WHY_BLANK, "Mode 0 forced blank accepted");
+   mode0_setup(0, 0, 0);
+   ioregs[50][GE_REG_DISPCNT] = (uint16_t)((ioregs[50][GE_REG_DISPCNT] & ~7u) | 4u);
+   CHECK(check(0, 0) == GE_WHY_MODE, "a bitmap line inside Mode 0 accepted");
+   mode0_setup(0, 0, 0);
+   ioregs[50][GE_REG_BLDCNT] = 0x80;
+   CHECK(check(0, 0) == GE_WHY_BLD, "Mode 0 brightness accepted");
+   /* A mid-frame HOFS/VOFS write is a band, not a refusal. */
+   mode0_setup(0, 0, 0);
+   for (y = 80; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = 17;
+   CHECK(check(0, 0) == 0, "mid-frame scroll refused");
+   CHECK(plan.bands.n == 2 && plan.bands.y0[1] == 80, "scroll band");
+   /* A per-line parallax effect hits the band cap and falls back. */
+   mode0_setup(0, 0, 0);
+   for (y = 1; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0VOFS] = (uint16_t)y;
+   CHECK((check(0, 0) & GE_WHY_BANDS) != 0, "per-line scroll accepted");
+   /* A disabled BG's scroll does not split the frame. */
+   mode0_setup(0, 0, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] = 0;
+   for (y = 1; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG1VOFS] = (uint16_t)y;
+   CHECK(check(0, 0) == 0 && plan.bands.n == 1, "disabled BG split");
+   /* Palette bands and scroll bands merge, sorted. */
+   mode0_setup(0, 0, 0);
+   for (y = 40; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = 3;
+   logbuf[0].tag = 20 | (GE_LOG_PAL << 8);
+   logbuf[0].old_v = 0x100; logbuf[0].new_v = 0x200;
+   CHECK(check(1, 0) == 0, "palette + scroll refused");
+   CHECK(plan.bands.n == 3 && plan.bands.y0[1] == 20 && plan.bands.y0[2] == 40,
+         "merged bands");
+   CHECK(plan.bands.k0[0] == 0 && plan.bands.k0[1] == 1 && plan.bands.k0[2] == 1,
+         "merged band cursors");
+}
+
+static void test_mode0_vram(void)
+{
+   int y;
+   /* BG0 4 bpp: char 0 (0..0x8000) and map 0 (0..0x800). */
+   mode0_setup(0, 0, 0);
+   entry(40, GE_LOG_VRAM, 0x100 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "char data write ignored");
+   entry(40, GE_LOG_VRAM, 0x9000 / 4, 0, 0);
+   CHECK(check(1, 0) == 0, "a write outside BG0 refused");
+   entry(40, GE_LOG_VRAM, 0x400 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "map write ignored");
+   mode0_setup(4 << 8, 0, 0);
+   entry(40, GE_LOG_VRAM, 0x2000 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "screenblock write ignored");
+   mode0_setup(0x80, 0, 0);                   /* 8 bpp: the whole area */
+   entry(40, GE_LOG_VRAM, 0xF000 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "8 bpp char write ignored");
+   mode0_setup(0, 0, 0);
+   entry(40, GE_LOG_VRAM, 0x14000 / 4, 0, 0);
+   CHECK(check(1, 0) == 0, "OBJ write refused with OBJ off");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "OBJ write ignored with OBJ on");
+}
+
+static void test_mode0_obj(void)
+{
+   int y;
+   mode0_setup(0, 0, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   oam[0] = 20; oam[1] = 30; oam[2] = 0;       /* tile 0 exists in Mode 0 */
+   CHECK(check(0, 0) == 0 && plan.nobj == 1, "Mode 0 OBJ tile 0 dropped");
+}
+
+static void test_mode0_tiles(void)
+{
+   static unsigned ref[240 * 160], got[240 * 160];
+   unsigned s = 99;
+   int c, i, x, y, bg;
+   for (c = 0; c < 24; c++)
+   {
+      unsigned sz = (unsigned)c & 3u, is8 = ((unsigned)c >> 2) & 1u;
+      unsigned cb = ((unsigned)c >> 3) & 3u, sb = ((unsigned)c >> 4) & 31u;
+      unsigned hofs = (s = s * 1664525u + 1013904223u) & 511u;
+      unsigned vofs = (s = s * 1664525u + 1013904223u) & 511u;
+      unsigned cnt = (sz << 14) | (sb << 8) | (cb << 2) | (is8 << 7);
+      for (i = 0; i < (int)sizeof(g_vram); i++)
+      {
+         s = s * 1664525u + 1013904223u;
+         g_vram[i] = (uint8_t)(s >> 24);
+      }
+      mode0_setup((uint16_t)cnt, (uint16_t)hofs, (uint16_t)vofs);
+      CHECK(check(0, 0) == 0, "Mode 0 tile frame refused");
+      memset(got, 0, sizeof(got));
+      ge_model_bg(0, 0, GE_PPU_LINES, got);
+      for (y = 0; y < GE_PPU_LINES; y++)
+         for (x = 0; x < 240; x++)
+            ref[y * 240 + x] = ref_bg_pixel(0, x, y, y);
+      CHECK(memcmp(ref, got, sizeof(ref)) == 0, "Mode 0 tile pixels differ");
+      /* Four layers at once: each walks its own map, char base and bpp. */
+      mode0_setup((uint16_t)cnt, (uint16_t)hofs, (uint16_t)vofs);
+      for (y = 0; y < GE_PPU_LINES; y++)
+      {
+         ioregs[y][GE_REG_DISPCNT] = 0x0F00;
+         for (bg = 1; bg < 4; bg++)
+            ioregs[y][GE_REG_BG0CNT + bg] =
+               (uint16_t)((bg << 8) | ((bg & 3) << 14) | (bg << 2) |
+                          ((bg & 1) << 7));
+         ioregs[y][GE_REG_BG1HOFS] = (uint16_t)(hofs + 3);
+         ioregs[y][GE_REG_BG2VOFS] = (uint16_t)(vofs + 5);
+      }
+      CHECK(check(0, 0) == 0, "four-layer frame refused");
+      for (bg = 0; bg < 4; bg++)
+      {
+         memset(got, 0, sizeof(got));
+         ge_model_bg(bg, 0, GE_PPU_LINES, got);
+         for (y = 0; y < GE_PPU_LINES; y++)
+            for (x = 0; x < 240; x++)
+               ref[y * 240 + x] = ref_bg_pixel(bg, x, y, y);
+         CHECK(memcmp(ref, got, sizeof(ref)) == 0, "layer pixels differ");
+      }
+   }
+}
+
+static void test_mode0_tile_copy(void)
+{
+   static uint8_t atlas[64 * 1024];
+   unsigned s = 5, tile, cb, slot;
+   int is8;
+   for (cb = 0; cb < (unsigned)sizeof(g_vram); cb++)
+   {
+      s = s * 1664525u + 1013904223u;
+      g_vram[cb] = (uint8_t)(s >> 24);
+   }
+   for (is8 = 0; is8 < 2; is8++)
+      for (cb = 0; cb < 4; cb++)
+         for (tile = 0; tile < 1024; tile += 37)
+            for (slot = 0; slot < 1024; slot += 91)
+            {
+               unsigned stride = is8 ? 256u : 128u, rb = is8 ? 8u : 4u;
+               unsigned tu = (slot & 31u) * 8u, tv = (slot >> 5) * 8u;
+               unsigned r, i;
+               memset(atlas, 0xEE, sizeof(atlas));
+               ge_ppu_tile_copy(g_vram, cb * 0x4000, tile, is8, slot, atlas);
+               for (r = 0; r < 8; r++)
+                  for (i = 0; i < rb; i++)
+                     CHECK(atlas[(tv + r) * stride + tu / (is8 ? 1u : 2u) + i] ==
+                           g_vram[(cb * 0x4000 + tile * (is8 ? 64u : 32u) +
+                                   r * rb + i) & 0xFFFFu],
+                           "tile copy differs from VRAM");
+               if (tu > 0)
+                  CHECK(atlas[tv * stride + tu / (is8 ? 1u : 2u) - 1] == 0xEE,
+                        "tile copy wrote before the tile");
+               if (tu < 248)
+                  CHECK(atlas[tv * stride + tu / (is8 ? 1u : 2u) + rb] == 0xEE,
+                        "tile copy wrote past the tile row");
+               if (tv < 248)
+                  CHECK(atlas[(tv + 8) * stride] == 0xEE,
+                        "tile copy wrote past the tile");
+            }
+}
+
+static void test_mode0_order(void)
+{
+   uint8_t order[8];
+   int y, n;
+   static const uint8_t want[] = { 0, 0x12, 3, 2, 1, 0x10 };
+   mode0_setup(0, 0, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x1F00;
+      ioregs[y][GE_REG_BG0CNT] = 2;
+      ioregs[y][GE_REG_BG1CNT] = 0;
+      ioregs[y][GE_REG_BG2CNT] = 0;
+      ioregs[y][GE_REG_BG3CNT] = 1;
+   }
+   oam[0] = 10; oam[1] = 10; oam[2] = (uint16_t)(0 << 10);   /* priority 0 */
+   oam[4] = 10; oam[5] = 60; oam[6] = (uint16_t)(2 << 10);   /* priority 2 */
+   CHECK(check(0, 0) == 0, "priority frame refused");
+   CHECK(plan.nobj == 2, "both sprites planned");
+   n = ge_ppu_layer_order(&plan, order, 8);
+   CHECK(n == (int)sizeof(want), "layer count");
+   CHECK(memcmp(order, want, sizeof(want)) == 0, "layer order");
+}
+
+/* Full composite of four BGs plus one solid OBJ across a scroll+palette band
+ * split: the GE model's painter order against the GBA's per-pixel priority. */
+static void test_mode0_compose(void)
+{
+   static unsigned ref[240 * 160], got[240 * 160];
+   unsigned s = 1234;
+   int i, x, y, b, n;
+   uint8_t order[8];
+   const int obj_x = 100, obj_y = 40, obj_w = 16, obj_h = 16, obj_prio = 1;
+
+   for (i = 0; i < (int)sizeof(g_vram); i++)
+   {
+      s = s * 1664525u + 1013904223u;
+      g_vram[i] = (uint8_t)(s >> 24);
+   }
+   mode0_setup(0x0003, 0, 0);                 /* BG0 4 bpp, priority 3 */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x1F00;     /* four BGs + OBJ */
+      ioregs[y][GE_REG_BG0CNT] = (uint16_t)(0x0003 | (1 << 14)); /* 4 bpp p3 512x512 */
+      ioregs[y][GE_REG_BG1CNT] = (uint16_t)(0x0082 | (2 << 8) | (1 << 7)); /* 8 bpp p2 */
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x0001 | (3 << 8) | (2 << 14)); /* 4 bpp p1 256x512 */
+      ioregs[y][GE_REG_BG3CNT] = (uint16_t)((5 << 8) | (3 << 2));  /* 4 bpp p0 */
+      ioregs[y][GE_REG_BG0HOFS] = 5;
+      ioregs[y][GE_REG_BG0VOFS] = 9;
+      ioregs[y][GE_REG_BG1HOFS] = 130;
+      ioregs[y][GE_REG_BG1VOFS] = 250;
+      ioregs[y][GE_REG_BG2HOFS] = 300;
+      ioregs[y][GE_REG_BG2VOFS] = 17;
+      ioregs[y][GE_REG_BG3HOFS] = 0;
+      ioregs[y][GE_REG_BG3VOFS] = 400;
+   }
+   for (y = 90; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG1VOFS] = 33;         /* a scroll band at 90 */
+   logbuf[0].tag = 50 | (GE_LOG_PAL << 8) | (7u << 10);
+   logbuf[0].old_v = 0x107; logbuf[0].new_v = 0x207;
+   oam[0] = (uint16_t)obj_y; oam[1] = (uint16_t)obj_x;
+   oam[2] = (uint16_t)(0x200 | (obj_prio << 10));
+   CHECK(check(1, 0) == 0, "composite frame refused");
+   CHECK(plan.bands.n == 3 && plan.bands.y0[1] == 50 && plan.bands.y0[2] == 90,
+         "composite bands");
+
+   memset(got, 0, sizeof(got));
+   for (b = 0; b < plan.bands.n; b++)
+   {
+      int y0 = plan.bands.y0[b];
+      int y1 = (b + 1 < plan.bands.n) ? plan.bands.y0[b + 1] : GE_PPU_LINES;
+      n = ge_ppu_layer_order(&plan, order, 8);
+      for (i = 0; i < n; i++)
+      {
+         if (order[i] & GE_PPU_OBJ_LAYER)
+         {
+            int pr = order[i] & 3;
+            if (pr != obj_prio)
+               continue;
+            for (y = obj_y; y < obj_y + obj_h; y++)
+               for (x = obj_x; x < obj_x + obj_w; x++)
+                  if (y >= y0 && y < y1)
+                     got[y * 240 + x] = 0x1F0;
+         }
+         else
+            ge_model_bg(order[i], y0, y1, got);
+      }
+   }
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      int regline = y < 50 ? 0 : (y < 90 ? 50 : 90);
+      for (x = 0; x < 240; x++)
+      {
+         unsigned px = 0;
+         int prio, l;
+         /* Front to back: the first layer with a pixel wins. */
+         for (prio = 0; prio <= 3 && !px; prio++)
+         {
+            if (x >= obj_x && x < obj_x + obj_w &&
+                y >= obj_y && y < obj_y + obj_h && prio == obj_prio)
+               px = 0x1F0;
+            for (l = 0; l <= 3 && !px; l++)
+               if ((plan.bg_mask & (1u << l)) && plan.bg_prio[l] == prio)
+                  px = ref_bg_pixel(l, x, y, regline);
+         }
+         ref[y * 240 + x] = px;
+      }
+   }
+   CHECK(memcmp(ref, got, sizeof(ref)) == 0, "composite pixels differ");
+   /* Each layer alone, per band, against the same reference. */
+   for (b = 0; b < plan.bands.n; b++)
+   {
+      int y0 = plan.bands.y0[b];
+      int y1 = (b + 1 < plan.bands.n) ? plan.bands.y0[b + 1] : GE_PPU_LINES;
+      int lb;
+      for (lb = 0; lb < 4; lb++)
+      {
+         int bad = 0;
+         memset(got, 0, sizeof(got));
+         ge_model_bg(lb, y0, y1, got);
+         for (y = y0; y < y1 && !bad; y++)
+            for (x = 0; x < 240; x++)
+               if (got[y * 240 + x] != ref_bg_pixel(lb, x, y, y0))
+               {
+                  bad = 1;
+                  break;
+               }
+         CHECK(!bad, "a band's layer pixels differ");
+      }
+   }
+}
+
+
 int main(void)
 {
    test_clean();
@@ -650,6 +1057,13 @@ int main(void)
    test_mode3();
    test_mode5();
    test_bm565();
+   test_mode0_plan();
+   test_mode0_vram();
+   test_mode0_obj();
+   test_mode0_tiles();
+   test_mode0_tile_copy();
+   test_mode0_order();
+   test_mode0_compose();
    test_decode();
    test_affine_decode();
    test_fast_decode_matches();
@@ -659,7 +1073,7 @@ int main(void)
       printf("test_ge_ppu: %d FAIL\n", fails);
       return 1;
    }
-   printf("test_ge_ppu: ok (Mode 3/4/5 plan, palette bands, log regions, "
-          "OBJ parse/decode, affine OBJ, scratch, bitmap colour)\n");
+   printf("test_ge_ppu: ok (Mode 0/3/4/5 plan, palette bands, log regions, "
+          "OBJ parse/decode, affine OBJ, scratch, bitmap colour, tile walk)\n");
    return 0;
 }
