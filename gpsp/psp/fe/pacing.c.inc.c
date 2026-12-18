@@ -33,7 +33,11 @@ static int lat_swap(int early)
          pacing_tel.lat_l0++;
       pacing_tel.lat_check = 0;
    }
-   r   = vid_swap();
+   {
+      unsigned gu_t0 = (unsigned)sceKernelGetSystemTimeLow();
+      r   = vid_swap();
+      perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - gu_t0);
+   }
    if (!r)
    {
       TEL(pacing_tel.lat_hold++);       /* nothing drawn: the screen holds */

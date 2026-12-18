@@ -223,6 +223,86 @@ static struct fe_input_tel
 static int mer_rewind_busy(void);     /* below, beside the rewind's state */
 static int link_session_any(void);    /* below, beside the link UI */
 
+/* ---- perf_log.csv: TEMPORARY Main CPU vs ME vs GE profiler (Step 3.0) ----
+ *
+ * One row a second while a game runs (never while a menu is open), to read
+ * on hardware at 222 and 333 MHz how a frame splits between the main CPU,
+ * the Media Engine and the GE submit.  A diagnostic instrument, not a
+ * feature: the frame loop sums the counters and the cold writer below
+ * appends them, opening and closing the file every second so a console
+ * switched off mid-run keeps every row before it (batt_log.csv's rule).
+ * Times are integer microseconds. */
+typedef struct perf_win
+{
+   unsigned start_us;      /* window opened (0: the next frame opens one) */
+   unsigned sec;           /* t_s of the last row written */
+   unsigned frames;        /* fe_host_run_frame calls in the window */
+   unsigned core_sum;      /* their total time, us */
+   unsigned me_wait_sum;   /* ...of which spent waiting for the ME, us */
+   unsigned me_busy_sum;   /* ME job time, post -> first idle seen, us */
+   unsigned gu_sum;        /* me_rend_present + vid_swap + vid_gu_flush, us */
+   unsigned busy_t0;       /* post time of the ME job in flight */
+   int      busy_on;       /* ...which has not been seen done yet */
+   unsigned drw0;          /* drawn-frames counter at window open */
+   unsigned smc0, dma0;    /* flush counters at window open */
+} perf_win;
+static perf_win g_perf;
+
+static void perf_core_add(unsigned us)
+{
+   g_perf.core_sum += us;
+   g_perf.frames++;
+}
+
+static void perf_me_wait_add(unsigned us) { g_perf.me_wait_sum += us; }
+static void perf_gu_add(unsigned us) { g_perf.gu_sum += us; }
+
+static void perf_me_posted(unsigned t0)
+{
+   g_perf.busy_t0 = t0;
+   g_perf.busy_on = 1;
+}
+
+/* The first observation of done_seq == cmd_seq closes the busy span. */
+static void perf_me_idle(void)
+{
+   unsigned now;
+   if (!g_perf.busy_on || !me_host_idle())
+      return;
+   now = (unsigned)sceKernelGetSystemTimeLow();
+   g_perf.me_busy_sum += now - g_perf.busy_t0;
+   g_perf.busy_on = 0;
+}
+
+/* Cold: format one row and append it to <base>/perf_log.csv, the header
+ * when the file is empty.  It takes every value, so it carries no PSP call
+ * of its own and a host test can run it as it is. */
+__attribute__((section(".text.fe_cold2.perflog"), noinline))
+static void perf_log_write(unsigned t_s, int mhz, int smooth,
+                           unsigned emu_fps, unsigned drw_fps,
+                           unsigned core_us, unsigned me_wait_us,
+                           unsigned me_busy_us, unsigned gu_us,
+                           unsigned smc, unsigned dma,
+                           int gba_mode, int bld_mode)
+{
+   extern char g_dir_base[];
+   char path[192];
+   FILE *f;
+
+   snprintf(path, sizeof(path), "%s/perf_log.csv", g_dir_base);
+   f = fopen(path, "a");
+   if (!f)
+      return;
+   fseek(f, 0, SEEK_END);
+   if (ftell(f) == 0)
+      fprintf(f, "t_s,mhz,smooth,emu_fps,drw_fps,core_us,me_wait_us,"
+                 "me_busy_us,gu_us,smc,dma,gba_mode,bld_mode\n");
+   fprintf(f, "%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d\n",
+           t_s, mhz, smooth, emu_fps, drw_fps, core_us, me_wait_us,
+           me_busy_us, gu_us, smc, dma, gba_mode, bld_mode);
+   fclose(f);
+}
+
 /* @extract:begin ff:mer_retire_early_active */
 /* @extract:begin lowlat:mer_retire_early_active */
 static int mer_retire_early_active(void)

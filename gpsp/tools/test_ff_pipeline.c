@@ -67,6 +67,10 @@ static int me_host_render_refused(void) { return refused; }
 static int me_host_up(void) { return g_me_rend; }
 static int me_host_input_done(void) { return 1; }
 static void mer_note_sum(void) {}
+/* perf_log.csv's counters (Step 3.0): summed, never asserted here. */
+static void perf_me_wait_add(unsigned us) { (void)us; }
+static void perf_me_posted(unsigned t0) { (void)t0; }
+static void perf_me_idle(void) { }
 static int me_host_watchdog_frame(void) { watchdogs++; return 0; }
 static void me_rend_teardown(const char *why)
 {

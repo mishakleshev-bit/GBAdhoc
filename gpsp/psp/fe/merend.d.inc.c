@@ -288,7 +288,11 @@ static void me_rend_fill_desc(int out)
     * A completed ME render does not mean the GE has finished reading its
     * predecessor: drain those reads before allowing the ME to overwrite it.
     * With no queued lists this is a no-op; it does not wait for vblank. */
-   vid_gu_flush();
+   {
+      unsigned gu_t0 = (unsigned)sceKernelGetSystemTimeLow();
+      vid_gu_flush();
+      perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - gu_t0);
+   }
 
 #ifdef REWIND
    /* Where this frame is drawn: its slot in the rewind's windows, or one of
@@ -523,6 +527,7 @@ static __attribute__((noinline)) void me_rend_retire_if_idle(void)
       return;
    if (!me_host_idle())
       return;
+   perf_me_idle();
    if (me_host_render_refused())
    {
       me_rend_teardown("refused");     /* see step 1 of me_rend_frame */
@@ -581,6 +586,7 @@ static void me_rend_frame(int emulated)
       while (!me_host_idle() &&
              ((unsigned)sceKernelGetSystemTimeLow() - t0) < budget)
          ;
+      perf_me_wait_add((unsigned)sceKernelGetSystemTimeLow() - t0);
 #ifdef REWIND
       if (fe_host_rewind_replaying())
       {
@@ -591,6 +597,7 @@ static void me_rend_frame(int emulated)
 #endif
       if (me_host_idle())
       {
+         perf_me_idle();
          /* The ME completed the command without drawing: it found no usable
           * work area in the desc (me/me_mbox.h, refused_seq).  The stage
           * holds no frame, so it is never promoted; the core draws again
@@ -663,6 +670,7 @@ static void me_rend_frame(int emulated)
                    ((t1 = (unsigned)sceKernelGetSystemTimeLow()) - t0) < MER_INPUT_US)
                ;
             t1 = (unsigned)sceKernelGetSystemTimeLow() - t0;   /* kept: timing */
+            perf_me_wait_add(t1);
             TEL(merend_tel.wait_us += t1);
             TEL(if (t1 > merend_tel.wait_max) merend_tel.wait_max = t1);
             if (!me_host_input_done())
@@ -690,6 +698,7 @@ static void me_rend_frame(int emulated)
             g_rw_slot_posted = 1;
 #endif
          g_mer_post_us = (unsigned)sceKernelGetSystemTimeLow();
+         perf_me_posted(g_mer_post_us);
          g_mer_rend_seen = 0;
          g_mer_cur ^= 1;
          me_capture_buf = g_mer_cap[g_mer_cur];

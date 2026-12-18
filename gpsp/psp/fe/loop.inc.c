@@ -42,6 +42,66 @@ typedef struct session_ctx
    int autoload_state_slot;
 } session_ctx;
 
+/* perf_log.csv's window (see perf_win): one row a second, only while game
+ * frames run, reset when a menu opens so a pause never stretches the
+ * averages.  Called once a loop iteration. */
+static void perf_window_reset(void)
+{
+   unsigned sec = g_perf.sec;
+   memset(&g_perf, 0, sizeof(g_perf));
+   g_perf.sec = sec;
+}
+
+static __attribute__((noinline)) void perf_window_tick(void)
+{
+   unsigned now = (unsigned)sceKernelGetSystemTimeLow();
+   unsigned el, drw;
+
+   if (!now)
+      return;                    /* host stub: no clock to time with */
+   if (!g_perf.start_us)
+   {
+      g_perf.start_us = now;
+      g_perf.drw0 = g_fps_drawn;
+      g_perf.smc0 = flush_ram_smc;
+      g_perf.dma0 = flush_ram_dma;
+      return;
+   }
+   el = now - g_perf.start_us;
+   if (el < 1000000u)
+      return;
+   /* A menu or a stall stretched the window: drop it, open a new one. */
+   if (el > 1500000u || !g_perf.frames)
+   {
+      perf_window_reset();
+      return;
+   }
+   /* The FPS chip resets g_fps_drawn on its own window when it is on: a
+    * smaller reading is a fresh window, not a wrap. */
+   drw = g_fps_drawn;
+   drw = drw >= g_perf.drw0 ? drw - g_perf.drw0 : drw;
+   perf_log_write(++g_perf.sec,
+                  scePowerGetCpuClockFrequency(),
+                  g_pcfg.smooth,
+                  (unsigned)((unsigned long long)g_perf.frames * 1000000u / el),
+                  (unsigned)((unsigned long long)drw * 1000000u / el),
+                  (g_perf.core_sum > g_perf.me_wait_sum
+                      ? g_perf.core_sum - g_perf.me_wait_sum : 0u)
+                     / g_perf.frames,
+                  g_perf.me_wait_sum / g_perf.frames,
+                  g_perf.me_busy_sum / g_perf.frames,
+                  g_perf.gu_sum / g_perf.frames,
+                  flush_ram_smc - g_perf.smc0,
+                  flush_ram_dma - g_perf.dma0,
+                  /* gba_memory.h's REG_DISPCNT (0x00) and REG_BLDCNT (0x28);
+                   * io_registers is native order on this target. */
+                  g_pcfg.console == FE_CONSOLE_GBA
+                      ? (int)(io_registers[0x00] & 7) : -1,
+                  g_pcfg.console == FE_CONSOLE_GBA
+                      ? (int)((io_registers[0x28] >> 6) & 3) : -1);
+   perf_window_reset();
+}
+
 static __attribute__((noinline, noclone, section(".text.startup.fe_frame_loop")))
 void frame_loop(loop_t *L, const session_ctx *S)
 {
@@ -93,6 +153,8 @@ void frame_loop(loop_t *L, const session_ctx *S)
       LOOP_TOP();
       FE_LP_SET(FELP_L_TOP);
       g_frame_start_us = frame_t0 ? frame_t0 : net_now_us();
+      if (ui_active())
+         perf_window_reset();
       if (g_perf_rig && rig_expired(g_frame_start_us))
       {
          exit_code=6; exit_reason="perf_timeout"; g_running=0; break;
@@ -1119,7 +1181,11 @@ void frame_loop(loop_t *L, const session_ctx *S)
          if (g_ll_mode_h)
             g_ll_iter_h = 1;
          else if (!dfr_defer())   /* LATE PRESENT: N's render not in yet */
+         {
+            unsigned gu_t0 = (unsigned)sceKernelGetSystemTimeLow();
             me_rend_present(); /* ME renderer: swap-phase present (FF triage) */
+            perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - gu_t0);
+         }
       }
 #ifdef REWIND
       if (g_drew && (g_rw_on || g_rwh.denied))
@@ -1276,7 +1342,11 @@ void frame_loop(loop_t *L, const session_ctx *S)
                break;                /* a rewind tick: one a loop, no frame */
             }
 #endif
-            fe_host_run_frame();
+            {
+               unsigned pf_t0 = (unsigned)sceKernelGetSystemTimeLow();
+               fe_host_run_frame();
+               perf_core_add((unsigned)sceKernelGetSystemTimeLow() - pf_t0);
+            }
             DRPROF_PHASE(15);        /* DRPH_OUTSIDE */
          }
          g_blit_suppress = 0;
@@ -1296,7 +1366,11 @@ void frame_loop(loop_t *L, const session_ctx *S)
 #ifdef REWIND
          if (psp_rewind_tick(g_ff_uncapped))
 #endif
-         fe_host_run_frame();
+         {
+            unsigned pf_t0 = (unsigned)sceKernelGetSystemTimeLow();
+            fe_host_run_frame();
+            perf_core_add((unsigned)sceKernelGetSystemTimeLow() - pf_t0);
+         }
          DRPROF_PHASE(15);           /* DRPH_OUTSIDE */
 #ifdef GPSP_PERF_RIG
          gblink_cpu_scale();         /* harness gblink_cpu_x100, else no-op */
@@ -1663,6 +1737,7 @@ void frame_loop(loop_t *L, const session_ctx *S)
             {
                unsigned d = (unsigned)sceKernelGetSystemTimeLow() -
                             g_mer_post_us;
+               perf_me_idle();
                g_mer_rend_seen = 1;
                TEL(merend_tel.rend_n++);
                TEL(merend_tel.rend_us += d);
@@ -1734,6 +1809,7 @@ void frame_loop(loop_t *L, const session_ctx *S)
       if (g_perf_rig)
          rig_note(fe_host_frame_count(), (unsigned)(net_now_us()-g_frame_start_us), rig_work_us);
       ff_win_note(); /* @lab */ LAB_FFP(lab_ffpace_loop(g_ff_user, g_ff_gate, g_ff_mult, g_ff_uncapped, g_me_rend);)
+      perf_window_tick();
       FE_LP_SET(FELP_LOOP);
    }
    L->exit_code = exit_code;

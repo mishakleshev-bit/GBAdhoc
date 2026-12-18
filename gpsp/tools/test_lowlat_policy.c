@@ -186,6 +186,9 @@ static int me_host_idle(void) { return !me_busy || t_now >= me_done; }
 static int me_host_render_refused(void) { return 0; }
 static void me_rend_teardown(const char *w) { (void)w; assert(!"teardown"); }
 static void mer_note_sum(void) { }
+/* perf_log.csv's counters (Step 3.0): summed, never asserted here. */
+static void perf_gu_add(unsigned us) { (void)us; }
+static void perf_me_idle(void) { }
 
 /* ---- what the extracted code refers to -------------------------------- */
 static int g_drew, g_wake_hold, g_ff_gate, g_ff_mult, g_ff_uncapped;

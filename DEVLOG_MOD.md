@@ -1126,3 +1126,63 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал `size frame_loop` 22340→22400 и `netpacket_iface` 0x0008→0x0030; `pace_frame` остался 0x0488 |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.0 — временный профайлер Main CPU vs ME vs GE (perf_log.csv)
+
+Ветка `psp-perf-mod` от `psp-visual-mod` (`5031a14`): начало Этапа 3 (скорость).
+`psp-visual-mod` не трогается, весь Этап 3 коммитится и пушится в
+`origin/psp-perf-mod`.
+
+### Что измеряется
+
+Лёгкий временный профайлер только в `EBOOT.PBP` (`gbadhoc_me.prx` не менялся),
+чтобы на реальной PSP Street на 222 и 333 МГц видеть точный расклад времени
+кадра между главным CPU, Media Engine и GE. Раз в секунду, только в игре
+(`!ui_active()`), в `perf_log.csv` рядом с EBOOT дописывается строка, и файл
+сразу закрывается (как `batt_log.csv`: строки переживают выключение консоли).
+При открытом меню окно сбрасывается, строки не пишутся, пауза не растягивает
+средние. Все времена — целые микросекунды (`sceKernelGetSystemTimeLow()`),
+суммы за окно делятся на число кадров.
+
+| Колонка | Значение |
+|---|---|
+| `t_s` | прошедшие секунды записи (1, 2, 3, ...) |
+| `mhz` | реальная частота `scePowerGetCpuClockFrequency()` (222 / 333) |
+| `smooth` | текущий режим сглаживания `g_pcfg.smooth` (0..3) |
+| `emu_fps` / `drw_fps` | эмулированные / отрисованные кадры за секунду |
+| `core_us` | среднее время главного CPU в `fe_host_run_frame()` за вычетом `me_wait_us` |
+| `me_wait_us` | среднее ожидание ME (retire `done_seq` + `input_seq`) |
+| `me_busy_us` | средняя занятость ME от post до первого `done_seq == cmd_seq` |
+| `gu_us` | среднее CPU-время презентации: `me_rend_present` + `vid_swap` + `vid_gu_flush` |
+| `smc` / `dma` | дельты `flush_ram_smc` / `flush_ram_dma` за секунду |
+| `gba_mode` / `bld_mode` | `DISPCNT & 7` / `(BLDCNT >> 6) & 3`; `-1` для GB/GBC |
+
+### Где живёт код
+
+- `fe/pacing.a.inc.c` — состояние окна `g_perf` и накопители `perf_core_add`,
+  `perf_me_wait_add`, `perf_gu_add`, `perf_me_posted`, `perf_me_idle`;
+  писатель `perf_log_write` в `.text.fe_cold2.perflog` (`noinline`) без
+  единого PSP-вызова (все значения приходят аргументами), поэтому host-сборка
+  может собрать его как есть.
+- `fe/loop.inc.c` — окно `perf_window_reset` / `perf_window_tick` перед
+  `frame_loop` (тик раз в итерацию, в конце), замер обоих вызовов
+  `fe_host_run_frame()`, сброс при `ui_active()`, отметка idle в
+  vblank-ожидании.
+- `fe/merend.d.inc.c` — ожидание retire и input, post, idle в
+  `me_rend_retire_if_idle` и `me_rend_frame`, время `vid_gu_flush`.
+- `fe/pacing.c.inc.c` — время `vid_swap()` в `lat_swap`.
+- `tools/test_lowlat_policy.c`, `tools/test_ff_pipeline.c` — заглушки
+  `perf_*` для извлечённых регионов; `tools/refactor/cutlist.txt` и
+  `psp/fe/README.md` регенерированы штатными генераторами.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_scale2x`, `test_display_profiles`), `ctl_map`, `sleep_power`, `ff`, `fe_readme` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `0cdd5daf0776d9b33c6492efe8430265195a4cca95405933558fd497a8a13be7` |
+| `gbadhoc_me.prx` | 163 202 B, SHA256 `8b8cac86e686597a5952be6e9368db4a072fd22b32bfe463ef561341adbfb4c5` (не менялся) |
+| `gpsp_adhoc.elf` | 7 612 608 B, md5 `b9b93219471e3bcba45b0b99bd9579fd` |
+| `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал `size frame_loop` 22400→22600 и `pace_frame` 0x0488→0x0878; пины не двигались (`pin ro` gap 1468 B) |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
