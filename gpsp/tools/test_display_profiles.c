@@ -265,29 +265,33 @@ int main(void)
    puts("PASS filters v2: 0..5 split exactly, rows beside the legacy key, "
         "older-build edits win, per-console clamps");
 
-   /* 7. The battery curve (batt_volt_to_pct): every calibration point
-    *    exactly, interpolation between two of them, the clamps at both
-    *    ends, monotonicity over the whole range, the charger's +80 mV
-    *    shift and its 99 % ceiling. */
+   /* 7. The battery curve (batt_volt_to_pct), the ten PSP Street points:
+    *    every node exactly, interpolation between two of them, the clamps
+    *    at both ends, monotonicity over the whole range, the charger's
+    *    +80 mV shift and its 99 % ceiling. */
    {
-      static const int pt[7][2] = {
-         { 3450, 0 }, { 3620, 10 }, { 3700, 25 }, { 3760, 45 },
-         { 3840, 65 }, { 3950, 85 }, { 4120, 100 }
+      static const int pt[10][2] = {
+         { 3450, 0 }, { 3500, 5 }, { 3600, 15 }, { 3650, 28 }, { 3700, 48 },
+         { 3800, 69 }, { 3900, 84 }, { 4000, 92 }, { 4050, 97 },
+         { 4100, 100 }
       };
       int i, mv, prev;
-      for (i = 0; i < 7; i++)
+      for (i = 0; i < 10; i++)
          assert(batt_volt_to_pct(pt[i][0], 0, 0) == pt[i][1]);
       assert(batt_volt_to_pct(3000, 0, 0) == 0);
-      assert(batt_volt_to_pct(3450, 0, 0) == 0);
+      assert(batt_volt_to_pct(3449, 0, 0) == 0);
+      assert(batt_volt_to_pct(4101, 0, 0) == 100);
       assert(batt_volt_to_pct(4300, 0, 0) == 100);
       assert(batt_volt_to_pct(0, 0, 0) == 0);
       assert(batt_volt_to_pct(0, 1, 0) == 0);
       assert(batt_volt_to_pct(10000, 1, 1) == 99);
-      /* 3660 is 40 mV into the 80 mV 10 -> 25 segment: 10 + 7. */
-      assert(batt_volt_to_pct(3660, 0, 0) == 17);
-      /* Monotonic, discharge and plugged alike. */
+      /* 3750 is halfway through 3700 (48) -> 3800 (69): 48 + 10. */
+      assert(batt_volt_to_pct(3750, 0, 0) == 58);
+      /* 3550 is halfway through 3500 (5) -> 3600 (15). */
+      assert(batt_volt_to_pct(3550, 0, 0) == 10);
+      /* Monotonic, discharge and plugged alike, every 10 mV. */
       prev = -1;
-      for (mv = 3400; mv <= 4200; mv += 5)
+      for (mv = 3400; mv <= 4200; mv += 10)
       {
          int p = batt_volt_to_pct(mv, 0, 0);
          assert(p >= prev && p >= 0 && p <= 100);
@@ -295,14 +299,14 @@ int main(void)
       }
       /* The charger shift raises the reading (80 mV at the low end is more
        * than 0 %, and never less than the discharge value). */
-      for (mv = 3450; mv <= 4120; mv += 10)
+      for (mv = 3450; mv <= 4100; mv += 10)
          assert(batt_volt_to_pct(mv, 1, 0) >= batt_volt_to_pct(mv, 0, 0));
       /* While charging, full is held at 99; done (charging == 0) is 100. */
-      assert(batt_volt_to_pct(4120, 1, 1) == 99);
+      assert(batt_volt_to_pct(4100, 1, 1) == 99);
       assert(batt_volt_to_pct(4200, 1, 0) == 100);
       assert(batt_volt_to_pct(3370, 1, 1) == 0);   /* 3450 after the shift */
    }
-   puts("PASS battery curve: calibration points, clamps, monotonic, "
+   puts("PASS battery curve: 10 PSP Street points, clamps, monotonic, "
         "charger shift and 99 % ceiling");
 
    /* 8. Side battery: the mini font's widths, the bar geometry (text and
