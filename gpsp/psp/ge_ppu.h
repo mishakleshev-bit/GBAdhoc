@@ -43,6 +43,9 @@
 #define GE_PPU_ATTR static inline
 #define GE_PPU_COMPACT static inline
 #endif
+#ifndef GE_PPU_HOT
+#define GE_PPU_HOT inline
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -406,8 +409,8 @@ ge_ppu_pack4(uint32_t bits, const uint8_t lut[16])
           ((uint32_t)lut[(bits >> 12) & 15] << 24);
 }
 
-GE_PPU_COMPACT void ge_ppu_store4(uint8_t *dst, uint32_t bits,
-                                 const uint8_t lut[16])
+static inline __attribute__((always_inline)) void
+ge_ppu_store4(uint8_t *dst, uint32_t bits, const uint8_t lut[16])
 {
    uint32_t lo = ge_ppu_row_word(ge_ppu_pack4(bits, lut));
    uint32_t hi = ge_ppu_row_word(ge_ppu_pack4(bits >> 16, lut));
@@ -421,8 +424,8 @@ typedef void (*ge_ppu_tiles_fn)(const uint8_t *, unsigned, uint8_t *, int,
 
 /* Keep only the full tile walk in the four specialized loops. */
 #define GE_PPU_TILES(NAME, IS8, HFLIP)                                       \
-   GE_PPU_COMPACT void NAME(const uint8_t *vram, unsigned off, uint8_t *dst, \
-                            int tiles, const uint8_t *lut)                   \
+   static GE_PPU_HOT void NAME(const uint8_t *vram, unsigned off,            \
+                               uint8_t *dst, int tiles, const uint8_t *lut) \
    {                                                                         \
       do                                                                     \
       {                                                                      \
@@ -465,7 +468,7 @@ GE_PPU_TILES(ge_ppu_tiles8_flip, 1, 1)
 #undef GE_PPU_ROW_ALIGNED
 
 /* Decode the visible regular rectangle or the full affine base into T8. */
-GE_PPU_COMPACT int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
+static GE_PPU_HOT int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
                                      uint8_t *scratch, int sw, int sh,
                                      int *out_used_h)
 {

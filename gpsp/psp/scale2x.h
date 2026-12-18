@@ -32,6 +32,7 @@
 #define SCALE2X_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifndef SCALE2X_ATTR
 #define SCALE2X_ATTR
@@ -88,20 +89,25 @@ S2X_HOT_INLINE void s2x_flush_row(void *row, unsigned bytes)
  * 45-degree diagonals -- filled or one pixel wide -- have no such run and
  * are smoothed.
  *
- * One pixel, written straight to the two output rows (no packing): D E F are
+ * One pixel, written straight to the two output rows: D E F are
  * the caller's, so a row can slide them; the diagonals are read only in the
  * branch that tests them.
  * ---------------------------------------------------------------------- */
 S2X_HOT_INLINE void s2x_sharp_px(const uint16_t *rb, const uint16_t *rh,
                                  uint32_t *o0, uint32_t *o1w, unsigned x,
                                  unsigned xm, unsigned xp,
-                                 uint16_t d, uint16_t e, uint16_t f,
-                                 uint16_t *e1_last, uint16_t *e3_last)
+                                 uint16_t d, uint16_t e, uint16_t f)
 {
+   if (d == f)
+   {
+      o0[x] = o1w[x] = (uint32_t)e | ((uint32_t)e << 16);
+      return;
+   }
+
    uint16_t b = rb[x], h = rh[x];
    uint16_t e0 = e, e1 = e, e2 = e, e3 = e;
 
-   if (b != h && d != f)
+   if (b != h)
    {
       /* b != h and d != f together allow at most one of (d==b, h==f) and one
        * of (d==h, b==f): the pairs below are mutually exclusive. */
@@ -138,18 +144,47 @@ S2X_HOT_INLINE void s2x_sharp_px(const uint16_t *rb, const uint16_t *rh,
    }
    o0[x]  = (uint32_t)e0 | ((uint32_t)e1 << 16);
    o1w[x] = (uint32_t)e2 | ((uint32_t)e3 << 16);
-   *e1_last = e1;
-   *e3_last = e3;
 }
 
-SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
-                                                    unsigned src_w,
-                                                    unsigned src_h,
-                                                    unsigned src_pitch_px,
-                                                    uint16_t *dst,
-                                                    unsigned dst_pitch_px)
+S2X_HOT_INLINE void s2x_flat_pair(uint32_t *o0, uint32_t *o1w,
+                                  unsigned x, uint32_t ep)
+{
+   uint32_t lo = ep & 0xFFFFu, hi = ep >> 16;
+   o0[x] = o1w[x] = lo | (lo << 16);
+   o0[x + 1] = o1w[x + 1] = hi | (hi << 16);
+}
+
+S2X_HOT_INLINE uint32_t s2x_sum_row(const uint16_t *row, unsigned words)
+{
+   uint32_t sum = 0;
+   if (!((uintptr_t)row & 3u))
+   {
+      const uint32_t *row32 = (const uint32_t *)row;
+      for (unsigned i = 0; i < words; i++)
+         sum += row32[i];
+   }
+   else
+   {
+      for (unsigned i = 0; i < words; i++)
+      {
+         uint32_t word;
+         __builtin_memcpy(&word, row + 2 * i, sizeof(word));
+         sum += word;
+      }
+   }
+   return sum;
+}
+
+SCALE2X_ATTR static inline void scale2x_sharp_rgb565_ex(const uint16_t *src,
+                                                       unsigned src_w,
+                                                       unsigned src_h,
+                                                       unsigned src_pitch_px,
+                                                       uint16_t *dst,
+                                                       unsigned dst_pitch_px,
+                                                       uint32_t *sum_out)
 {
    unsigned x, y;
+   uint32_t sum = 0;
 #ifndef SCALE2X_ME_CACHE
    uint32_t row1[SCALE2X_ROW1];
    int small;
@@ -170,6 +205,10 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
       uint16_t *r0 = dst + (2 * y) * dst_pitch_px;
       uint16_t *r1 = dst + (2 * y + 1) * dst_pitch_px;
       uint32_t *o0 = (uint32_t *)r0;
+      /* Fold the 1x checksum while this row is active in the scaler. */
+      if (sum_out)
+         sum += s2x_sum_row(re, src_w / 2u);
+
 #ifdef SCALE2X_ME_CACHE
       uint32_t *o1w = (uint32_t *)r1;
       unsigned row_bytes = (2 * src_w + 1) * sizeof(uint16_t);
@@ -178,7 +217,6 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
 #else
       uint32_t *o1w = small ? row1 : (uint32_t *)r1;
 #endif
-      uint16_t e1_last = 0, e3_last = 0;
       /* 32-bit pair view of the three source rows: 4-byte aligned rows only
        * (a GBA frame's 240-pixel pitch always is). */
       int pairs = src_w >= 2 &&
@@ -188,37 +226,57 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
       const uint32_t *re32 = (const uint32_t *)re;
       const uint32_t *rh32 = (const uint32_t *)rh;
 
-      for (x = 0; x + 1 < src_w; x += 2)
+      if (src_w >= 4 && !(src_w & 1u) && pairs)
       {
-         unsigned xm = x ? x - 1 : 0;
-         unsigned xp1 = x + 2 < src_w ? x + 2 : x + 1;
-         if (pairs && rb32[x >> 1] == rh32[x >> 1])
+         /* Clamp the two edge pairs separately and carry D between pairs. */
+         uint16_t d = re[1];
+         s2x_sharp_px(rb, rh, o0, o1w, 0, 0, 1, re[0], re[0], d);
+         s2x_sharp_px(rb, rh, o0, o1w, 1, 0, 2, re[0], d, re[2]);
+
+         for (x = 2; x < src_w - 2; x += 2)
          {
-            /* Both pixels have B == H: EPX leaves a whole 2x2 each, and one
-             * 32-bit read of re gives both colours. */
             uint32_t ep = re32[x >> 1];
-            uint32_t a = ep & 0xFFFFu, b = ep >> 16;
-            uint32_t ea = a | (a << 16), eb = b | (b << 16);
-            o0[x]     = ea;
-            o1w[x]    = ea;
-            o0[x + 1] = eb;
-            o1w[x + 1] = eb;
-            e1_last = (uint16_t)b;
-            e3_last = (uint16_t)b;
-            continue;
+            uint16_t e1 = ep >> 16;
+            if (rb32[x >> 1] == rh32[x >> 1])
+               s2x_flat_pair(o0, o1w, x, ep);
+            else
+            {
+               uint16_t e0 = ep & 0xFFFFu, f1 = re[x + 2];
+               s2x_sharp_px(rb, rh, o0, o1w, x, x - 1, x + 1, d, e0, e1);
+               s2x_sharp_px(rb, rh, o0, o1w, x + 1, x, x + 2, e0, e1, f1);
+            }
+            d = e1;
          }
-         s2x_sharp_px(rb, rh, o0, o1w, x, xm, x + 1, re[xm], re[x],
-                      re[x + 1], &e1_last, &e3_last);
-         s2x_sharp_px(rb, rh, o0, o1w, x + 1, x, xp1, re[x], re[x + 1],
-                      re[xp1], &e1_last, &e3_last);
+
+         uint16_t e0 = re[x], e1 = re[x + 1];
+         s2x_sharp_px(rb, rh, o0, o1w, x, x - 1, x + 1, d, e0, e1);
+         s2x_sharp_px(rb, rh, o0, o1w, x + 1, x, x + 1, e0, e1, e1);
       }
-      if (src_w & 1u)
+      else
       {
-         x = src_w - 1;
-         s2x_sharp_px(rb, rh, o0, o1w, x, x ? x - 1 : 0, x, re[x ? x - 1 : 0],
-                      re[x], re[x], &e1_last, &e3_last);
+         for (x = 0; x + 1 < src_w; x += 2)
+         {
+            unsigned xm = x ? x - 1 : 0;
+            unsigned xp1 = x + 2 < src_w ? x + 2 : x + 1;
+            if (pairs && rb32[x >> 1] == rh32[x >> 1])
+            {
+               s2x_flat_pair(o0, o1w, x, re32[x >> 1]);
+               continue;
+            }
+            s2x_sharp_px(rb, rh, o0, o1w, x, xm, x + 1,
+                         re[xm], re[x], re[x + 1]);
+            s2x_sharp_px(rb, rh, o0, o1w, x + 1, x, xp1,
+                         re[x], re[x + 1], re[xp1]);
+         }
+         if (src_w & 1u)
+         {
+            unsigned xm = x ? x - 1 : 0;
+            s2x_sharp_px(rb, rh, o0, o1w, x, xm, x, re[xm], re[x], re[x]);
+         }
       }
-      r0[2 * src_w] = e1_last;
+      /* The duplicated right edge takes the last pixel's right halves. */
+      r0[2 * src_w] = (uint16_t)(o0[src_w - 1] >> 16);
+      uint16_t e3_last = (uint16_t)(o1w[src_w - 1] >> 16);
 #ifndef SCALE2X_ME_CACHE
       if (small)
          for (x = 0; x < src_w; x++)
@@ -261,6 +319,19 @@ SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
          s2x_flush_row((uint16_t *)dst + (2 * src_h) * dst_pitch_px, row_bytes);
 #endif
    }
+   if (sum_out)
+      *sum_out = sum;
+}
+
+SCALE2X_ATTR static inline void scale2x_sharp_rgb565(const uint16_t *src,
+                                                    unsigned src_w,
+                                                    unsigned src_h,
+                                                    unsigned src_pitch_px,
+                                                    uint16_t *dst,
+                                                    unsigned dst_pitch_px)
+{
+   scale2x_sharp_rgb565_ex(src, src_w, src_h, src_pitch_px,
+                          dst, dst_pitch_px, NULL);
 }
 
 #endif /* SCALE2X_H */

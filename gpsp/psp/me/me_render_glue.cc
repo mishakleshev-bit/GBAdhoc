@@ -52,6 +52,8 @@ static u16 *me_out;
  * the renderer actually uses (video.cc: obj_priority_list[5][160][128]). */
 static_assert(GBA_SCREEN_PITCH * (160 + 1) * sizeof(u16) <= ME_WORK_OUT_BYTES,
               "the renderer's frame does not fit ME_WORK_OUT_BYTES");
+static_assert(ME_SCALE2X_W == GBA_SCREEN_PITCH,
+              "the GE stage checksum covers the visible 1x row");
 static_assert(5 * 160 * 128 == ME_WORK_OBJ_BYTES && 1024 * 96 == ME_WORK_VRAM_BYTES,
               "ME_WORK_* no longer match the renderer's buffers");
 static_assert((ME_WORK_BYTES & 63u) == 0 && (ME_WORK_OBJ_OFF & 63u) == 0 &&
@@ -109,10 +111,11 @@ extern "C" void me_copy_span(void *dst, const void *src, unsigned int nbytes);
 static __attribute__((noinline)) void me_run_scale2x_sharp(const u16 *src,
                                                            unsigned src_pitch,
                                                            u16 *dst,
-                                                           unsigned dst_pitch)
+                                                           unsigned dst_pitch,
+                                                           uint32_t *sum_out)
 {
-   scale2x_sharp_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, src_pitch,
-                        dst, dst_pitch);
+   scale2x_sharp_rgb565_ex(src, ME_SCALE2X_W, ME_SCALE2X_H, src_pitch,
+                          dst, dst_pitch, sum_out);
 }
 
 /* A STATIC PLAIN BITMAP FRAME, DRAWN WITHOUT THE TEMPLATE RENDERER (Step 3.1):
@@ -148,7 +151,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
 {
    me_render_desc *d = (me_render_desc *)(mb->arg0 & ~0x40000000u);
    const me_capture_frame *cap;
-   unsigned int sum = 0;
+   uint32_t sum = 0;
    unsigned int work, fresh;
 
    /* A frame the host wants only at 2x: the 1x stage is not written (and may
@@ -178,14 +181,19 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    {
       const u16 *src = (const u16 *)(d->out & ~0x40000000u);
       u16 *dst = (u16 *)(d->scale2x_out & ~0x40000000u);
-      unsigned int y, w;
 
       mb->input_seq = seq;          /* host may resume emulation NOW */
       me_inv((unsigned int)src, (int)(d->out_pitch * ME_SCALE2X_H * 2u));
       switch (d->scale2x_en & ~ME_SCALE2X_FROM_OUT)
       {
       case ME_SCALE2X_SHARP:
-         me_run_scale2x_sharp(src, d->out_pitch, dst, d->scale2x_pitch);
+         me_run_scale2x_sharp(src, d->out_pitch, dst, d->scale2x_pitch, &sum);
+         break;
+      default:
+         /* Unknown kernels still report the source checksum. */
+         for (unsigned y = 0; y < ME_SCALE2X_H; y++)
+            sum += s2x_sum_row(src + (uintptr_t)y * d->out_pitch,
+                               GBA_SCREEN_PITCH / 2u);
          break;
       }
 #ifdef __mips__
@@ -193,13 +201,6 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
        * before done_seq publishes this render). */
       __asm__ volatile("sync" ::: "memory");
 #endif
-      for (y = 0; y < ME_SCALE2X_H; y++)
-      {
-         const unsigned int *p =
-            (const unsigned int *)(src + (uintptr_t)y * d->out_pitch);
-         for (w = 0; w < GBA_SCREEN_PITCH / 2u; w++)
-            sum += p[w];
-      }
       mb->mfb_why = 0;
       return sum;
    }
@@ -412,7 +413,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
       switch (d->scale2x_en & ~ME_SCALE2X_FROM_OUT)
       {
       case ME_SCALE2X_SHARP:
-         me_run_scale2x_sharp(me_out, GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
+         me_run_scale2x_sharp(me_out, GBA_SCREEN_PITCH, dst, d->scale2x_pitch, NULL);
          break;
       }
 #ifdef __mips__

@@ -19,6 +19,7 @@
 #define GE_PPU_ATTR static GE_PPU_SECTION
 #define GE_PPU_EXPORT __attribute__((optimize("Oz"))) GE_PPU_SECTION
 #define GE_PPU_COMPACT __attribute__((optimize("Oz"))) GE_PPU_ATTR
+#define GE_PPU_HOT __attribute__((section(".text.fe_cold2.geppu"), optimize("O2"), noinline))
 #else
 #define GE_PPU_ATTR static inline
 #define GE_PPU_COMPACT static inline
