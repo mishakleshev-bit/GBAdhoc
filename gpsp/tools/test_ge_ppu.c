@@ -433,6 +433,62 @@ static void test_scratch(void)
          "an 8x8 sprite fit in 4 rows");
 }
 
+/* The hoisted regular decode must be bit-identical to ge_ppu_obj_index(),
+ * over random sprites: every shape/size, 4/8 bpp, both mappings, both flips,
+ * palette banks, offscreen and wrapped positions. */
+static void test_fast_decode_matches(void)
+{
+   static uint8_t vram[1024 * 96];
+   static uint8_t scratch[256 * 256];
+   unsigned s = 12345, i;
+   int n, y, x;
+
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   for (i = 0; i < sizeof(vram); i++)
+   {
+      s = s * 1664525u + 1013904223u;
+      vram[i] = (uint8_t)(s >> 24);
+   }
+   for (n = 0; n < 64; n++)
+   {
+      ge_ppu_obj *o;
+      int x0, y0, x1, y1;
+      s = s * 1664525u + 1013904223u;
+      oam[0] = (uint16_t)(((s >> 16) & 0xFF) | ((n % 3) << 14)); /* y, shape */
+      oam[1] = (uint16_t)(20 | (((n / 3) % 4) << 14) |
+                         (((n >> 2) & 3) << 12));       /* x, size, flips */
+      oam[2] = (uint16_t)((512 + (n * 7) % 512) |
+                         ((n & 0xF) << 12) | ((n & 1) << 13));
+      ioregs[0][GE_REG_DISPCNT] =
+         (uint16_t)((ioregs[0][GE_REG_DISPCNT] & ~0x0040u) |
+                    (((n >> 1) & 1) << 6));
+      for (y = 0; y < GE_PPU_LINES; y++)
+         ioregs[y][GE_REG_DISPCNT] =
+            (uint16_t)((ioregs[y][GE_REG_DISPCNT] & ~0x0040u) |
+                       (((n >> 1) & 1) << 6));
+      CHECK(check(0, 0) == 0, "random decode frame refused");
+      if (plan.nobj != 1)
+         continue;                     /* random y can put it offscreen */
+      CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 256,
+                               NULL) == 0, "random sprite did not fit");
+      o = &plan.obj[0];
+      if (!ge_ppu_obj_rect(o, &x0, &y0, &x1, &y1))
+         continue;
+      for (y = y0; y < y1; y++)
+         for (x = x0; x < x1; x++)
+         {
+            int ux, uy;
+            uint8_t want;
+            ge_ppu_obj_src(o, x, y, &ux, &uy);
+            want = (uint8_t)ge_ppu_obj_index(vram, o, ux, uy, plan.obj_1d);
+            CHECK(scratch[(o->tex_y + y - y0) * 256 + o->tex_x + x - x0] == want,
+                  "fast decode differs from ge_ppu_obj_index");
+         }
+   }
+}
+
 int main(void)
 {
    test_clean();
@@ -444,6 +500,7 @@ int main(void)
    test_obj_dispcnt();
    test_decode();
    test_affine_decode();
+   test_fast_decode_matches();
    test_scratch();
    if (fails)
    {

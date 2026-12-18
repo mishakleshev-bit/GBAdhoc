@@ -1650,3 +1650,75 @@ OAM-лог, overflow, WIN/blank/BG2/mode/mosaic/BLDCNT/affine, ST-OBJ,
 | `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`; `pin ro` `--move` 0x08ade000 → 0x08ade184 (+388 B, gap 0), `netpacket_iface` 0x0fc8 → 0x1188 через `write`; аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 048 348 B (было 11 081 116; −32 768 = scratch 32 → 64 KiB) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.4d — GE PPU без CPU-накладных: инкрементальный CLUT, одно-проходные OBJ, быстрый декод
+
+Замер PSP Street (DRIV3R, 222 МГц): `ge_why = 0x0` на 100 % кадров езды
+(ME в sharp bilinear = 0 мкс, в scale2x sharp ~10.3 мс, `me_wait` ~0.1 мс),
+но `core_us` вырос с 12.2 до 19–20.5 мс: подготовка в
+`vid_ge_ppu_render_mode4()` тратила ~7–8 мс на пересчёт 256 цветов CLUT и
+двойной проход OBJ на каждой полосе палитры, попиксельный декод обычных
+спрайтов и лишний writeback VRAM в `me_rend_fill_desc()`.
+
+### Инкрементальный CLUT (video_psp.c)
+
+- 16-битная палитра больше не пересобирается в ABGR на каждой полосе:
+  один раз конвертируются `bg_abgr[256]` (индекс 0 — alpha 0, остальные
+  0xFF), `bg0_abgr` (backdrop, alpha 0xFF) и, при спрайтах,
+  `obj_abgr[256]`.
+- `ge_ppu_apply_abgr()` проходит только записи лога `log[k .. k0[b]]`:
+  `idx < 256` правит `bg_abgr[idx]` (и `bg0_abgr` при `idx == 0`),
+  `idx >= 256` при наличии спрайтов правит `obj_abgr[idx - 256]`;
+  возвращает число изменённых BG-записей.
+- `ge_ppu_clut_upload(abgr)` берёт 1 KiB из display list
+  (`sceGuGetMemory(1024 + 16)`), выравнивает на 16 B, копирует, пишет
+  D-cache и грузит в GE.
+
+### Быстрый проход слоёв при `!obj_pal_varies`
+
+- Backdrop: один прямоугольник 0..240 x 0..160, когда `pal0_moves == 0`
+  (новое поле плана); иначе полосами ДО спрайтов (backdrop под ними),
+  после чего `bg_abgr`/`bg0_abgr` восстанавливаются.
+- Задние спрайты: один `ge_ppu_obj_pass(0, 0, 160, obj_abgr, ...)`.
+- Битмап: текстура выставляется один раз, затем по полосам —
+  инкрементальное обновление, `ge_ppu_room`, upload и квад; полосы без
+  BG-изменений сливаются с соседней.
+- Передние спрайты: один `ge_ppu_obj_pass(1, 0, 160, obj_abgr, ...)`.
+- При `obj_pal_varies` сохранён по-полосный порядок (backdrop → задние
+  OBJ → битмап → передние OBJ), но тоже на инкрементальных CLUT.
+- Порог `ge_ppu_room()` поднят с 6000 до 7200 слов (из 8192): запас на
+  завершение списка и финальный present/CopyImage.
+
+### Быстрый декод обычных спрайтов (ge_ppu.h)
+
+`ge_ppu_decode_objs()` для `!o->affine` больше не зовёт
+`ge_ppu_obj_index()` на каждый пиксель: `base_off`, `tile_bsize` и
+`row_pitch` считаются раз на спрайт, байтовое смещение тайл-строки — раз
+на строку (с vflip), дальше пиксели идут прямым обходом байтов VRAM
+(4 bpp с `bank * 16`, hflip и маской `0x7FFF`). `test_ge_ppu.c` сверяет
+результат с `ge_ppu_obj_index()` на 64 случайных спрайтах (все формы,
+размеры, 4/8 bpp, 1D/2D, флипы, банки, в т.ч. за экраном).
+
+### merend.d
+
+- `me_rend_fill_desc(out, ge_from_out)`: при `ge_from_out == 1` не пишет
+  назад живые VRAM/OAM/палитру, лог и capture — ME в
+  `ME_SCALE2X_FROM_OUT` читает только `d->out` (уже в RAM после копии GE)
+  и сам `d`.
+- Время `vid_ge_ppu_render_mode4()` меряется `sceKernelGetSystemTimeLow()`
+  и при успехе прибавляется в `perf_gu_add()`, поэтому `gu_us` в
+  `perf_log.csv` показывает и работу GE PPU.
+
+ME PRX не менялся.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_ge_ppu`), `ctl_map`, `sleep_power`, `ff`, `fe_readme`, `ci_greps R6` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `6f9cd95412dc90610394be16f92cddc2dea9e3c37f47fe5a3ce9c1036196e83f` |
+| `gbadhoc_me.prx` | 142 274 B, SHA256 `14b4a224e60526468338966c6c4f0ec6fe3dd70f184d6043514cfcb2057df2ac` (не менялся) |
+| `gpsp_adhoc.elf` | md5 `de26a481791a3d3b3d4df9ec892ebf90` |
+| `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`; `pin ro --move` 0x08ade184 → 0x08ade384 (+512 B, gap 0), `pace_frame` 0x074c→0x07a8 и `netpacket_iface` 0x1188→0x1388 через `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 048 348 B (не менялся) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

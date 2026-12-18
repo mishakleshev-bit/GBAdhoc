@@ -139,6 +139,7 @@ typedef struct ge_ppu_plan
    int          obj_1d;     /* DISPCNT & 0x40                          */
    int          obj_on;     /* DISPCNT & 0x1000                        */
    int          obj_pal_varies; /* OBJ half of the palette changes mid-frame */
+   int          pal0_moves;  /* the backdrop colour changes mid-frame    */
    int          st_obj;     /* some semi-transparent OBJ               */
    int          nobj;
    ge_ppu_obj   obj[128];
@@ -412,14 +413,40 @@ static inline int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
          }
       }
       else
+      {
+         /* The regular sprite, hoisted: the tile row's byte offset once per
+          * row, then a byte walk per pixel (bit-identical to
+          * ge_ppu_obj_index() above, which the test cross-checks). */
+         uint32_t base_off = (uint32_t)o->tile * 32u;
+         uint32_t tile_bsize = o->bpp == 8 ? 64u : 32u;
+         uint32_t pitch = p->obj_1d ? (uint32_t)(o->w >> 3) * tile_bsize
+                                   : 1024u;
          for (ty = 0; ty < o->vis_h; ty++)
+         {
+            int sy = y0 + ty;
+            int uy = (o->flip & 2) ? o->h - 1 - (sy - o->y) : sy - o->y;
+            uint32_t row_off = base_off + (uint32_t)(uy >> 3) * pitch +
+                               (uint32_t)(uy & 7) * (o->bpp == 8 ? 8u : 4u);
+            uint8_t *drow = scratch + (size_t)(y + ty) * sw + x;
             for (tx = 0; tx < o->vis_w; tx++)
             {
-               int ux, uy;
-               ge_ppu_obj_src(o, x0 + tx, y0 + ty, &ux, &uy);
-               scratch[(y + ty) * sw + x + tx] =
-                  (uint8_t)ge_ppu_obj_index(vram, o, ux, uy, p->obj_1d);
+               int sx = x0 + tx;
+               int ux = (o->flip & 1) ? o->w - 1 - (sx - o->x) : sx - o->x;
+               uint32_t off = row_off + (uint32_t)(ux >> 3) * tile_bsize +
+                              (uint32_t)((ux & 7) >> (o->bpp == 8 ? 0 : 1));
+               uint8_t byte = vram[0x10000u + (off & 0x7FFFu)];
+               uint32_t idx;
+               if (o->bpp == 8)
+                  idx = byte;
+               else
+               {
+                  idx = (uint32_t)(byte >> (((ux & 1) ? 1 : 0) * 4)) & 0xFu;
+                  idx = idx ? (uint32_t)o->bank * 16u + idx : 0u;
+               }
+               drow[tx] = (uint8_t)idx;
             }
+         }
+      }
       x += o->vis_w;
       if (o->vis_h > rh)
          rh = o->vis_h;
@@ -499,12 +526,16 @@ static inline uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
    plan->obj_on = (d0 & 0x1000u) != 0;
    plan->st_obj = 0;
    plan->obj_pal_varies = 0;
+   plan->pal0_moves = 0;
    for (k = 0; k < in->log_n; k++)
       if (ge_ppu_log_region(&in->log[k]) == GE_LOG_PAL &&
           ge_ppu_log_line(&in->log[k]) < GE_PPU_LINES)
       {
          if (ge_ppu_log_index(&in->log[k]) >= 256)
             plan->obj_pal_varies = 1;
+         if (ge_ppu_log_index(&in->log[k]) == 0 &&
+             ge_ppu_log_line(&in->log[k]) > 0)
+            plan->pal0_moves = 1;
       }
    ge_ppu_pal_plan(in->log, in->log_n, in->palette, &plan->bands,
                    plan->pal0);

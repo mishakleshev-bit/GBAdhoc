@@ -87,11 +87,13 @@ static void me_rend_teardown(const char *why)
    g_me_rend = 0;
    g_mer_pending = g_mer_ready = g_mer_last_presented = -1;   /* as the real one */
 }
-static void me_rend_fill_desc(int out)
+static void me_rend_fill_desc(int out, int ge_from_out)
 {
+   (void)ge_from_out;
    assert(me_host_idle());
    assert(out != g_mer_ready);
 }
+static void perf_gu_add(unsigned us) { (void)us; }
 static int me_host_post_render(unsigned desc)
 {
    (void)desc;

@@ -3005,21 +3005,17 @@ static unsigned ge_ppu_abgr(uint16_t c, unsigned alpha, unsigned mode,
    return ((alpha & 0xFFu) << 24) | (b << 16) | (g << 8) | r;
 }
 
-/* Upload pal[base .. base+255] as the GE's 256-entry CLUT.  The CLUT data
- * lives in the display list itself (sceGuGetMemory): a static buffer would be
- * reused while the GE is still reading it from a queued list.  Index 0 is
- * transparent (the GBA's index 0 is the backdrop / nothing). */
-static void ge_ppu_clut(const uint16_t *pal, int base, unsigned mode,
-                        const uint16_t *lut)
+/* Upload a 256-entry ABGR8888 CLUT.  The data lives in the display list
+ * itself (sceGuGetMemory): a static buffer would be reused while the GE is
+ * still reading it from a queued list. */
+static void ge_ppu_clut_upload(const uint32_t abgr[256])
 {
    void *raw = sceGuGetMemory(256 * sizeof(uint32_t) + 16u);
    uint32_t *clut;
-   int i;
    if (!raw)
       return;
    clut = (uint32_t *)(((uintptr_t)raw + 15u) & ~(uintptr_t)15u);
-   for (i = 0; i < 256; i++)
-      clut[i] = ge_ppu_abgr(pal[base + i], i ? 0xFFu : 0u, mode, lut);
+   memcpy(clut, abgr, 256 * sizeof(uint32_t));
    sceKernelDcacheWritebackRange(clut, 256 * sizeof(uint32_t));
    sceGuClutMode(GU_PSM_8888, 0, 0xFF, 0);
    sceGuClutLoad(256 / 8, clut);
@@ -3054,11 +3050,11 @@ static void ge_ppu_target_end(void)
 
 /* Room in the list for `words` more commands: at the cap, finish and sync
  * this list and open the next one (GU state persists; only the target and
- * scissor have to be re-issued).  The modest cap leaves the final present
- * and the GU's own list overhead room. */
+ * scissor have to be re-issued).  gu_list holds 8192 words; the cap leaves
+ * ~1000 for the list's own overhead and the final present / CopyImage. */
 static void ge_ppu_room(int words)
 {
-   if (g_ge_words + words <= 6000)
+   if (g_ge_words + words <= 7200)
    {
       g_ge_words += words;
       return;
@@ -3070,10 +3066,15 @@ static void ge_ppu_room(int words)
    g_ge_words = 128;
 }
 
-/* An untextured rectangle in ABGR8888. */
+/* An untextured rectangle in ABGR8888.  Leaves texture and the alpha test
+ * off so the fill can never sample whatever was bound last. */
 static void ge_ppu_fill(int x0, int y0, int x1, int y1, unsigned col)
 {
-   cvtx_t *v = (cvtx_t *)sceGuGetMemory(2 * sizeof(cvtx_t));
+   cvtx_t *v;
+   sceGuDisable(GU_TEXTURE_2D);
+   sceGuDisable(GU_ALPHA_TEST);
+   sceGuDisable(GU_BLEND);
+   v = (cvtx_t *)sceGuGetMemory(2 * sizeof(cvtx_t));
    v[0].color = v[1].color = col;
    v[0].x = (short)x0; v[0].y = (short)y0; v[0].z = 0;
    v[1].x = (short)x1; v[1].y = (short)y1; v[1].z = 0;
@@ -3093,27 +3094,42 @@ static void ge_ppu_tex8(const void *tex, int tbw, int th)
    sceGuEnable(GU_ALPHA_TEST);
 }
 
-/* Redo the palette entries [from, to) of the log on `pal` (the ME's ml_store
- * rule: a palette entry takes effect from its line on). */
-static void ge_ppu_apply(const ge_ppu_log_entry *log, uint32_t from,
-                         uint32_t to, uint16_t pal[512])
+/* Redo the palette entries [from, to) of the log on the ABGR CLUTs (the ME's
+ * ml_store rule: an entry takes effect from its line on).  Only the entries
+ * the log really wrote are converted again.  Returns the number of BG-half
+ * entries that changed, so a band with none can be merged into the previous
+ * one. */
+static int ge_ppu_apply_abgr(const ge_ppu_log_entry *log, uint32_t from,
+                             uint32_t to, uint32_t bg[256], uint32_t obj[256],
+                             uint32_t *bg0, int has_obj, unsigned mode,
+                             const uint16_t *lut)
 {
    uint32_t k;
+   int nbg = 0;
    for (k = from; k < to; k++)
       if (ge_ppu_log_region(&log[k]) == GE_LOG_PAL)
       {
          uint32_t idx = ge_ppu_log_index(&log[k]);
-         if (idx < 512)
-            pal[idx] = (uint16_t)log[k].new_v;
+         uint16_t v = (uint16_t)log[k].new_v;
+         if (idx < 256)
+         {
+            bg[idx] = ge_ppu_abgr(v, idx ? 0xFFu : 0u, mode, lut);
+            if (idx == 0)
+               *bg0 = ge_ppu_abgr(v, 0xFFu, mode, lut);
+            nbg++;
+         }
+         else if (idx < 512 && has_obj)
+            obj[idx - 256] = ge_ppu_abgr(v, idx > 256 ? 0xFFu : 0u, mode, lut);
       }
+   return nbg;
 }
 
 /* Draw the sprites of one side of BG2 that reach the band [y0, y1):
  * `front` = priority <= BG2's (after the bitmap), else > (before it).
  * Higher-priority-number sprites (further back) first; inside one priority
  * OAM 127 -> 0, so OAM 0 ends up on top, as on the GBA. */
-static void ge_ppu_obj_pass(int front, int y0, int y1, const uint16_t *pal,
-                            unsigned color_mode, const uint16_t *color_lut,
+static void ge_ppu_obj_pass(int front, int y0, int y1,
+                            const uint32_t obj_abgr[256],
                             unsigned eva_col, unsigned evb_col)
 {
    ge_ppu_plan *p = &g_ge_ppu_plan;
@@ -3133,7 +3149,7 @@ static void ge_ppu_obj_pass(int front, int y0, int y1, const uint16_t *pal,
    if (!any)
       return;
    ge_ppu_room(320);
-   ge_ppu_clut(pal, 256, color_mode, color_lut);
+   ge_ppu_clut_upload(obj_abgr);
    ge_ppu_tex8(g_ge_ppu_scratch, GE_PPU_SCR_W, GE_PPU_SCR_H);
    sceGuTexFlush();
    for (pr = pmax; pr >= pmin; pr--)
@@ -3184,7 +3200,7 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    const ge_ppu_log_entry *log = (const ge_ppu_log_entry *)logp;
    ge_ppu_plan *plan = &g_ge_ppu_plan;
    ge_ppu_input in;
-   uint16_t pal[512];
+   uint32_t bg_abgr[256], obj_abgr[256], bg0_abgr;
    uint32_t k;
    unsigned mask, eva, evb, eva_col, evb_col;
    int b, page, used_h = 0;
@@ -3261,39 +3277,103 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    g_ge_words = 128;
    ge_ppu_target_begin();
 
-   pal[0] = 0;                   /* silence "may be used uninitialised" */
-   for (b = 0; b < 512; b++)
-      pal[b] = plan->pal0[b];
-   k = plan->bands.k0[0];
-   for (b = 0; b < plan->bands.n; b++)
+   /* The CLUTs: convert once, then patch only the entries the log writes. */
+   for (b = 0; b < 256; b++)
+      bg_abgr[b] = ge_ppu_abgr(plan->pal0[b], b ? 0xFFu : 0u,
+                              color_mode, color_lut);
+   bg0_abgr = ge_ppu_abgr(plan->pal0[0], 0xFFu, color_mode, color_lut);
+   if (plan->nobj)
+      for (b = 0; b < 256; b++)
+         obj_abgr[b] = ge_ppu_abgr(plan->pal0[256 + b], b ? 0xFFu : 0u,
+                                  color_mode, color_lut);
+
+   if (!plan->obj_pal_varies)
    {
-      int y0 = plan->bands.y0[b];
-      int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1]
-                                       : GE_PPU_LINES;
-      if (b)
+      /* FAST LAYERS: the OBJ palette is constant over the frame, so the
+       * sprites are one whole-screen pass each side of BG2 and only the BG
+       * bitmap needs a per-band CLUT. */
+      if (!plan->pal0_moves)
+         ge_ppu_fill(0, 0, 240, 160, bg0_abgr);
+      else
       {
-         ge_ppu_apply(log, k, plan->bands.k0[b], pal);
-         k = plan->bands.k0[b];
+         /* The backdrop moves: draw it band by band BEFORE the sprites (it
+          * is under them), then put the line-0 palette back for the bitmap
+          * pass. */
+         uint32_t kk = plan->bands.k0[0];
+         uint32_t bg_save[256];
+         uint32_t bg0_save = bg0_abgr;
+         memcpy(bg_save, bg_abgr, sizeof(bg_save));
+         for (b = 0; b < plan->bands.n; b++)
+         {
+            int yy0 = plan->bands.y0[b];
+            int yy1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1]
+                                             : GE_PPU_LINES;
+            if (b)
+            {
+               ge_ppu_apply_abgr(log, kk, plan->bands.k0[b], bg_abgr,
+                                 obj_abgr, &bg0_abgr, plan->nobj,
+                                 color_mode, color_lut);
+               kk = plan->bands.k0[b];
+            }
+            ge_ppu_room(16);
+            ge_ppu_fill(0, yy0, 240, yy1, bg0_abgr);
+         }
+         memcpy(bg_abgr, bg_save, sizeof(bg_abgr));
+         bg0_abgr = bg0_save;
       }
-      /* 1. Backdrop of this band. */
-      ge_ppu_room(16);
-      sceGuDisable(GU_TEXTURE_2D);
-      sceGuDisable(GU_ALPHA_TEST);
-      sceGuDisable(GU_BLEND);
-      ge_ppu_fill(0, y0, 240, y1,
-                  ge_ppu_abgr(pal[0], 0xFFu, color_mode, color_lut));
-      /* 2. Sprites behind BG2. */
-      ge_ppu_obj_pass(0, y0, y1, pal, color_mode, color_lut,
-                      eva_col, evb_col);
-      /* 3. The bitmap itself: index 0 keeps the backdrop / back sprite. */
-      ge_ppu_room(300);
-      ge_ppu_clut(pal, 0, color_mode, color_lut);
+      ge_ppu_obj_pass(0, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
       ge_ppu_tex8(vram + page, 240, 256);
       sceGuTexFlush();
-      sharp_quad(0, y0, 240, y1, 0, y0, 240, y1);
-      /* 4. Sprites in front of BG2. */
-      ge_ppu_obj_pass(1, y0, y1, pal, color_mode, color_lut,
-                      eva_col, evb_col);
+      k = plan->bands.k0[0];
+      ge_ppu_room(300);
+      ge_ppu_clut_upload(bg_abgr);
+      {
+         int start = 0;
+         for (b = 1; b < plan->bands.n; b++)
+         {
+            int changed = ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr,
+                                           obj_abgr, &bg0_abgr, plan->nobj,
+                                           color_mode, color_lut);
+            k = plan->bands.k0[b];
+            if (!changed)
+               continue;         /* same BG palette: merge with the next */
+            ge_ppu_room(600);    /* the old band's quad + the new CLUT */
+            sharp_quad(0, start, 240, plan->bands.y0[b],
+                       0, start, 240, plan->bands.y0[b]);
+            start = plan->bands.y0[b];
+            ge_ppu_clut_upload(bg_abgr);
+         }
+         ge_ppu_room(300);
+         sharp_quad(0, start, 240, GE_PPU_LINES, 0, start, 240, GE_PPU_LINES);
+      }
+      ge_ppu_obj_pass(1, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
+   }
+   else
+   {
+      /* PER-BAND LAYERS: the OBJ palette moves too, so each band draws its
+       * own backdrop, sprites and bitmap with that band's palettes. */
+      k = plan->bands.k0[0];
+      for (b = 0; b < plan->bands.n; b++)
+      {
+         int y0 = plan->bands.y0[b];
+         int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1]
+                                          : GE_PPU_LINES;
+         if (b)
+         {
+            ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr, obj_abgr,
+                              &bg0_abgr, plan->nobj, color_mode, color_lut);
+            k = plan->bands.k0[b];
+         }
+         ge_ppu_room(16);
+         ge_ppu_fill(0, y0, 240, y1, bg0_abgr);
+         ge_ppu_obj_pass(0, y0, y1, obj_abgr, eva_col, evb_col);
+         ge_ppu_room(300);
+         ge_ppu_clut_upload(bg_abgr);
+         ge_ppu_tex8(vram + page, 240, 256);
+         sceGuTexFlush();
+         sharp_quad(0, y0, 240, y1, 0, y0, 240, y1);
+         ge_ppu_obj_pass(1, y0, y1, obj_abgr, eva_col, evb_col);
+      }
    }
 
    /* Bands and sprites are in the target; now either hand the 1x picture to
