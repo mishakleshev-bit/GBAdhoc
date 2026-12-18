@@ -3006,6 +3006,11 @@ static int        g_ge_ppu_tried;
 static ge_ppu_plan g_ge_ppu_plan;
 static uint8_t    g_ge_ppu_scratch[GE_PPU_SCR_W * GE_PPU_SCR_H]
    __attribute__((aligned(64)));
+/* Modes 3/5 (Step 4.1): the GBA's 15-bit bitmap page, converted to the GE's
+ * GU_PSM_5650 at the target's 256 stride.  One static buffer of the largest
+ * bitmap (Mode 3, 240x160); Mode 5 uses the first 128 rows. */
+static uint16_t   g_ge_ppu_bm16[GE_PPU_TEX_W * GE_PPU_TEX_H]
+   __attribute__((aligned(64)));
 static int        g_ge_words;    /* conservative words in the open list    */
 /* Step 3.4e: the last accepted frame's split, and the list restarts of the
  * frame being drawn (perf_log.csv reads them through vid_ge_ppu_get_prof). */
@@ -3201,19 +3206,19 @@ GE_PPU_COMPACT int ge_ppu_apply_abgr(const ge_ppu_log_entry *log, uint32_t from,
    return nbg;
 }
 
-/* Draw the sprites of one side of BG2 that reach the band [y0, y1):
- * `front` = priority <= BG2's (after the bitmap), else > (before it).
+/* Draw the sprites of priorities [pmin, pmax] that reach the band [y0, y1).
  * Higher-priority-number sprites (further back) first; inside one priority
- * OAM 127 -> 0, so OAM 0 ends up on top, as on the GBA. */
-GE_PPU_COMPACT void ge_ppu_obj_pass(int front, int y0, int y1,
+ * OAM 127 -> 0, so OAM 0 ends up on top, as on the GBA.  The scissor is the
+ * band, so a sprite crossing bands is drawn once per band and a
+ * semi-transparent one is never blended twice. */
+GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, int y0, int y1,
                             const uint32_t obj_abgr[256],
                             unsigned eva_col, unsigned evb_col)
 {
    ge_ppu_plan *p = &g_ge_ppu_plan;
-   int pmin = front ? 0 : p->bg2_prio + 1;
-   int pmax = front ? p->bg2_prio : 3;
    int started = 0, i, pr;
 
+   sceGuScissor(0, y0, 240, y1 - y0);
    for (pr = pmax; pr >= pmin; pr--)
       for (i = p->nobj - 1; i >= 0; i--)
       {
@@ -3263,7 +3268,7 @@ GE_PPU_COMPACT void ge_ppu_obj_pass(int front, int y0, int y1,
             sceGuDrawArray(GU_TRIANGLE_STRIP,
                            GU_TEXTURE_16BIT | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
                            4, 0, verts);
-            sceGuScissor(0, 0, 240, 160);
+            sceGuScissor(0, y0, 240, y1 - y0);
          }
          else
             sharp_quad(o->tex_x, o->tex_y + (sy0 - oy0),
@@ -3272,11 +3277,142 @@ GE_PPU_COMPACT void ge_ppu_obj_pass(int front, int y0, int y1,
       }
    if (started)
       sceGuDisable(GU_BLEND);
+   sceGuScissor(0, 0, 240, 160);
+}
+
+/* Mode 4: the sprites on one side of BG2's priority: `front` = priority <=
+ * BG2's (after the bitmap), else > (before it). */
+GE_PPU_COMPACT void ge_ppu_obj_pass(int front, int y0, int y1,
+                            const uint32_t obj_abgr[256],
+                            unsigned eva_col, unsigned evb_col)
+{
+   ge_ppu_plan *p = &g_ge_ppu_plan;
+   int pmin = front ? 0 : p->bg2_prio + 1;
+   int pmax = front ? p->bg2_prio : 3;
+   ge_ppu_obj_range(pmin, pmax, y0, y1, obj_abgr, eva_col, evb_col);
 }
 
 GE_PPU_COMPACT void ge_ppu_bg_quad(int y0, int y1)
 {
    sharp_quad(0, y0, 240, y1, 0, y0, 240, y1);
+}
+
+/* The backdrop over the frame, band by band when palette entry 0 moves: its
+ * writes are replayed without touching the layers' CLUTs. */
+GE_PPU_COMPACT void ge_ppu_backdrop_bands(const ge_ppu_plan *p,
+                                  const ge_ppu_log_entry *log,
+                                  unsigned color_mode, const uint16_t *color_lut,
+                                  uint32_t bg0_abgr)
+{
+   int b;
+   if (!p->pal0_moves)
+   {
+      ge_ppu_fill(0, 0, 240, 160, bg0_abgr);
+      return;
+   }
+   {
+      uint32_t kk = p->bands.k0[0];
+      for (b = 0; b < p->bands.n; b++)
+      {
+         int y0 = p->bands.y0[b];
+         int y1 = (b + 1 < p->bands.n) ? p->bands.y0[b + 1] : GE_PPU_LINES;
+         for (; kk < p->bands.k0[b]; kk++)
+            if (ge_ppu_log_region(&log[kk]) == GE_LOG_PAL &&
+                ge_ppu_log_index(&log[kk]) == 0)
+               bg0_abgr = ge_ppu_abgr((uint16_t)log[kk].new_v, 0xFFu,
+                                     color_mode, color_lut);
+         ge_ppu_room(16);
+         ge_ppu_fill(0, y0, 240, y1, bg0_abgr);
+      }
+   }
+}
+
+/* Modes 3/5 (Step 4.1): the GBA's 15-bit bitmap page as the GE's 5650 at the
+ * target stride.  The GBA stores BGR555 little-endian; w is even for both
+ * modes, so the native path converts two pixels a word. */
+GE_PPU_COMPACT void ge_ppu_bm_convert(const uint8_t *vram, unsigned page,
+                              int w, int h, unsigned color_mode,
+                              const uint16_t *color_lut)
+{
+   int y, x;
+   for (y = 0; y < h; y++)
+   {
+      const uint16_t *s = (const uint16_t *)(vram + page + (unsigned)y * (unsigned)w * 2u);
+      uint16_t *d = g_ge_ppu_bm16 + (unsigned)y * GE_PPU_TEX_W;
+      if (color_mode == 0)
+         for (x = 0; x < w; x += 2)
+         {
+            uint32_t p = (uint32_t)s[x] | ((uint32_t)s[x + 1] << 16);
+            uint32_t o = ge_ppu_bm565_pair(p);
+            d[x] = (uint16_t)o;
+            d[x + 1] = (uint16_t)(o >> 16);
+         }
+      else
+         for (x = 0; x < w; x++)
+            d[x] = ge_ppu_bm565(s[x], color_mode, color_lut);
+   }
+}
+
+/* The Mode 3/5 bitmap quad, rows [y0, y1), from the converted buffer. */
+GE_PPU_COMPACT void ge_ppu_bm_quad(int w, int h, int y0, int y1)
+{
+   if (y0 >= h)
+      return;
+   if (y1 > h)
+      y1 = h;
+   sceGuEnable(GU_TEXTURE_2D);
+   sceGuTexMode(GU_PSM_5650, 0, 0, GU_FALSE);
+   sceGuTexImage(0, GE_PPU_TEX_W, GE_PPU_TEX_H, GE_PPU_TEX_W, g_ge_ppu_bm16);
+   sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+   sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
+   sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+   sceGuDisable(GU_ALPHA_TEST);
+   sceGuTexFlush();
+   sharp_quad(0, y0, w, y1, 0, y0, w, y1);
+}
+
+/* Modes 3/5 (Step 4.1): backdrop, sprites and the direct-colour bitmap, in
+ * bands when the OBJ palette moves mid-frame.  The bitmap itself never needs
+ * a CLUT, so a palette band only re-draws the backdrop and the sprites. */
+GE_PPU_COMPACT void ge_ppu_bitmap_modes(const ge_ppu_plan *plan,
+                               const ge_ppu_log_entry *log,
+                               unsigned color_mode, const uint16_t *color_lut,
+                               uint32_t bg_abgr[256], uint32_t obj_abgr[256],
+                               uint32_t *bg0_abgr, unsigned eva_col,
+                               unsigned evb_col)
+{
+   int bw = plan->mode == 3u ? 240 : 160;
+   int bh = plan->mode == 3u ? 160 : 128;
+   int b;
+   uint32_t k;
+
+   if (!plan->obj_pal_varies)
+   {
+      ge_ppu_backdrop_bands(plan, log, color_mode, color_lut, *bg0_abgr);
+      ge_ppu_obj_pass(0, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
+      ge_ppu_room(40);
+      ge_ppu_bm_quad(bw, bh, 0, GE_PPU_LINES);
+      ge_ppu_obj_pass(1, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
+      return;
+   }
+   k = plan->bands.k0[0];
+   for (b = 0; b < plan->bands.n; b++)
+   {
+      int y0 = plan->bands.y0[b];
+      int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1] : GE_PPU_LINES;
+      if (b)
+      {
+         ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr, obj_abgr,
+                           bg0_abgr, plan->nobj, color_mode, color_lut);
+         k = plan->bands.k0[b];
+      }
+      ge_ppu_room(16);
+      ge_ppu_fill(0, y0, 240, y1, *bg0_abgr);
+      ge_ppu_obj_pass(0, y0, y1, obj_abgr, eva_col, evb_col);
+      ge_ppu_room(40);
+      ge_ppu_bm_quad(bw, bh, y0, y1);
+      ge_ppu_obj_pass(1, y0, y1, obj_abgr, eva_col, evb_col);
+   }
 }
 
 /* THE ENTRY: draw a Mode 4 frame with the GE when ge_ppu.h's plan says it can.
@@ -3317,12 +3453,14 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    in.oam         = oam;
 
    t0 = (unsigned)sceKernelGetSystemTimeLow();
-   mask = ge_ppu_check_mode4(&in, plan);
+   mask = ge_ppu_check(&in, plan);
    t1 = (unsigned)sceKernelGetSystemTimeLow();
    g_ge_ppu_prof.bldc = plan->bldc;
    /* GE texture addresses must be 16-byte aligned. The tile loads also
-    * rely on alignment, so check before decoding anything. */
-   if (!mask && ((uintptr_t)(vram + page) & 15u))
+    * rely on alignment, so check before decoding anything.  Only the
+    * Mode 4 bitmap is sampled straight from GBA VRAM; Modes 3/5 sample the
+    * converted buffer, which is aligned by construction. */
+   if (!mask && plan->mode == 4u && ((uintptr_t)(vram + page) & 15u))
       mask = GE_WHY_LOG;
    if (!mask &&
        ge_ppu_decode_objs(plan, vram, g_ge_ppu_scratch,
@@ -3367,8 +3505,21 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    evb_col = ((evb * 255u + 8u) / 16u) * 0x010101u;
 
    /* The bitmap page the frame draws from, coherent for the GE (the CPU
-    * wrote it through its D-cache); the decoded sprite scratch too. */
-   sceKernelDcacheWritebackRange((void *)(vram + page), 0x9600);
+    * wrote it through its D-cache); the decoded sprite scratch too.  Modes
+    * 3/5 are converted to the GE's 5650 first and only that buffer is read
+    * by the GE, so the GBA page needs no writeback there. */
+   if (plan->mode == 4u)
+      sceKernelDcacheWritebackRange((void *)(vram + page), 0x9600);
+   else
+   {
+      ge_ppu_bm_convert(vram, plan->mode == 3u ? 0u : (unsigned)page,
+                        plan->mode == 3u ? 240 : 160,
+                        plan->mode == 3u ? 160 : 128,
+                        color_mode, color_lut);
+      sceKernelDcacheWritebackRange(g_ge_ppu_bm16,
+                                    (plan->mode == 3u ? 160u : 128u) *
+                                    GE_PPU_TEX_W * 2u);
+   }
    if (used_h > 0)
       sceKernelDcacheWritebackRange(g_ge_ppu_scratch,
                                     (unsigned)used_h * GE_PPU_SCR_W);
@@ -3385,7 +3536,10 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    if (plan->nobj)
       memcpy(obj_abgr, g_ge_obj_abgr_cache, sizeof(obj_abgr));
 
-   if (!plan->obj_pal_varies)
+   if (plan->mode != 4u)
+      ge_ppu_bitmap_modes(plan, log, color_mode, color_lut, bg_abgr, obj_abgr,
+                          &bg0_abgr, eva_col, evb_col);
+   else if (!plan->obj_pal_varies)
    {
       /* FAST LAYERS: the OBJ palette is constant over the frame, so the
        * sprites are one whole-screen pass each side of BG2 and only the BG

@@ -1,12 +1,13 @@
 /* ge_ppu.h -- the GBA PPU on the PSP's GE: the frame's PLAN, in pure C.
- * Step 3.4.
+ * Steps 3.4, 4.1, 4.2a.
  *
- * The GE (the PSP's GPU) can draw a GBA Mode 4 frame far faster than the
- * Media Engine can run video.cc on it: the bitmap is one 256-colour texture,
- * the sprites are a few dozen small textured quads, and a mid-frame palette
- * write is a new CLUT before the next band.  This header holds everything
- * that decides WHETHER it can -- and how the frame is split -- with no PSP
- * call in it, so tools/test_ge_ppu.c runs every rule on the host.
+ * The GE (the PSP's GPU) can draw a GBA frame far faster than the Media
+ * Engine can run video.cc on it: a Mode 4 bitmap is one 256-colour texture,
+ * Modes 3 and 5 are one direct-colour texture, Mode 0 is a handful of tile
+ * quads, the sprites are a few dozen small textured quads, and a mid-frame
+ * palette write is a new CLUT before the next band.  This header holds
+ * everything that decides WHETHER it can -- and how the frame is split --
+ * with no PSP call in it, so tools/test_ge_ppu.c runs every rule on the host.
  *
  * The contract is the same as the ME fast path's (me_fast_bitmap.h): the
  * check reads the capture the ME renderer already consumes (per-line LCD
@@ -16,16 +17,19 @@
  * perf_log.csv as ge_why, so a frame that unexpectedly falls back says why.
  *
  * ELIGIBLE FRAME (all 160 lines):
- *   - DISPCNT: mode 4, BG2 on, forced blank off, the three window bits off,
- *     and the page, OBJ-enable and OBJ 1D/2D bits the same on every line;
- *   - BG2CNT mosaic off, identity affine (BG2PA/PD = 0x100, PB/PC = 0, the
- *     reference exactly (0, y << 8));
+ *   - DISPCNT: one mode throughout -- 3, 4 or 5 (bitmap) or 0 (tiles) --
+ *     the mode's layers on, forced blank off and the three window bits off,
+ *     and the page (Modes 4/5), OBJ-enable and OBJ 1D/2D bits the same on
+ *     every line;
+ *   - bitmap modes: BG2 on, BG2CNT mosaic off, identity affine (BG2PA/PD =
+ *     0x100, PB/PC = 0, the reference exactly (0, y << 8));
  *   - BLDCNT's effect mode 0 (none).  A semi-transparent OBJ is still
- *     supported when BG2 or the backdrop is in its second target;
+ *     supported when the layers below it are all in its second target;
  *   - the mid-frame log has not overflowed.  Palette writes are SUPPORTED:
  *     they split the frame into bands.  VRAM writes are ignored while they
- *     touch the hidden Mode 4 page and refused when they touch the visible
- *     one (or OBJ VRAM with OBJ on); OAM writes are refused with OBJ on;
+ *     touch a hidden bitmap page (or a BG region below the screen) and
+ *     refused when they touch a visible one (or OBJ VRAM with OBJ on); OAM
+ *     writes are refused with OBJ on;
  *   - every VISIBLE OBJ is drawable: regular or affine (incl. double-size),
  *     no OBJ window, 4 or 8 bpp, any hardware size, flipped or not, 1D or 2D
  *     mapping, normal or semi-transparent.  OBJ mosaic is refused only when
@@ -144,6 +148,7 @@ typedef struct ge_ppu_plan
 {
    ge_ppu_bands bands;
    uint16_t     pal0[512];   /* the palette line 0 draws with            */
+   uint8_t      mode;       /* 0, 3, 4 or 5                             */
    int          bg2_prio;   /* BG2CNT & 3                              */
    int          obj_1d;     /* DISPCNT & 0x40                          */
    int          obj_on;     /* DISPCNT & 0x1000                        */
@@ -221,10 +226,11 @@ static const uint8_t ge_ppu_obj_dims[3][4][2] = {
  * 0 for one that cannot reach the screen (disabled, prohibited, offscreen,
  * unusable tile in bitmap mode), or -1 when it is visible but uses something
  * this path does not draw (the mask in *why says which).  `obj_mosaic` is
- * nonzero when REG_MOSAIC gives OBJ mosaic a size (video.cc ignores 0). */
+ * nonzero when REG_MOSAIC gives OBJ mosaic a size (video.cc ignores 0).
+ * `bitmap_mode` is true in Modes 3-5, where only OBJ tiles 512+ exist. */
 static inline int ge_ppu_obj_parse(const uint16_t *oam, int i, int obj_1d,
                                    uint16_t dispcnt, int obj_mosaic,
-                                   ge_ppu_obj *o, uint32_t *why)
+                                   int bitmap_mode, ge_ppu_obj *o, uint32_t *why)
 {
    uint16_t a0 = oam[i * 4 + 0];
    uint16_t a1 = oam[i * 4 + 1];
@@ -240,7 +246,7 @@ static inline int ge_ppu_obj_parse(const uint16_t *oam, int i, int obj_1d,
    if (mode == 3)
       return 0;                            /* prohibited mode */
    /* In bitmap modes only OBJ tiles 512+ exist (video.cc order_obj). */
-   if ((dispcnt & 0x1000u) && !(a2 & 0x200u))
+   if (bitmap_mode && (dispcnt & 0x1000u) && !(a2 & 0x200u))
       return 0;
    size = a1 >> 14;
    w = ge_ppu_obj_dims[shape][size][0];
@@ -559,46 +565,74 @@ static GE_PPU_HOT int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
 }
 
 
+/* The visible bitmap page (Modes 3, 4 and 5; Mode 3 has no page bit). */
+static inline uint32_t ge_ppu_bitmap_page(uint32_t mode, const uint16_t *r0)
+{
+   return (mode != 3u && (r0[GE_REG_DISPCNT] & 0x0010u)) ? 0xA000u : 0u;
+}
+
+/* The bitmap's extent: Mode 3 is 240x160 15-bit, Mode 4 240x160 8-bit,
+ * Mode 5 160x128 15-bit. */
+static inline uint32_t ge_ppu_bitmap_bytes(uint32_t mode)
+{
+   return mode == 3u ? 0x12C00u : (mode == 5u ? 0xA000u : 0x9600u);
+}
+
+/* Is VRAM byte b inside [base, base + bytes)?  The GBA's VRAM is 96 KiB and
+ * a range that runs past it wraps, as the PPU's address arithmetic does. */
+static inline int ge_ppu_vram_range(uint32_t b, uint32_t base, uint32_t bytes)
+{
+   if (b >= base && b - base < bytes)
+      return 1;
+   return base + bytes > 0x18000u && b + 0x18000u - base < bytes;
+}
+
 /* THE CHECK: fill *plan and return the GE_WHY_* mask (0 = draw it on the GE).
  * Reads only the capture and the line-160 memory; no PSP call. */
-GE_PPU_COMPACT uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
-                                          ge_ppu_plan *plan)
+GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
+                                     ge_ppu_plan *plan)
 {
-   uint32_t why = 0, k;
+   uint32_t why = 0, k, mode;
    uint16_t d0;
    int y, i, bld_line = GE_PPU_LINES;
 
    if (!in->log || (in->log_flags & GE_LOGF_OVERFLOW))
       why |= GE_WHY_LOG;
    d0 = in->ioregs[0][GE_REG_DISPCNT];
+   mode = d0 & 7u;
+   plan->mode = (uint8_t)mode;
+   if (mode != 3u && mode != 4u && mode != 5u)
+      why |= GE_WHY_MODE;      /* Mode 0 is Step 4.2a's; others never draw */
    for (y = 0; y < GE_PPU_LINES; y++)
    {
       const uint16_t *r = in->ioregs[y];
       uint16_t d = r[GE_REG_DISPCNT];
-      if ((d & 7u) != 4u)
+      if ((d & 7u) != mode)
          why |= GE_WHY_MODE;
-      if (!(d & 0x0400u))
-         why |= GE_WHY_BG2;
       if (d & 0x0080u)
          why |= GE_WHY_BLANK;
       if (d & 0xE000u)
          why |= GE_WHY_WIN;
-      if ((d ^ d0) & 0x0010u)
-         why |= GE_WHY_MODE;               /* the bitmap page changed */
       if ((d ^ d0) & 0x1000u)
          why |= GE_WHY_OBJ_DISPCNT;        /* OBJ enabled mid-frame  */
       if ((d ^ d0) & 0x0040u)
          why |= GE_WHY_OBJ_DISPCNT;        /* 1D/2D mapping changed  */
+      /* The bitmap modes all draw BG2, with an identity affine mapping.
+       * Mode 3's bitmap is fixed at 0x0000; Modes 4/5 show one page. */
+      if (!(d & 0x0400u))
+         why |= GE_WHY_BG2;
+      if (mode != 3u && ((d ^ d0) & 0x0010u))
+         why |= GE_WHY_MODE;               /* the bitmap page changed */
       if (r[GE_REG_BG2CNT] & 0x40u)
          why |= GE_WHY_MOSAIC;
-      if ((r[GE_REG_BLDCNT] & 0xC0u) && bld_line == GE_PPU_LINES)
-         bld_line = y;
       if (r[GE_REG_BG2PA] != 0x0100u || r[GE_REG_BG2PB] != 0u ||
           r[GE_REG_BG2PC] != 0u || r[GE_REG_BG2PD] != 0x0100u)
          why |= GE_WHY_AFFINE;
       if (in->affine_line &&
           (in->affine_line[y][0] != 0 || in->affine_line[y][2] != (y << 8)))
          why |= GE_WHY_AFFINE;
+      if ((r[GE_REG_BLDCNT] & 0xC0u) && bld_line == GE_PPU_LINES)
+         bld_line = y;
    }
    if (in->affine_seed[0] != 0 || in->affine_seed[2] != 0)
       why |= GE_WHY_AFFINE;
@@ -613,10 +647,10 @@ GE_PPU_COMPACT uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
       if (region == GE_LOG_VRAM)
       {
          uint32_t b = idx * 4u;
-         uint32_t vis = (d0 & 0x10u) ? 0xA000u : 0x0000u;
-         if (b >= vis && b < vis + 0x9600u)
+         uint32_t vis = ge_ppu_bitmap_page(mode, in->ioregs[0]);
+         if (ge_ppu_vram_range(b, vis, ge_ppu_bitmap_bytes(mode)))
             why |= GE_WHY_VRAMLOG;
-         if ((d0 & 0x1000u) && b >= 0x10000u && b < 0x18000u)
+         if ((d0 & 0x1000u) && ge_ppu_vram_range(b, 0x10000u, 0x8000u))
             why |= GE_WHY_VRAMLOG;
       }
       else if (region == GE_LOG_OAM || region == GE_LOG_OAMREP)
@@ -646,13 +680,14 @@ GE_PPU_COMPACT uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
       /* OBJ mosaic is only real when REG_MOSAIC gives it a size (video.cc
        * checks the same: games enable the bit with size 0). */
       int obj_mosaic = 0;
+      int bitmap_mode = mode >= 3u;
       for (y = 0; y < GE_PPU_LINES; y++)
          if (in->ioregs[y][GE_REG_MOSAIC] & 0xFF00u)
             obj_mosaic = 1;
       for (i = 0; i < 128; i++)
       {
          int r = ge_ppu_obj_parse(in->oam, i, plan->obj_1d, d0, obj_mosaic,
-                                  &plan->obj[plan->nobj], &why);
+                                  bitmap_mode, &plan->obj[plan->nobj], &why);
          if (r < 0)
          {
             /* visible but unsupported: the parse set the mask */
@@ -681,6 +716,40 @@ GE_PPU_COMPACT uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
       plan->bldc = ((uint32_t)bld_line << 16) | in->ioregs[bld_line][GE_REG_BLDCNT];
    }
    return why;
+}
+
+/* The name the Mode 4 renderer and its tests have used; the check now covers
+ * every mode this path draws.  Unused in the PSP build, which calls the
+ * general name. */
+GE_PPU_COMPACT __attribute__((unused))
+uint32_t ge_ppu_check_mode4(const ge_ppu_input *in, ge_ppu_plan *plan)
+{
+   return ge_ppu_check(in, plan);
+}
+
+/* One GBA BGR555 direct-colour pixel as the GE's GU_PSM_5650 (R 0-4,
+ * G 5-10, B 11-15), the presentation colour applied: video_color.h's model
+ * in the GE's fixed layout.  NATIVE is convert_palette()'s fast shift. */
+static inline uint16_t ge_ppu_bm565(uint16_t c, unsigned mode,
+                                   const uint16_t *lut)
+{
+   unsigned r = c & 0x1Fu, g = (c >> 5) & 0x1Fu, b = (c >> 10) & 0x1Fu;
+   if (mode == 1u && lut)              /* VIDEO_COLOR_GBA */
+   {
+      unsigned t = lut[(r << 10) | (g << 5) | b];
+      r = (t >> 11) & 0x1Fu; g = (t >> 6) & 0x1Fu; b = t & 0x1Fu;
+   }
+   else if (mode == 2u)               /* VIDEO_COLOR_BW */
+      r = g = b = (r * 77u + g * 151u + b * 28u + 128u) >> 8;
+   return (uint16_t)(r | (g << 6) | (b << 11));
+}
+
+/* Two NATIVE pixels at once: one 32-bit little-endian word of the bitmap
+ * (low half = left pixel) to two GU_PSM_5650 pixels. */
+static inline uint32_t ge_ppu_bm565_pair(uint32_t p)
+{
+   return (p & 0x001F001Fu) | ((p & 0x03E003E0u) << 1) |
+          ((p & 0x7C007C00u) << 1);
 }
 
 #endif /* GE_PPU_H */

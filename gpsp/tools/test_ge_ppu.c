@@ -67,6 +67,15 @@ static void entry(uint32_t line, uint32_t region, uint32_t idx,
    logbuf[0].new_v = new_v;
 }
 
+/* An eligible bitmap frame of `mode`, showing `page` (Modes 4/5). */
+static void setup_mode(unsigned mode, unsigned page)
+{
+   int y;
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] = (uint16_t)(0x0400u | mode | (page ? 0x10u : 0u));
+}
+
 static void test_clean(void)
 {
    setup();
@@ -304,6 +313,145 @@ static void test_obj_dispcnt(void)
    CHECK(check(0, 0) == GE_WHY_OBJ_DISPCNT, "mid-frame OBJ mapping accepted");
 }
 
+static void test_mode3(void)
+{
+   setup_mode(3, 0);
+   CHECK(check(0, 0) == 0, "a clean Mode 3 frame is refused");
+   CHECK(plan.mode == 3, "Mode 3 planned");
+   CHECK(plan.bands.n == 1, "one band for a clean Mode 3 frame");
+   /* Mode 3 has no bitmap page: bit 4 is ignored, changing it changes nothing */
+   ioregs[50][GE_REG_DISPCNT] ^= 0x0010;
+   CHECK(check(0, 0) == 0, "Mode 3 page bit refused");
+   /* BG2 off, mosaic, windows, forced blank and a scaled BG2 all refuse */
+   setup_mode(3, 0);
+   ioregs[50][GE_REG_DISPCNT] &= (uint16_t)~0x0400u;
+   CHECK(check(0, 0) == GE_WHY_BG2, "Mode 3 BG2 off accepted");
+   setup_mode(3, 0);
+   ioregs[50][GE_REG_BG2CNT] |= 0x40;
+   CHECK(check(0, 0) == GE_WHY_MOSAIC, "Mode 3 BG2 mosaic accepted");
+   setup_mode(3, 0);
+   ioregs[50][GE_REG_DISPCNT] |= 0x2000;
+   CHECK(check(0, 0) == GE_WHY_WIN, "Mode 3 window accepted");
+   setup_mode(3, 0);
+   ioregs[50][GE_REG_DISPCNT] |= 0x0080;
+   CHECK(check(0, 0) == GE_WHY_BLANK, "Mode 3 forced blank accepted");
+   setup_mode(3, 0);
+   ioregs[50][GE_REG_BG2PA] = 0x0080;
+   CHECK(check(0, 0) == GE_WHY_AFFINE, "Mode 3 scaled BG2 accepted");
+   /* another mode on one line refuses */
+   setup_mode(3, 0);
+   ioregs[50][GE_REG_DISPCNT] = (uint16_t)((ioregs[50][GE_REG_DISPCNT] & ~7u) | 4u);
+   CHECK(check(0, 0) == GE_WHY_MODE, "Mode 4 line inside Mode 3 accepted");
+   /* The bitmap is 240x160x2 = 0x12C00 bytes: a write inside it refuses, one
+    * past it is ignored. */
+   setup_mode(3, 0);
+   entry(40, GE_LOG_VRAM, 0x12BF0 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "Mode 3 bitmap write ignored");
+   entry(40, GE_LOG_VRAM, 0x12C00 / 4, 0, 0);
+   CHECK(check(1, 0) == 0, "Mode 3 write past the bitmap refused");
+   /* OBJ VRAM is 0x10000..0x18000: ignored with OBJ off, refused with it on */
+   entry(40, GE_LOG_VRAM, 0x14000 / 4, 0, 0);
+   CHECK(check(1, 0) == 0, "Mode 3 OBJ VRAM write refused with OBJ off");
+   {
+      int y;
+      for (y = 0; y < GE_PPU_LINES; y++)
+         ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   }
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "Mode 3 OBJ VRAM write accepted with OBJ on");
+   /* In bitmap modes OBJ tiles 0-511 do not exist */
+   setup_mode(3, 0);
+   {
+      int y;
+      for (y = 0; y < GE_PPU_LINES; y++)
+         ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   }
+   oam[0] = 20; oam[1] = 30; oam[2] = 0x000;
+   CHECK(check(0, 0) == 0 && plan.nobj == 0, "Mode 3 OBJ tile 0 planned");
+   oam[2] = 0x200;
+   CHECK(check(0, 0) == 0 && plan.nobj == 1, "Mode 3 OBJ tile 512 lost");
+}
+
+static void test_mode5(void)
+{
+   setup_mode(5, 0);
+   CHECK(check(0, 0) == 0, "a clean Mode 5 frame is refused");
+   CHECK(plan.mode == 5, "Mode 5 planned");
+   /* The page bit must hold: a mid-frame change shows two different images */
+   ioregs[50][GE_REG_DISPCNT] ^= 0x0010;
+   CHECK(check(0, 0) == GE_WHY_MODE, "Mode 5 page change accepted");
+   /* Page 0 visible: 0x0000..0xA000 refuses, 0xA000.. (the hidden page) is
+    * ignored */
+   setup_mode(5, 0);
+   entry(40, GE_LOG_VRAM, 0x9FF0 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "Mode 5 visible page write ignored");
+   entry(40, GE_LOG_VRAM, 0xA000 / 4, 0, 0);
+   CHECK(check(1, 0) == 0, "Mode 5 hidden page write refused");
+   /* Page 1 visible: the ranges swap */
+   setup_mode(5, 1);
+   entry(40, GE_LOG_VRAM, 0xA000 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "Mode 5 page 1 write ignored");
+   entry(40, GE_LOG_VRAM, 0x0000 / 4, 0, 0);
+   CHECK(check(1, 0) == 0, "Mode 5 page 0 write refused while page 1 shows");
+   /* page 1's bitmap runs into OBJ VRAM: with OBJ on both rules refuse */
+   setup_mode(5, 1);
+   entry(40, GE_LOG_VRAM, 0x10000 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "Mode 5 page 1 write at OBJ VRAM ignored");
+   /* BG2 off and mosaic refuse as in Mode 4 */
+   setup_mode(5, 0);
+   ioregs[50][GE_REG_DISPCNT] &= (uint16_t)~0x0400u;
+   CHECK(check(0, 0) == GE_WHY_BG2, "Mode 5 BG2 off accepted");
+   setup_mode(5, 0);
+   ioregs[50][GE_REG_BG2CNT] |= 0x40;
+   CHECK(check(0, 0) == GE_WHY_MOSAIC, "Mode 5 BG2 mosaic accepted");
+}
+
+/* video_color.h's model in the GE's 5650 layout, written out independently
+ * of ge_ppu.h: NATIVE is the fast shift, GBA the LUT, BW the luma. */
+static uint16_t ref_bm565(uint16_t c, unsigned mode, const uint16_t *lut)
+{
+   unsigned r = c & 0x1Fu, g = (c >> 5) & 0x1Fu, b = (c >> 10) & 0x1Fu;
+   if (mode == 1u && lut)
+   {
+      unsigned t = lut[(r << 10) | (g << 5) | b];
+      r = (t >> 11) & 0x1Fu; g = (t >> 6) & 0x1Fu; b = t & 0x1Fu;
+   }
+   else if (mode == 2u)
+      r = g = b = (r * 77u + g * 151u + b * 28u + 128u) >> 8;
+   return (uint16_t)(r | (g << 6) | (b << 11));
+}
+
+static void test_bm565(void)
+{
+   static uint16_t lut[32768];
+   unsigned s = 7, i;
+   for (i = 0; i < 32768; i++)
+   {
+      s = s * 1664525u + 1013904223u;
+      lut[i] = (uint16_t)(s >> 16);
+   }
+   for (i = 0; i < 65536; i++)
+   {
+      uint16_t c = (uint16_t)(i * 2654435761u);
+      CHECK(ge_ppu_bm565(c, 0, NULL) == ref_bm565(c, 0, NULL),
+            "native bitmap conversion");
+      CHECK(ge_ppu_bm565(c, 1, lut) == ref_bm565(c, 1, lut),
+            "GBA-colour bitmap conversion");
+      CHECK(ge_ppu_bm565(c, 2, NULL) == ref_bm565(c, 2, NULL),
+            "black-and-white bitmap conversion");
+      CHECK(ge_ppu_bm565(c, 1, NULL) == ref_bm565(c, 1, NULL),
+            "GBA colour without a LUT");
+   }
+   for (i = 0; i < 65536; i += 3)
+   {
+      uint32_t p = (uint32_t)(uint16_t)(i * 40503u) |
+                   ((uint32_t)(uint16_t)(i * 17u) << 16);
+      uint32_t o = ge_ppu_bm565_pair(p);
+      CHECK((uint16_t)o == ref_bm565((uint16_t)p, 0, NULL), "pixel pair, low");
+      CHECK((uint16_t)(o >> 16) == ref_bm565((uint16_t)(p >> 16), 0, NULL),
+            "pixel pair, high");
+   }
+}
+
 static void test_decode(void)
 {
    int y, x;
@@ -499,6 +647,9 @@ int main(void)
    test_reg_refusals();
    test_obj_refusals();
    test_obj_dispcnt();
+   test_mode3();
+   test_mode5();
+   test_bm565();
    test_decode();
    test_affine_decode();
    test_fast_decode_matches();
@@ -508,7 +659,7 @@ int main(void)
       printf("test_ge_ppu: %d FAIL\n", fails);
       return 1;
    }
-   printf("test_ge_ppu: ok (Mode 4 plan, palette bands, log regions, "
-          "OBJ parse/decode, affine OBJ, scratch)\n");
+   printf("test_ge_ppu: ok (Mode 3/4/5 plan, palette bands, log regions, "
+          "OBJ parse/decode, affine OBJ, scratch, bitmap colour)\n");
    return 0;
 }
