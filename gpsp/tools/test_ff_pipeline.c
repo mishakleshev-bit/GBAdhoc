@@ -41,8 +41,16 @@ static unsigned g_bb_pvc;
 static int g_bb_new;
 static int g_mer_early_retire, g_ll_cfg;   /* tier 0 off: the gate under test is FF's */
 static int mer_rewind_busy(void) { return 0; }
-static int cap[2], stage[2];
-static int *g_mer_cap[2] = {&cap[0], &cap[1]}, *me_capture_buf;
+static int stage[2];
+struct mer_cap_stub
+{
+   uint16_t ioregs[160][64];
+   int32_t  affine_seed[4];
+   uintptr_t log_addr;
+   uint32_t log_n, log_flags;
+};
+static struct mer_cap_stub cap[2];
+static struct mer_cap_stub *g_mer_cap[2] = { &cap[0], &cap[1] }, *me_capture_buf;
 static int *g_mer_stage[2] = {&stage[0], &stage[1]};
 /* the Scale2x present (psp/scale2x.h): off in this test */
 static int g_mer_stage_2x_frame[2];
@@ -115,6 +123,35 @@ static void vid_draw_prestaged(const int *pix, unsigned w, unsigned h)
 #ifndef LAB_HOOK
 #define LAB_HOOK(x)
 #endif
+
+/* Step 3.4: me_rend_frame now tries the GE PPU first.  It never draws in this
+ * test (the stub returns 0), so these only have to exist and have the right
+ * shapes; the FF cadence cases are exactly as they were. */
+#define ME_SCALE2X_SHARP    1u
+#define ME_SCALE2X_FROM_OUT 0x80u
+static unsigned video_color_mode;
+static const uint16_t *video_color_lut;
+static uint16_t palette_ram_converted[512];
+static uint8_t  vram[1024 * 96];
+static uint16_t oam_ram[512];
+static int g_mer_in_vis = 1;
+static unsigned g_mer_ge_why;
+static struct { unsigned out, scale2x_en; } g_mer_desc_stub;
+static struct { unsigned out, scale2x_en; } *g_mer_desc = &g_mer_desc_stub;
+static void sceKernelDcacheWritebackRange(const void *p, unsigned n)
+{ (void)p; (void)n; }
+static int vid_ge_ppu_render_mode4(const void *a, const void *b, const void *c,
+                                   const void *d, unsigned e, unsigned f,
+                                   const uint16_t *g, const uint8_t *h,
+                                   const uint16_t *i, unsigned j,
+                                   const uint16_t *k, uint16_t *l,
+                                   unsigned *m)
+{
+   (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
+   (void)i; (void)j; (void)k; (void)l;
+   *m = 0xFFFFFFFFu;   /* the GE refused: the ME path runs, as before */
+   return 0;
+}
 
 #include "ff_pipeline.inc"
 

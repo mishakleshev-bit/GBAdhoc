@@ -99,9 +99,10 @@ static __attribute__((noinline, section(".text.fe_cold2.perfwin"))) void perf_wi
                       ? (int)(io_registers[0x00] & 7) : -1,
                   g_pcfg.console == FE_CONSOLE_GBA
                       ? (int)((io_registers[0x28] >> 6) & 3) : -1,
-                  /* Step 3.2: the last ME render's MFB_WHY_* mask (0 = the
-                   * static bitmap fast path drew it; 0xffffffff = no ME). */
-                  me_host_mfb_why());
+                  /* Step 3.4: the last GE PPU decision (psp/ge_ppu.h's
+                   * GE_WHY_* mask; 0 = the GE drew it, 0xffffffff = not
+                   * attempted -- no ME, no visible-end post). */
+                  g_mer_ge_why);
    perf_window_reset();
 }
 

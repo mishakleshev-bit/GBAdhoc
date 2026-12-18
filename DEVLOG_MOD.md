@@ -1439,3 +1439,118 @@ Release после правки: `EBOOT.PBP` SHA256
 `f6ba59ee077514e2b976a3179794d075e9c97eb6711adc09188f73c80988a51d`,
 `gpsp_adhoc.elf` md5 `f44795a73280023e66f764b441005fcd`; `gbadhoc_me.prx`
 тот же (`0af903fd…`), 0 предупреждений.
+
+## Шаг 3.4 — аппаратный GBA PPU на GE (Mode 4 + mid-frame палитра + OBJ) и ME_SCALE2X_FROM_OUT
+
+Этот шаг меняет и `EBOOT.PBP`, и `gbadhoc_me.prx`.
+
+### Зачем
+
+DRIV3R (`mode=4`, `why=0x49` = mid-frame log + OBJ + BLDCNT) идёт через
+`video.cc` на ME: 11.5–12.5 мс на 333 МГц (19.0 на 222) за 256-цветный
+битмап, который GE рисует одной текстурой. Теперь кадр Mode 4 рисует GPU
+PSP, а ME при `scale2x sharp` получает только 2x-ядро поверх готового
+1x-буфера.
+
+### ME_SCALE2X_FROM_OUT (me_mbox.h, me_render_glue.cc)
+
+- `ME_SCALE2X_FROM_OUT 0x80u` OR-ится в существующее `scale2x_en`
+  (`0x81` = sharp + from-out); `me_render_desc` не менялся (68 B).
+- `me_render_run()` в этом режиме: сразу `input_seq = seq` (живые массивы
+  ядра не читаются, ожидания хоста нет), `me_inv` для `d->out`
+  (`out_pitch * 160 * 2`), только 2x-ядро (`me_run_scale2x_sharp` теперь
+  принимает и pitch источника), `sync`, `mfb_why = 0` и контрольная
+  сумма 1x-слов (та же, что считает обычная запись `d->out`, чтобы
+  redraw-валидация цвета работала). Обычный путь маскирует бит
+  (`en & ~ME_SCALE2X_FROM_OUT`).
+
+### ge_ppu.h (новый, header-only, чистый C)
+
+План кадра без единого PSP-вызова, поэтому host-тест проверяет весь разбор:
+
+- `ge_ppu_check_mode4()` возвращает `GE_WHY_*`-маску (0 = GE нарисует):
+  - все 160 строк: Mode 4, BG2 вкл., forced blank/окна выкл., одинаковые
+    page/OBJ/1D-2D-биты; mosaic BG2 = 0; identity affine (PA/PD 0x100,
+    PB/PC 0, seed X/Y 0, `affine_line` = `(0, y << 8)`);
+  - `BLDCNT`: mode 0 на всех строках; ST-OBJ поддержан, когда 2nd target
+    содержит BG2 (bit 11) или backdrop (bit 8), и BLDCNT/BLDALPHA не
+    меняются по строкам;
+  - mid-frame log: overflow — отказ; `ME_LOG_PAL` поддержан полосами;
+    `ME_LOG_VRAM` в видимую страницу Mode 4 (`0x0000..0x95FF` или
+    `0xA000..0x135FF`) или в OBJ VRAM (`0x10000..0x17FFF`, при OBJ) —
+    отказ, в скрытую страницу — игнорируется; `ME_LOG_OAM/OAMREP` при
+    OBJ — отказ;
+  - OBJ: выключенные, запрещённые (shape 3, mode 3), невидимые и тайлы
+    < 512 в bitmap-режиме пропускаются; видимые affine / OBJ-window /
+    mosaic дают `GE_WHY_OBJ`; поддержаны mode 0 и ST-OBJ, 4/8 bpp, все
+    размеры, H/V flip, 1D/2D, X 9-bit и Y 8-bit wrap, приоритет к BG2.
+- Полосы палитры: как `video_me_log.h` — палитра строки 160 откатывается по
+  `old_v` в обратном порядке до строки 0, затем `new_v` применяется по
+  границам; `bands.y0[]/k0[]` называют начала полос и курсоры лога,
+  `pal0[]` — палитра, которой рисуется строка 0.
+- `ge_ppu_decode_objs()` раскладывает видимые спрайты в T8 scratch с
+  ремапом 4bpp (`bank * 16 + p`, 0 остаётся прозрачным), чтобы одна
+  256-цветная OBJ-CLUT обслуживала 4 и 8 bpp. Адресация тайлов повторяет
+  `render_sprite` (номер тайла в 32-байтных единицах, 1D-строка
+  `(w/8) * tile_bsize`, 2D-строка 1024 B, wrap OBJ VRAM 32 KiB).
+
+Биты `GE_WHY_*`: `LOG 0x0001`, `MODE 0x0002`, `BG2 0x0004`,
+`WIN 0x0008`, `BLANK 0x0010`, `MOSAIC 0x0020`, `AFFINE 0x0040`,
+`BLD 0x0080`, `VRAMLOG 0x0100`, `OAMLOG 0x0200`, `OBJ 0x0400`.
+
+### GE-рендерер (video_psp.c/.h, `.text.fe_cold2.geppu`)
+
+- Ленивый VRAM target `g_ge_ppu_tex`, 256 x 160 x 2 = 81,920 B,
+  8 KiB-выровненный сразу после sharp; сохранение и захват экрана
+  сдвинуты за него (всего 2,055,168 из 2,097,152 B). `vram_at()` решает.
+- CLUT `GU_PSM_8888` (1 KiB, 16 B aligned, writeback) из
+  `palette_ram_converted` с presentation colour (`vcol_conv`,
+  `video_color_mode`/`gba_cc_lut`), alpha 0 у индекса 0.
+- BG: T8, адрес `vram + page`, `tbw = 240`, texw 256, texh 256,
+  `GU_NEAREST`, `GU_ALPHA_TEST(GU_NOTEQUAL, 0, 0xFF)`; перед чтением
+  `sceKernelDcacheWritebackRange` видимой страницы (38,400 B).
+- На каждую полосу: backdrop, задние спрайты (`obj_prio > bg2_prio`,
+  приоритеты 3..bg2+1, OAM 127→0), битмап, передние спрайты
+  (`<= bg2_prio`, bg2..0, OAM 127→0). ST-OBJ идут `GU_BLEND` с
+  `GU_FIX/GU_FIX` из BLDALPHA.
+- Список GU ограничен по словам: при переполнении он завершается и
+  синхронизируется, открывается следующий (состояние GU сохраняется,
+  target/scissor переиздаются).
+- Восстановление: alpha test/blend выкл., scissor 480x272, region
+  экрана, `VID_GU_TARGET()`.
+- Вывод: с `dst_1x` — `sceGuCopyImage` 240x160 VRAM→RAM (GE DMA) и
+  `sync`, затем хост шлёт ME команду `SHARP | FROM_OUT`; без него —
+  `vid_draw_prestaged(g_ge_ppu_tex, 240, 160)` (0 мс ME).
+
+### Интеграция (merend.d) и perf_log.csv
+
+- На видимом vcount-160 посте (GBA, без rewind) сначала пробуется GE.
+  Успех: `g_mer_full_copy = 1` (зеркало VRAM у ME не кормилось), при
+  2x-режиме пост в ME только 2x-ядра (с `me_vram_map_consumed()` после
+  input-хендшейка), иначе `g_mer_ready/pending/last_presented = -1` и кадр
+  уже нарисован. Любой отказ идёт прежним путём ME.
+- `perf_log.csv`: последняя колонка `mfb_why` заменена на `ge_why`
+  (`0x0` = кадр нарисован GE, иначе `GE_WHY_*`-маска, `0xffffffff` = не
+  пробовали).
+
+### Тесты
+
+- `tools/test_ge_ppu.c` (набор `video_buffers`): чистый Mode 4, Mode 4 +
+  OBJ (размер, bank, приоритет, flip, wrap X/Y), полосы `ME_LOG_PAL`
+  (палитра строки 0 из `old_v`, курсоры, replay по полосам), игнор
+  `ME_LOG_VRAM` в скрытую страницу и отказ в видимую (page 0/1, OBJ),
+  OAM-лог при OBJ, overflow, отказы WIN/blank/BG2/mode/page/mosaic/
+  BLDCNT/affine/seed/line, affine OBJ/OBJ-window/mosaic/ST-OBJ,
+  per-line BLDALPHA, декодирование 4 и 8 bpp.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. новый `test_ge_ppu`), `ctl_map`, `sleep_power`, `ff`, `fe_readme`, `ci_greps R6` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `8fbcd4d7bf4bd14164428bc4763553f59b1f2ea29aee0dde893740bc75238901` |
+| `gbadhoc_me.prx` | 142 274 B, SHA256 `14b4a224e60526468338966c6c4f0ec6fe3dd70f184d6043514cfcb2057df2ac` |
+| `gpsp_adhoc.elf` | 7 640 176 B, md5 `bbc645e8d3bbd413ee3de1309c98c307` |
+| `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`; `pin ro` `--move` 0x08add05c → 0x08ade000 (+4 004 B, gap 636 B), анкеры `pace_frame` 0x0548→0x074c и `netpacket_iface` 0x0030→0x0fc8 перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 081 116 B (было 11 122 076; −40 960 = 32 KiB scratch + план/CLUT + код) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

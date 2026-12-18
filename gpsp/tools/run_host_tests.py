@@ -649,6 +649,11 @@ def suites(env: Env, baseline: Path | None):
           "-o /tmp/t_mfb tools/test_me_fast_bitmap.c && /tmp/t_mfb && "
           "gcc -std=gnu99 -O2 -Wall -Wextra -Werror -DUSE_PSP_RGB565_FORMAT "
           "-o /tmp/t_mfb565 tools/test_me_fast_bitmap.c && /tmp/t_mfb565 && "
+          # The GE PPU's frame plan (psp/ge_ppu.h): Mode 4 eligibility, the
+          # palette bands recovered from the mid-frame log, which log regions
+          # are ignored and which force a fallback, OBJ parse and decode.
+          "gcc -std=gnu99 -O2 -Wall -Wextra -Werror "
+          "-o /tmp/t_geppu tools/test_ge_ppu.c && /tmp/t_geppu && "
           # Filters v2's Colour row: the model video.cc and the ME run
           # (video_color.h) against gba_cc_lut, both pixel orders; and the
           # three-row config mapping (it also rides in the ff suite, whose

@@ -8704,10 +8704,10 @@ static struct {
  * the screen as it was.
  *
  * NO HEAP.  The plate lives in VRAM, in the sharp filter's render target
- * (video_psp.c), which is 344,064 B and ends where the save-states preview
- * (vid_shot_tex) begins: the plate, 512 x 272 texels, at its end, and the
- * cover, a copy of the Shelf's 128 x 256 box-art slot, in the 64 KiB before
- * it, which fill it exactly.  That target is only drawn into by a game
+ * (video_psp.c), which is 344,064 B; the GE PPU target (81,920 B) and then
+ * the save-states preview (vid_shot_tex) follow it.  The plate, 512 x 272
+ * texels, sits at the target's end, and the cover, a copy of the Shelf's
+ * 128 x 256 box-art slot, in the 64 KiB before it, which fill it exactly.  That target is only drawn into by a game
  * frame, and the browser and the loading screen never share the screen with
  * one (the browser runs before a load, and loading ends before the first
  * frame), so the plate is read again at every browser entry.  The hero

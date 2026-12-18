@@ -191,6 +191,12 @@ typedef struct me_render_desc
 #define ME_SCALE2X_PITCH 512u
 #define ME_SCALE2X_OFF   0u
 #define ME_SCALE2X_SHARP 1u            /* scale2x_sharp_rgb565  */
+/* Step 3.4: the source is not the ME's own frame but the host's 1x stage
+ * (d->out), already drawn by the PSP's GE -- run the 2x kernel over it and
+ * skip both phases (nothing of the live core arrays is read).  OR-ed into
+ * scale2x_en with ME_SCALE2X_SHARP (0x81), so me_render_desc keeps its
+ * size and an older module reads the low bits as its usual kernel. */
+#define ME_SCALE2X_FROM_OUT 0x80u
 
 typedef struct me_mbox
 {

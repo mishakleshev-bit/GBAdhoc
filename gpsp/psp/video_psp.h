@@ -214,6 +214,29 @@ void vid_draw_prestaged(const uint16_t *staged, unsigned w, unsigned h);
 void vid_draw_prestaged_2x(const uint16_t *staged_2x, unsigned w, unsigned h,
                            const uint16_t *staged_1x);
 
+/* ---- Step 3.4: the GBA PPU on the GE ---------------------------------------
+ *
+ * Draw a Mode 4 frame (BG2 bitmap, mid-frame palette bands, regular OBJ) with
+ * the GPU instead of video.cc on the ME.  `ioregs` is the capture's per-line
+ * LCD register file (160 x 64 halfwords), `affine_seed`/`affine_line` its
+ * {BG2X, BG3X, BG2Y, BG3Y} values (affine_line may be NULL), `logp`/`log_n`/
+ * `log_flags` its mid-frame log (video.h's me_log_entry layout), `palette`
+ * the converted palette at line 160, `vram` the core's 96 KiB, `oam` its 512
+ * halfwords, and color_mode/color_lut the presentation colour (video.h).
+ *
+ * Returns 1 when the GE drew the frame, 0 otherwise; *why then holds the
+ * GE_WHY_* mask (psp/ge_ppu.h), 0 only on success.  With dst_1x (the 1x
+ * stage, 256-pixel pitch) the finished picture is copied there by the GE and
+ * the caller runs the 2x kernel on the ME (ME_SCALE2X_FROM_OUT); with NULL
+ * the picture is presented from the same list and no ME render is needed. */
+int vid_ge_ppu_render_mode4(const void *ioregs, const void *affine_seed,
+                            const void *affine_line, const void *logp,
+                            unsigned log_n, unsigned log_flags,
+                            const uint16_t *palette, const uint8_t *vram,
+                            const uint16_t *oam, unsigned color_mode,
+                            const uint16_t *color_lut,
+                            uint16_t *dst_1x, unsigned *why);
+
 /* ---- staging-buffer placement (ADR-0034, settled by hardware) ------------
  * The blit costs ~2.5 ms/frame on hardware and unlike the rest of the frame
  * budget it IS our code.  All three placements ship and `config.ini

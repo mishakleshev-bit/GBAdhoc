@@ -107,10 +107,11 @@ extern "C" void me_copy_span(void *dst, const void *src, unsigned int nbytes);
  * kernel the full MIPS register file and its own compact code; me_render_run
  * stays small.  Measured (psp-objdump): see the DEVLOG. */
 static __attribute__((noinline)) void me_run_scale2x_sharp(const u16 *src,
+                                                           unsigned src_pitch,
                                                            u16 *dst,
                                                            unsigned dst_pitch)
 {
-   scale2x_sharp_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
+   scale2x_sharp_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, src_pitch,
                         dst, dst_pitch);
 }
 
@@ -159,6 +160,50 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
                       d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1;
 
    me_inv((unsigned int)d, sizeof(*d));
+
+   /* ---- Step 3.4: 2x ONLY, FROM THE HOST'S GE-DRAWN STAGE ----------------
+    * The host drew the 1x frame on the GE into d->out and asks for nothing
+    * but the 2x kernel over it.  No live core array is read, so input_seq is
+    * published at once: the host resumes emulation with no wait at all.
+    * d->out is RAM the GE wrote by DMA behind the CPU's cache: invalidate
+    * the ME's lines of it before reading.  The 1x picture is summed on the
+    * way (the host's checksum, the same words the normal write-out adds), so
+    * a redraw can validate against it. */
+   if (d->scale2x_magic == ME_SCALE2X_MAGIC &&
+       (d->scale2x_en & ME_SCALE2X_FROM_OUT) &&
+       d->out && d->scale2x_out && !(d->scale2x_out & 63u) &&
+       !(d->out_pitch & 31u) && d->out_pitch >= GBA_SCREEN_PITCH &&
+       !(d->scale2x_pitch & 31u) &&
+       d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)
+   {
+      const u16 *src = (const u16 *)(d->out & ~0x40000000u);
+      u16 *dst = (u16 *)(d->scale2x_out & ~0x40000000u);
+      unsigned int y, w;
+
+      mb->input_seq = seq;          /* host may resume emulation NOW */
+      me_inv((unsigned int)src, (int)(d->out_pitch * ME_SCALE2X_H * 2u));
+      switch (d->scale2x_en & ~ME_SCALE2X_FROM_OUT)
+      {
+      case ME_SCALE2X_SHARP:
+         me_run_scale2x_sharp(src, d->out_pitch, dst, d->scale2x_pitch);
+         break;
+      }
+#ifdef __mips__
+      /* Every writeback is in RAM before the host can read the picture (and
+       * before done_seq publishes this render). */
+      __asm__ volatile("sync" ::: "memory");
+#endif
+      for (y = 0; y < ME_SCALE2X_H; y++)
+      {
+         const unsigned int *p =
+            (const unsigned int *)(src + (uintptr_t)y * d->out_pitch);
+         for (w = 0; w < GBA_SCREEN_PITCH / 2u; w++)
+            sum += p[w];
+      }
+      mb->mfb_why = 0;
+      return sum;
+   }
+
    if (!d->vram || !d->capture || (!d->out && !want_2x_only) ||
        (!d->out_pitch && !want_2x_only))
    {
@@ -364,10 +409,10 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
        d->scale2x_pitch >= 2 * ME_SCALE2X_W + 1)
    {
       u16 *dst = (u16 *)(d->scale2x_out & ~0x40000000u);
-      switch (d->scale2x_en)
+      switch (d->scale2x_en & ~ME_SCALE2X_FROM_OUT)
       {
       case ME_SCALE2X_SHARP:
-         me_run_scale2x_sharp(me_out, dst, d->scale2x_pitch);
+         me_run_scale2x_sharp(me_out, GBA_SCREEN_PITCH, dst, d->scale2x_pitch);
          break;
       }
 #ifdef __mips__

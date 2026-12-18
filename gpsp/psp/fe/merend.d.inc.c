@@ -551,6 +551,10 @@ static __attribute__((noinline)) void me_rend_retire_if_idle(void)
 /* @extract:end lowlat:me_rend_retire_if_idle */
 /* Called from plat_video_frame at the end of every emulated frame.
  * `emulated` is false for duped/skipped frames (no capture happened). */
+/* Step 3.4: the last GE PPU decision (psp/ge_ppu.h GE_WHY_*; 0 = the GE drew
+ * it, ~0 = not attempted).  Read by perf_log.csv's ge_why column. */
+static unsigned g_mer_ge_why = ~0u;
+
 /* @extract:begin ff:me_rend_frame */
 static void me_rend_frame(int emulated)
 {
@@ -560,6 +564,7 @@ static void me_rend_frame(int emulated)
       return;
    LOOP_PHASE(7);
    TEL(merend_tel.frames++);
+   g_mer_ge_why = ~0u;
 
    /* 1. Retire the previous post (render of frame N-1).  A full frame has
     *    elapsed since the post, so the ~10 ms render is normally long done;
@@ -657,7 +662,69 @@ static void me_rend_frame(int emulated)
    if (emulated && me_host_up())
    {
       int out = (g_mer_ready == 0) ? 1 : 0;   /* render into the other stage */
+      int ge_from_out = 0;
+      /* Step 3.4: the GBA PPU on the GE (psp/ge_ppu.h plans it, video_psp.c
+       * draws it).  When it accepts the frame the ME renders nothing: the GE
+       * either presents the picture itself, or (scale2x sharp) has already
+       * put the 1x picture in the stage and the ME runs only the 2x kernel
+       * (ME_SCALE2X_FROM_OUT).  g_mer_full_copy keeps the next ME render from
+       * patching a VRAM mirror this path never fed. */
+      if (g_pcfg.console == FE_CONSOLE_GBA && g_mer_in_vis
+#ifdef REWIND
+          && !g_rw_slot && !fe_host_rewind_replaying()
+#endif
+          )
+      {
+         unsigned mode = mer_2x_mode();
+         uint16_t *dst1 = (mode && g_mer_stage_2x[out]) ? g_mer_stage[out]
+                                                       : NULL;
+         unsigned why = ~0u;
+         if (vid_ge_ppu_render_mode4(
+                g_mer_cap[g_mer_cur]->ioregs,
+                g_mer_cap[g_mer_cur]->affine_seed,
+#if ME_AFFINE_LINES
+                g_mer_cap[g_mer_cur]->affine_line,
+#else
+                NULL,
+#endif
+                (const void *)(uintptr_t)g_mer_cap[g_mer_cur]->log_addr,
+                g_mer_cap[g_mer_cur]->log_n,
+                g_mer_cap[g_mer_cur]->log_flags,
+                palette_ram_converted, vram, oam_ram,
+                (unsigned)video_color_mode, video_color_lut,
+                dst1, &why))
+         {
+            g_mer_ge_why = why;              /* 0: drawn on the GE */
+            if (dst1)
+               ge_from_out = 1;              /* 1x in the stage: ME 2x only */
+            else
+            {
+               /* The GE presented the frame; nothing from the ME is on this
+                * frame's screen, so no stage is pending or ready. */
+               g_mer_ready = g_mer_pending = g_mer_last_presented = -1;
+               g_mer_full_copy = 1;
+               g_drew = 1;
+#if ME_MIDFRAME_LOG
+               me_vram_map_consumed();   /* same clear, keeps the log honest */
+#else
+               memset(vram_clean, 1, VRAM_DIRTY_PAGES);
+#endif
+               goto present;
+            }
+         }
+         else
+            g_mer_ge_why = why;
+      }
       me_rend_fill_desc(out);
+      if (ge_from_out)
+      {
+         /* The 1x stage holds the GE's picture: ask for the 2x kernel only. */
+         g_mer_desc->out        = (unsigned)g_mer_stage[out];
+         g_mer_desc->scale2x_en = ME_SCALE2X_SHARP | ME_SCALE2X_FROM_OUT;
+         g_mer_stage_1x_valid[out] = 1;
+         g_mer_full_copy = 1;   /* the ME did not consume the VRAM mirror */
+         sceKernelDcacheWritebackRange(g_mer_desc, sizeof(*g_mer_desc));
+      }
       if (me_host_post_render((unsigned)ME_UNCACHED(g_mer_desc)) == 0)
       {
          /* 3. Hand the capture buffer over and resume: wait for the ME to
@@ -687,7 +754,7 @@ static void me_rend_frame(int emulated)
 #else
             memset(vram_clean, 1, VRAM_DIRTY_PAGES);
 #endif
-            if (g_mer_dirty_cfg)
+            if (g_mer_dirty_cfg && !ge_from_out)
                g_mer_full_copy = 0;   /* mirror is now valid to patch */
          }
          g_mer_pending = out; /* @lab */ LAB_FFP(lab_ffpace_me_post(out, fe_host_frame_count());)
