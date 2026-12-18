@@ -94,6 +94,7 @@ static void me_rend_fill_desc(int out, int ge_from_out)
    assert(out != g_mer_ready);
 }
 static void perf_gu_add(unsigned us) { (void)us; }
+static void mer_dfr_present_vis(void) {}
 static int me_host_post_render(unsigned desc)
 {
    (void)desc;

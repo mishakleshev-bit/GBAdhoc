@@ -607,6 +607,12 @@ static struct
    int      was_held;
 } g_rwh;
 
+__attribute__((section(".text.fe_cold2"), noinline))
+static int psp_rewind_hud_active(void)
+{
+   return g_rw_on || g_rwh.denied;
+}
+
 #define RWH_PI2 6.2831853f
 
 /* periods: display periods this loop took (1 unless a tick ran long). */

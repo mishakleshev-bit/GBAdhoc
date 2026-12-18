@@ -196,7 +196,8 @@ static uint16_t *sharp_target(void);
 static int  vid_2x_filter(void);
 static void draw_2x_tex(const uint16_t *tex, unsigned w, const vid_geo *g,
                         int filt);
-static void present_2x(const uint16_t *tex, unsigned w, const vid_geo *g);
+static void present_2x(const uint16_t *tex, unsigned w, unsigned h,
+                       const vid_geo *g);
 
 /* Staging buffer for the GE texture upload.
  *
@@ -1173,7 +1174,7 @@ void vid_draw_frame(const uint16_t *pix, unsigned w, unsigned h,
    VID_GU_TARGET();
    VID_FB_FILLED();
    if (rt2x)
-      present_2x(rt2x, w, &g);
+      present_2x(rt2x, w, h, &g);
    else if (!sharp_draw(fb_staging, w, &g))
       game_draw(fb_staging, w, &g, filt);
 
@@ -1275,7 +1276,7 @@ void vid_draw_prestaged_2x(const uint16_t *staged_2x, unsigned w, unsigned h,
    sceGuStart(GU_DIRECT, gu_next_list());
    VID_GU_TARGET();
    VID_FB_FILLED();
-   present_2x(staged_2x, w, &g);
+   present_2x(staged_2x, w, h, &g);
 
    t2 = sceKernelGetSystemTimeLow();
    gu_end_list();
@@ -2922,10 +2923,40 @@ static void draw_2x_tex(const uint16_t *tex, unsigned w, const vid_geo *g,
 }
 
 /* Background, 2x picture, effect -- inside an open list. */
-static void present_2x(const uint16_t *tex, unsigned w, const vid_geo *g)
+SCALE2X_ATTR __attribute__((noinline))
+static void present_2x(const uint16_t *tex, unsigned w, unsigned h,
+                       const vid_geo *g)
 {
+   uint16_t *rt = sharp_target();
+   int src_y = 2 * g->sy0;
+   int src_end = 2 * (g->sy0 + g->sh) + 1;
+   int tw_copy = (2 * (int)w + 1 + 7) & ~7;
+
    if (!amb_draw_bg(g))
-      sceGuClear(GU_COLOR_BUFFER_BIT);
+   {
+      int x0 = g->ox < 0 ? 0 : g->ox;
+      int y0 = g->oy < 0 ? 0 : g->oy;
+      int x1 = g->ox + g->dw > VID_SCR_W ? VID_SCR_W : g->ox + g->dw;
+      int y1 = g->oy + g->dh > VID_SCR_H ? VID_SCR_H : g->oy + g->dh;
+      sceGuDisable(GU_BLEND);
+      sceGuDisable(GU_TEXTURE_2D);
+      sharp_black(0, 0, x0, VID_SCR_H);
+      sharp_black(x1, 0, VID_SCR_W, VID_SCR_H);
+      sharp_black(x0, 0, x1, y0);
+      sharp_black(x0, y1, x1, VID_SCR_H);
+   }
+
+   /* Keep the bilinear guard row and column in the VRAM copy. */
+   if (rt && tex != rt && tw_copy <= SHARP_STRIDE &&
+       src_end <= SHARP_ROWS && src_end <= 2 * (int)h + 1)
+   {
+      sceGuCopyImage(GU_PSM_5650,
+                     0, src_y, tw_copy, src_end - src_y,
+                     ME_SCALE2X_PITCH, (void *)tex,
+                     0, src_y, SHARP_STRIDE, rt);
+      sceGuTexSync();
+      tex = rt;
+   }
    draw_2x_tex(tex, w, g, vid_2x_filter());
    grid_draw(w, g);
 }
@@ -3438,10 +3469,8 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    t3 = (unsigned)sceKernelGetSystemTimeLow();
    if (dst_1x)
    {
-      /* The GE is about to DMA the picture into RAM behind the CPU's cache:
-       * drop lines of that buffer first so none can be written back over it. */
-      sceKernelDcacheWritebackInvalidateRange(dst_1x,
-                                              GE_PPU_TEX_W * GE_PPU_TEX_H * 2);
+      /* CPU writers write back the stage and cached readers invalidate it
+       * before reading, so the GE copy has no dirty CPU lines to overwrite it. */
       sceGuCopyImage(GU_PSM_5650, 0, 0, 240, 160, GE_PPU_TEX_W, g_ge_ppu_tex,
                      0, 0, GE_PPU_TEX_W, dst_1x);
       gu_end_list();

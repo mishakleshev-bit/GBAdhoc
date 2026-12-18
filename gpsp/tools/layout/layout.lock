@@ -159,7 +159,7 @@
 # the frame loop and the per-frame frontend (round 3 sets; critique-6 MF1)
 at   frame_loop                         0x04e8
 size frame_loop                         22600
-at   pace_frame                         0x07a8
+at   pace_frame                         0x07b0
 # the first symbols after the text pins (`pin` lines below), checked
 at   exit_cb                            0x12d0
 at   roster_valid                       0x0700
@@ -184,7 +184,7 @@ at   _ZL12ml_line_bodym                 0x01c0
 # A cold text, tables, data, the guard block, bss
 at   me_replay_lines                    0x0e20
 at   _ZL10pipe_latchv#1                 0x18e0
-at   netpacket_iface                    0x1888
+at   netpacket_iface                    0x1b08
 at   gbahot_start                       0x0000
 at   reg                                0x1b00
 at   _gp                                0x11f0
@@ -247,7 +247,7 @@ pin  fe_head                            0x089392d0   # main_psp.o .. stb_impl.o 
 pin  fe_common                          0x0897c700   # netdrv, frontend-common (was LAYOUT_PAD_FE_BYTES)
 pin  fe_tail                            0x089ef9e8   # the frontend tail, B cold (was LAYOUT_PAD_GB_BYTES)
 pin  core                               0x08a37618   # instance A's cold core (was LAYOUT_PAD_CORE_BYTES)
-pin  ro                                 0x08ade8b0   # .rodata after the start files' merged strings (was LAYOUT_PAD_RO_BYTES)
+pin  ro                                 0x08adeb30   # .rodata after the start files' merged strings (was LAYOUT_PAD_RO_BYTES)
 
 [lab]
 # the frame loop and the per-frame frontend (round 3 sets; critique-6 MF1)

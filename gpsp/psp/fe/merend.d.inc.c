@@ -563,6 +563,29 @@ static __attribute__((noinline)) void me_rend_retire_if_idle(void)
  * it, ~0 = not attempted).  Read by perf_log.csv's ge_why column. */
 static unsigned g_mer_ge_why = ~0u;
 
+#ifdef REWIND
+static int psp_rewind_hud_active(void);
+#endif
+
+/* Present the retired stage while the core emulates GBA VBlank. */
+__attribute__((section(".text.fe_cold2"), noinline))
+static void mer_dfr_present_vis(void)
+{
+   if (g_mer_in_vis && g_dfr && !g_drew &&
+       g_mer_ready >= 0 && g_mer_ready != g_mer_last_presented
+#ifdef REWIND
+       && !psp_rewind_hud_active()
+#endif
+       )
+   {
+      unsigned gu_t0;
+      g_dfr = 0;
+      gu_t0 = (unsigned)sceKernelGetSystemTimeLow();
+      me_rend_present();
+      perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - gu_t0);
+   }
+}
+
 /* @extract:begin ff:me_rend_frame */
 static void me_rend_frame(int emulated)
 {
@@ -784,8 +807,7 @@ static void me_rend_frame(int emulated)
    }
 
 present:
-   /* 4. Presentation moved to loop-top (me_rend_present) — swap-phase
-    * discipline; see the FF triage note above. */
+   mer_dfr_present_vis();
    /* The gated presets may run many tiny guest frames during one valid ME
     * render. Do not count those as 30 separate heartbeat failures in a few ms. */
    t0 = (unsigned)sceKernelGetSystemTimeLow();
