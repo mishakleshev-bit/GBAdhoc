@@ -26,9 +26,10 @@
  *     they split the frame into bands.  VRAM writes are ignored while they
  *     touch the hidden Mode 4 page and refused when they touch the visible
  *     one (or OBJ VRAM with OBJ on); OAM writes are refused with OBJ on;
- *   - every VISIBLE OBJ is regular (no affine, no OBJ window, no mosaic),
- *     4 or 8 bpp, any hardware size, flipped or not, 1D or 2D mapping,
- *     normal or semi-transparent.
+ *   - every VISIBLE OBJ is drawable: regular or affine (incl. double-size),
+ *     no OBJ window, 4 or 8 bpp, any hardware size, flipped or not, 1D or 2D
+ *     mapping, normal or semi-transparent.  OBJ mosaic is refused only when
+ *     REG_MOSAIC's OBJ size is nonzero (video.cc ignores size 0 too).
  *
  * The palette bands: the log carries, for every palette write, the value
  * BEFORE it (old_v, the line-0 side) and from its line on (new_v).  Undoing
@@ -51,6 +52,7 @@
 #define GE_REG_BG2PB   0x11
 #define GE_REG_BG2PC   0x12
 #define GE_REG_BG2PD   0x13
+#define GE_REG_MOSAIC  0x26
 #define GE_REG_BLDCNT  0x28
 #define GE_REG_BLDALPHA 0x29
 
@@ -94,7 +96,9 @@ static inline uint32_t ge_ppu_log_index(const ge_ppu_log_entry *e)
 #define GE_WHY_BLD     0x0080u  /* an effect on the bitmap, or a bad ST mix   */
 #define GE_WHY_VRAMLOG 0x0100u  /* mid-frame write to the visible page / OBJ  */
 #define GE_WHY_OAMLOG  0x0200u  /* mid-frame OAM write with OBJ on           */
-#define GE_WHY_OBJ     0x0400u  /* affine / window / mosaic OBJ, or no room   */
+#define GE_WHY_OBJ     0x0400u  /* OBJ window, or active OBJ mosaic          */
+#define GE_WHY_OBJ_SCRATCH 0x0800u /* no room for the OBJ picture in scratch */
+#define GE_WHY_OBJ_DISPCNT 0x1000u /* OBJ enable or 1D/2D mapping changed    */
 
 /* The band split: band i covers [y0[i], y0[i + 1]) (the last one ends at
  * GE_PPU_LINES); k0[i] is the log cursor at its start -- the entries of
@@ -111,12 +115,14 @@ typedef struct ge_ppu_bands
 typedef struct ge_ppu_obj
 {
    int16_t  x, y;     /* screen position: X 9-bit wrapped, Y 8-bit wrapped */
-   uint8_t  w, h;     /* hardware size, 8..64                            */
+   uint8_t  w, h;     /* hardware size, 8..64 (the base size for affine)  */
    uint8_t  prio;     /* 0 (front) .. 3                                 */
    uint8_t  st;       /* semi-transparent OBJ (attr0 mode 1)             */
    uint8_t  bpp;      /* 4 or 8                                         */
-   uint8_t  flip;     /* 1 = X, 2 = Y                                   */
+   uint8_t  flip;     /* 1 = X, 2 = Y (always 0 for affine)              */
    uint8_t  bank;     /* 4 bpp palette bank                             */
+   uint8_t  affine;   /* 0 regular, 1 affine, 2 affine double-size       */
+   uint8_t  aff_param;/* affine parameter set (attr1 bits 9-13)          */
    uint8_t  oam;      /* OAM entry number                               */
    uint16_t tile;     /* attr2 tile number, masked for bpp / mapping    */
    /* Filled by ge_ppu_decode_objs: where the visible part was placed in the
@@ -218,14 +224,16 @@ static const uint8_t ge_ppu_obj_dims[3][4][2] = {
 /* Parse OAM entry i.  Returns 1 and fills *o for a drawable visible sprite,
  * 0 for one that cannot reach the screen (disabled, prohibited, offscreen,
  * unusable tile in bitmap mode), or -1 when it is visible but uses something
- * this path does not draw (the GE_WHY_OBJ bit is set). */
+ * this path does not draw (the mask in *why says which).  `obj_mosaic` is
+ * nonzero when REG_MOSAIC gives OBJ mosaic a size (video.cc ignores 0). */
 static inline int ge_ppu_obj_parse(const uint16_t *oam, int i, int obj_1d,
-                                   uint16_t dispcnt, ge_ppu_obj *o)
+                                   uint16_t dispcnt, int obj_mosaic,
+                                   ge_ppu_obj *o, uint32_t *why)
 {
    uint16_t a0 = oam[i * 4 + 0];
    uint16_t a1 = oam[i * 4 + 1];
    uint16_t a2 = oam[i * 4 + 2];
-   int shape, size, mode, x, y, w, h;
+   int shape, size, mode, x, y, w, h, scr_w, scr_h, dbl;
 
    if ((a0 & 0x0300u) == 0x0200u)
       return 0;                            /* bit 9: regular OBJ disabled */
@@ -241,6 +249,9 @@ static inline int ge_ppu_obj_parse(const uint16_t *oam, int i, int obj_1d,
    size = a1 >> 14;
    w = ge_ppu_obj_dims[shape][size][0];
    h = ge_ppu_obj_dims[shape][size][1];
+   dbl = (a0 & 0x0100u) && (a0 & 0x0200u);  /* affine double-size */
+   scr_w = dbl ? w * 2 : w;
+   scr_h = dbl ? h * 2 : h;
    /* X is 9-bit and Y 8-bit: values past the screen wrap to negative.  For X
     * 240..255 both readings are fully offscreen, so the 9-bit subtraction the
     * hardware does is what this keeps. */
@@ -250,14 +261,19 @@ static inline int ge_ppu_obj_parse(const uint16_t *oam, int i, int obj_1d,
    y = a0 & 0xFF;
    if (y >= GE_PPU_LINES)
       y -= 256;
-   if (x + w <= 0 || x >= GE_PPU_PITCH || y + h <= 0 || y >= GE_PPU_LINES)
+   if (x + scr_w <= 0 || x >= GE_PPU_PITCH ||
+       y + scr_h <= 0 || y >= GE_PPU_LINES)
       return 0;                            /* not visible */
-   if (a0 & 0x0100u)
-      return -1;                           /* affine */
    if (((a0 >> 10) & 3) == 2)
-      return -1;                           /* OBJ window */
-   if (a0 & 0x1000u)
-      return -1;                           /* mosaic */
+   {
+      *why |= GE_WHY_OBJ;                  /* OBJ window */
+      return -1;
+   }
+   if ((a0 & 0x1000u) && obj_mosaic)
+   {
+      *why |= GE_WHY_OBJ;                  /* mosaic that would change pixels */
+      return -1;
+   }
    o->x = (int16_t)x;
    o->y = (int16_t)y;
    o->w = (uint8_t)w;
@@ -265,23 +281,37 @@ static inline int ge_ppu_obj_parse(const uint16_t *oam, int i, int obj_1d,
    o->prio = (uint8_t)((a2 >> 10) & 3);
    o->st = (uint8_t)(mode == 1);
    o->bpp = (uint8_t)((a0 & 0x2000u) ? 8 : 4);
-   o->flip = (uint8_t)(((a1 & 0x1000u) ? 1 : 0) | ((a1 & 0x2000u) ? 2 : 0));
    o->bank = (uint8_t)((a2 >> 12) & 0xF);
    o->oam = (uint8_t)i;
    o->tile = (uint16_t)(a2 & ((o->bpp == 8 && !obj_1d) ? 0x3FEu : 0x3FFu));
+   if (a0 & 0x0100u)
+   {
+      o->affine = (uint8_t)(dbl ? 2 : 1);
+      o->aff_param = (uint8_t)((a1 >> 9) & 0x1F);
+      o->flip = 0;
+   }
+   else
+   {
+      o->affine = 0;
+      o->aff_param = 0;
+      o->flip = (uint8_t)(((a1 & 0x1000u) ? 1 : 0) | ((a1 & 0x2000u) ? 2 : 0));
+   }
    o->tex_x = o->tex_y = 0;
    o->vis_w = o->vis_h = 0;
    return 1;
 }
 
-/* The visible rectangle of a sprite on the 240x160 screen. */
+/* The visible rectangle of a sprite on the 240x160 screen (an affine
+ * double-size sprite covers twice its base size). */
 static inline int ge_ppu_obj_rect(const ge_ppu_obj *o,
                                    int *x0, int *y0, int *x1, int *y1)
 {
+   int w = (o->affine == 2) ? o->w * 2 : o->w;
+   int h = (o->affine == 2) ? o->h * 2 : o->h;
    *x0 = o->x < 0 ? 0 : o->x;
    *y0 = o->y < 0 ? 0 : o->y;
-   *x1 = o->x + o->w > GE_PPU_PITCH ? GE_PPU_PITCH : o->x + o->w;
-   *y1 = o->y + o->h > GE_PPU_LINES ? GE_PPU_LINES : o->y + o->h;
+   *x1 = o->x + w > GE_PPU_PITCH ? GE_PPU_PITCH : o->x + w;
+   *y1 = o->y + h > GE_PPU_LINES ? GE_PPU_LINES : o->y + h;
    return *x1 > *x0 && *y1 > *y0;
 }
 
@@ -320,11 +350,15 @@ static inline uint32_t ge_ppu_obj_index(const uint8_t *vram,
 }
 
 /* Decode every planned sprite into a T8 scratch (sw x sh, row-major), so one
- * 256-entry OBJ CLUT serves 4 and 8 bpp.  Returns 0 when all fit, -1 when the
- * scratch ran out (the caller then falls back; the check cannot know the
- * packing). */
+ * 256-entry OBJ CLUT serves 4 and 8 bpp.  `oam` is the 512-halfword table the
+ * affine parameter sets live in.  Returns 0 when all fit, -1 when the scratch
+ * ran out (the caller then falls back; the check cannot know the packing).
+ * *out_used_h (optional) receives the shelf-packed height actually used, 0
+ * with no sprites, so the caller can write back only those lines. */
 static inline int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
-                                     uint8_t *scratch, int sw, int sh)
+                                     const uint16_t *oam,
+                                     uint8_t *scratch, int sw, int sh,
+                                     int *out_used_h)
 {
    int i, x = 0, y = 0, rh = 0;
 
@@ -346,18 +380,52 @@ static inline int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
          return -1;
       o->tex_x = (uint16_t)x;
       o->tex_y = (uint16_t)y;
-      for (ty = 0; ty < o->vis_h; ty++)
-         for (tx = 0; tx < o->vis_w; tx++)
+      if (o->affine)
+      {
+         /* render_affine_object() of video.cc, pixel for pixel: the sprite's
+          * centre is its reference point, the matrix maps screen deltas to
+          * source coordinates (8.8 fixed point). */
+         int32_t dx  = (int16_t)oam[o->aff_param * 16 + 3];
+         int32_t dmx = (int16_t)oam[o->aff_param * 16 + 7];
+         int32_t dy  = (int16_t)oam[o->aff_param * 16 + 11];
+         int32_t dmy = (int16_t)oam[o->aff_param * 16 + 15];
+         int32_t mid_x = ((o->affine == 2 ? o->w * 2 : o->w) >> 1);
+         int32_t mid_y = ((o->affine == 2 ? o->h * 2 : o->h) >> 1);
+         for (ty = 0; ty < o->vis_h; ty++)
          {
-            int ux, uy;
-            ge_ppu_obj_src(o, x0 + tx, y0 + ty, &ux, &uy);
-            scratch[(y + ty) * sw + x + tx] =
-               (uint8_t)ge_ppu_obj_index(vram, o, ux, uy, p->obj_1d);
+            int32_t yd = (y0 + ty) - (o->y + mid_y);
+            int32_t xd0 = x0 - (o->x + mid_x);
+            int32_t sx = ((int32_t)o->w << 7) + yd * dmx + xd0 * dx;
+            int32_t sy = ((int32_t)o->h << 7) + yd * dmy + xd0 * dy;
+            uint8_t *row = scratch + (size_t)(y + ty) * sw + x;
+            for (tx = 0; tx < o->vis_w; tx++)
+            {
+               uint32_t ux = (uint32_t)(sx >> 8);
+               uint32_t uy = (uint32_t)(sy >> 8);
+               row[tx] = (ux < o->w && uy < o->h)
+                  ? (uint8_t)ge_ppu_obj_index(vram, o, (int)ux, (int)uy,
+                                             p->obj_1d)
+                  : 0u;
+               sx += dx;
+               sy += dy;
+            }
          }
+      }
+      else
+         for (ty = 0; ty < o->vis_h; ty++)
+            for (tx = 0; tx < o->vis_w; tx++)
+            {
+               int ux, uy;
+               ge_ppu_obj_src(o, x0 + tx, y0 + ty, &ux, &uy);
+               scratch[(y + ty) * sw + x + tx] =
+                  (uint8_t)ge_ppu_obj_index(vram, o, ux, uy, p->obj_1d);
+            }
       x += o->vis_w;
       if (o->vis_h > rh)
          rh = o->vis_h;
    }
+   if (out_used_h)
+      *out_used_h = p->nobj ? y + rh : 0;
    return 0;
 }
 
@@ -388,9 +456,9 @@ static inline uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
       if ((d ^ d0) & 0x0010u)
          why |= GE_WHY_MODE;               /* the bitmap page changed */
       if ((d ^ d0) & 0x1000u)
-         why |= GE_WHY_OBJ;                /* OBJ enabled mid-frame  */
+         why |= GE_WHY_OBJ_DISPCNT;        /* OBJ enabled mid-frame  */
       if ((d ^ d0) & 0x0040u)
-         why |= GE_WHY_OBJ;                /* 1D/2D mapping changed  */
+         why |= GE_WHY_OBJ_DISPCNT;        /* 1D/2D mapping changed  */
       if (r[GE_REG_BG2CNT] & 0x40u)
          why |= GE_WHY_MOSAIC;
       if (r[GE_REG_BLDCNT] & 0xC0u)
@@ -443,12 +511,21 @@ static inline uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
 
    plan->nobj = 0;
    if (plan->obj_on)
+   {
+      /* OBJ mosaic is only real when REG_MOSAIC gives it a size (video.cc
+       * checks the same: games enable the bit with size 0). */
+      int obj_mosaic = 0;
+      for (y = 0; y < GE_PPU_LINES; y++)
+         if (in->ioregs[y][GE_REG_MOSAIC] & 0xFF00u)
+            obj_mosaic = 1;
       for (i = 0; i < 128; i++)
       {
-         int r = ge_ppu_obj_parse(in->oam, i, plan->obj_1d, d0,
-                                  &plan->obj[plan->nobj]);
+         int r = ge_ppu_obj_parse(in->oam, i, plan->obj_1d, d0, obj_mosaic,
+                                  &plan->obj[plan->nobj], &why);
          if (r < 0)
-            why |= GE_WHY_OBJ;
+         {
+            /* visible but unsupported: the parse set the mask */
+         }
          else if (r > 0)
          {
             if (plan->obj[plan->nobj].st)
@@ -462,6 +539,7 @@ static inline uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
             plan->nobj++;
          }
       }
+   }
    /* A semi-transparent OBJ is drawn with one EVA/EVB pair and one target
     * mask; per-line changes of either are not followed. */
    if (plan->st_obj)

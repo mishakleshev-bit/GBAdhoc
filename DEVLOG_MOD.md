@@ -1585,3 +1585,68 @@ PSP, а ME при `scale2x sharp` получает только 2x-ядро по
 | `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`, пины не двигались (`ro` gap 572 B) |
 | PSP-1000 boot heap | 11 081 116 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.4c — GE PPU: аффинные OBJ, OBJ mosaic=0, scratch 256x256
+
+Замер PSP Street (DRIV3R, 222 МГц, scale2x sharp): на кадрах с `ge_why = 0x0`
+GE PPU + `ME_SCALE2X_FROM_OUT` дали 61 FPS (`me_busy_us` 19.5 → 8.48 мс,
+`me_wait_us` 94 мкс); на езде по городу срабатывал единственный бит
+`GE_WHY_OBJ`. Изменены только `gpsp/psp/ge_ppu.h`, `gpsp/psp/video_psp.c` и
+`gpsp/tools/test_ge_ppu.c`; ME PRX не менялся.
+
+### Диагностические биты (ge_ppu.h)
+
+- `GE_WHY_OBJ 0x0400` — OBJ window или активный OBJ mosaic;
+- `GE_WHY_OBJ_SCRATCH 0x0800` — не хватило места в T8 scratch;
+- `GE_WHY_OBJ_DISPCNT 0x1000` — смена OBJ enable или 1D/2D mapping
+  mid-frame (раньше это был общий `GE_WHY_OBJ`).
+
+### OBJ mosaic
+
+- `GE_REG_MOSAIC 0x26`; `obj_mosaic_active` = 1, если хотя бы на одной из
+  160 строк `(MOSAIC & 0xFF00) != 0`. Спрайт с битом mosaic отказывает
+  (`GE_WHY_OBJ`) только при активном размере — как `video.cc` (1922),
+  который игнорирует `REG_MOSAIC == 0`.
+
+### Аффинные OBJ
+
+- `ge_ppu_obj` получил `affine` (0 обычный, 1 аффинный, 2 double-size) и
+  `aff_param`. `attr0 & 0x0100` больше не отказ: бит `0x0200` у аффинного
+  спрайта — double-size (disable остался только
+  `(a0 & 0x0300) == 0x0200`), видимость считается по `scr_w/scr_h`
+  (`2 * w/h` у double), `flip = 0`.
+- `ge_ppu_obj_rect()` учитывает double-size.
+- `ge_ppu_decode_objs()` принимает `oam` и `int *out_used_h`; для аффинных
+  спрайтов источник каждого экранного пикселя считается ровно как в
+  `render_affine_object()` (центр спрайта — точка отсчёта, матрица из
+  param set `p`: `oam[p*16+3/7/11/15]` = dx/dmx/dy/dmy, 8.8 fixed point),
+  пиксели вне исходного `w x h` пишутся нулём (прозрачны). `out_used_h`
+  отдаёт фактически занятую высоту shelf-упаковки (0 без спрайтов).
+
+### Scratch и writeback (video_psp.c)
+
+- `GE_PPU_SCR_H` 128 → 256 (256x256 = 64 KiB).
+- Ошибка упаковки ставит `GE_WHY_OBJ_SCRATCH`; writeback только занятых
+  строк: `used_h * GE_PPU_SCR_W`.
+
+### Тесты
+
+`tools/test_ge_ppu.c`: аффинный спрайт 90° (центр, +x→−y, −x→+y), double-size
+(центр 8,8, угол прозрачен), масштаб 2x по X и Y, `used_h`; OBJ mosaic при
+`REG_MOSAIC == 0` принят и при ненулевом размере отклонён; `GE_WHY_OBJ_SCRATCH`
+(спрайт 8x8 в 4 строки scratch не влезает); `GE_WHY_OBJ_DISPCNT` для смены
+OBJ enable и 1D/2D; прежние случаи (Mode 4, палитровые полосы, страницы VRAM,
+OAM-лог, overflow, WIN/blank/BG2/mode/mosaic/BLDCNT/affine, ST-OBJ,
+4/8 bpp decode) сохранены.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers`, `ctl_map`, `sleep_power`, `ff`, `fe_readme`, `ci_greps R6` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `595af5ad020be1524bf2fa3dd8fabdc9b89a7866fdee83b4f66f2d0d33708f52` |
+| `gbadhoc_me.prx` | 142 274 B, SHA256 `14b4a224e60526468338966c6c4f0ec6fe3dd70f184d6043514cfcb2057df2ac` (не менялся) |
+| `gpsp_adhoc.elf` | md5 `c64991f02d49de885b43f29928f7bf65` |
+| `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`; `pin ro` `--move` 0x08ade000 → 0x08ade184 (+388 B, gap 0), `netpacket_iface` 0x0fc8 → 0x1188 через `write`; аппаратный A/B перемещения — за рамками задачи |
+| PSP-1000 boot heap | 11 048 348 B (было 11 081 116; −32 768 = scratch 32 → 64 KiB) |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

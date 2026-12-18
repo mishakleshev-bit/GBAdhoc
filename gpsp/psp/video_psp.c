@@ -2952,10 +2952,11 @@ static void present_2x(const uint16_t *tex, unsigned w, const vid_geo *g)
 #define GE_PPU_TEX_H 160
 #define GE_PPU_BYTES (GE_PPU_TEX_W * GE_PPU_TEX_H * 2)
 /* The OBJ scratch: one T8 texture every visible sprite is decoded into, so
- * one CLUT serves 4 and 8 bpp.  256 x 128 covers ~100 typical HUD sprites;
- * a frame that does not fit falls back (GE_WHY_OBJ). */
+ * one CLUT serves 4 and 8 bpp.  256 x 256 (a GE texture's full height) holds
+ * ~200 typical HUD sprites; a frame that does not fit falls back
+ * (GE_WHY_OBJ_SCRATCH). */
 #define GE_PPU_SCR_W 256
-#define GE_PPU_SCR_H 128
+#define GE_PPU_SCR_H 256
 
 #if defined(__PSP__) || defined(GPSP_PLAYABLE)
 #define GE_PPU_ATTR __attribute__((section(".text.fe_cold2.geppu"), noinline))
@@ -3186,7 +3187,7 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    uint16_t pal[512];
    uint32_t k;
    unsigned mask, eva, evb, eva_col, evb_col;
-   int b, page;
+   int b, page, used_h = 0;
 
    in.ioregs      = ir;
    in.affine_seed = (const int32_t *)affine_seed;
@@ -3199,9 +3200,9 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
 
    mask = ge_ppu_check_mode4(&in, plan);
    if (!mask &&
-       ge_ppu_decode_objs(plan, vram, g_ge_ppu_scratch,
-                          GE_PPU_SCR_W, GE_PPU_SCR_H) != 0)
-      mask |= GE_WHY_OBJ;
+       ge_ppu_decode_objs(plan, vram, oam, g_ge_ppu_scratch,
+                          GE_PPU_SCR_W, GE_PPU_SCR_H, &used_h) != 0)
+      mask |= GE_WHY_OBJ_SCRATCH;
    if (mask)
    {
       if (why)
@@ -3251,7 +3252,9 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
       return 0;
    }
    sceKernelDcacheWritebackRange((void *)(vram + page), 0x9600);
-   sceKernelDcacheWritebackRange(g_ge_ppu_scratch, sizeof(g_ge_ppu_scratch));
+   if (used_h > 0)
+      sceKernelDcacheWritebackRange(g_ge_ppu_scratch,
+                                    (unsigned)used_h * GE_PPU_SCR_W);
 
    vid_gu_flush();               /* no list in flight before the GE state */
    sceGuStart(GU_DIRECT, gu_next_list());

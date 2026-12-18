@@ -242,11 +242,18 @@ static void test_obj_refusals(void)
    oam[2] = 0x200;
    oam[0] = 10;
    oam[0] |= 0x0100;                      /* affine */
-   CHECK(check(0, 0) == GE_WHY_OBJ, "affine OBJ accepted");
+   CHECK(check(0, 0) == 0, "affine OBJ refused");
+   CHECK(plan.nobj == 1 && plan.obj[0].affine == 1, "affine OBJ not planned");
+   oam[0] |= 0x0200;                      /* affine double-size */
+   CHECK(check(0, 0) == 0, "double-size OBJ refused");
+   CHECK(plan.nobj == 1 && plan.obj[0].affine == 2, "double-size not planned");
    oam[0] = (uint16_t)(10 | (2 << 10));   /* OBJ window */
    CHECK(check(0, 0) == GE_WHY_OBJ, "OBJ window accepted");
-   oam[0] = (uint16_t)(10 | 0x1000);      /* mosaic */
-   CHECK(check(0, 0) == GE_WHY_OBJ, "mosaic OBJ accepted");
+   oam[0] = (uint16_t)(10 | 0x1000);      /* mosaic, REG_MOSAIC = 0 */
+   CHECK(check(0, 0) == 0, "mosaic with size 0 refused");
+   ioregs[80][GE_REG_MOSAIC] = 0x0100;    /* OBJ mosaic size 1 */
+   CHECK(check(0, 0) == GE_WHY_OBJ, "active mosaic OBJ accepted");
+   ioregs[80][GE_REG_MOSAIC] = 0;
    /* a disabled sprite is not checked */
    oam[0] = (uint16_t)(10 | 0x0200);
    CHECK(check(0, 0) == 0, "disabled OBJ refused");
@@ -265,10 +272,26 @@ static void test_obj_refusals(void)
    CHECK(check(0, 0) == GE_WHY_BLD, "per-line BLDALPHA accepted");
 }
 
+static void test_obj_dispcnt(void)
+{
+   int y;
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   ioregs[70][GE_REG_DISPCNT] ^= 0x1000;  /* OBJ off on one line */
+   CHECK(check(0, 0) == GE_WHY_OBJ_DISPCNT, "mid-frame OBJ enable accepted");
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   ioregs[70][GE_REG_DISPCNT] ^= 0x0040;  /* 1D/2D mapping change */
+   CHECK(check(0, 0) == GE_WHY_OBJ_DISPCNT, "mid-frame OBJ mapping accepted");
+}
+
 static void test_decode(void)
 {
    int y, x;
    static uint8_t scratch[256 * 64];
+   int used_h = -1;
 
    setup();
    for (y = 0; y < GE_PPU_LINES; y++)
@@ -287,8 +310,10 @@ static void test_decode(void)
          for (x = 0; x < 4; x++)
             tile[y * 4 + x] = (uint8_t)(0x21 * (x + 1));  /* pixels 1,2 / 3,4 ... */
       CHECK(check(0, 0) == 0, "decode frame refused");
-      CHECK(ge_ppu_decode_objs(&plan, vram, scratch, 256, 64) == 0,
+      CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 64,
+                               &used_h) == 0,
             "sprite did not fit the scratch");
+      CHECK(used_h == 8, "used height of one 8x8 sprite");
       for (y = 0; y < 8; y++)
          for (x = 0; x < 8; x++)
          {
@@ -312,13 +337,100 @@ static void test_decode(void)
          for (x = 0; x < 8; x++)
             tile[y * 8 + x] = (uint8_t)(y * 8 + x + 1);
       CHECK(check(0, 0) == 0, "8 bpp decode frame refused");
-      CHECK(ge_ppu_decode_objs(&plan, vram, scratch, 256, 64) == 0,
+      CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 64,
+                               &used_h) == 0,
             "8 bpp sprite did not fit");
       for (y = 0; y < 8; y++)
          for (x = 0; x < 8; x++)
             CHECK(scratch[y * 256 + x] == (uint8_t)(y * 8 + x + 1),
                   "decoded 8 bpp pixel");
    }
+}
+
+/* Affine OBJ decoding against render_affine_object()'s own arithmetic: the
+ * sprite centre is the reference point and the parameter set's matrix maps
+ * screen deltas to source pixels. */
+static void test_affine_decode(void)
+{
+   static uint8_t vram[1024 * 96];
+   static uint8_t scratch[256 * 256];
+   ge_ppu_obj *o;
+   int y, x, used_h = -1;
+
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   memset(vram, 0, sizeof(vram));
+   /* 8x8 4 bpp, bank 0, tile 512, affine, parameter set 1, at (0, 0) */
+   oam[0] = 0x0100;
+   oam[1] = (uint16_t)(1 << 9);
+   oam[2] = 0x200;
+   oam[16 + 3]  = 0x0000;      /* dx  */
+   oam[16 + 7]  = 0x0100;      /* dmx */
+   oam[16 + 11] = 0xFF00;      /* dy = -0x100 */
+   oam[16 + 15] = 0x0000;      /* dmy */
+   {
+      uint8_t *tile = vram + 0x10000 + 512 * 32;
+      for (y = 0; y < 8; y++)
+         for (x = 0; x < 8; x += 2)
+            tile[y * 4 + x / 2] =
+               (uint8_t)((((x + y) & 7) + 1) | ((((x + 1 + y) & 7) + 1) << 4));
+   }
+   memset(scratch, 0xEE, sizeof(scratch));
+   CHECK(check(0, 0) == 0, "affine decode frame refused");
+   CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 256,
+                            &used_h) == 0, "affine sprite did not fit");
+   CHECK(used_h == 8, "affine used height");
+   o = &plan.obj[0];
+   CHECK(scratch[4 * 256 + 4] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 4, plan.obj_1d),
+         "affine centre");
+   CHECK(scratch[4 * 256 + 5] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 3, plan.obj_1d),
+         "affine +x samples -y (90 degrees)");
+   CHECK(scratch[4 * 256 + 3] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 5, plan.obj_1d),
+         "affine -x samples +y (90 degrees)");
+
+   /* double size: 16x16 on screen, centre at (8, 8), source 8x8 */
+   oam[0] = (uint16_t)(0x0100 | 0x0200);
+   memset(scratch, 0xEE, sizeof(scratch));
+   CHECK(check(0, 0) == 0, "double-size frame refused");
+   CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 256,
+                            &used_h) == 0, "double-size sprite did not fit");
+   CHECK(used_h == 16, "double-size used height");
+   o = &plan.obj[0];
+   CHECK(scratch[8 * 256 + 8] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 4, plan.obj_1d),
+         "double-size centre");
+   CHECK(scratch[0] == 0, "double-size corner is not transparent");
+
+   /* scale by two on the x axis and the y axis (dx/dmy = 0.5) */
+   oam[16 + 3] = 0x0080;       /* dx  */
+   oam[16 + 7] = 0x0000;       /* dmx */
+   oam[16 + 11] = 0x0000;      /* dy  */
+   oam[16 + 15] = 0x0080;      /* dmy */
+   memset(scratch, 0xEE, sizeof(scratch));
+   CHECK(check(0, 0) == 0, "scaled frame refused");
+   CHECK(ge_ppu_decode_objs(&plan, vram, oam, scratch, 256, 256,
+                            &used_h) == 0, "scaled sprite did not fit");
+   o = &plan.obj[0];
+   CHECK(scratch[8 * 256 + 10] == (uint8_t)ge_ppu_obj_index(vram, o, 5, 4, plan.obj_1d),
+         "2x scale samples +1 x");
+   CHECK(scratch[10 * 256 + 8] == (uint8_t)ge_ppu_obj_index(vram, o, 4, 5, plan.obj_1d),
+         "2x scale samples +1 y");
+}
+
+static void test_scratch(void)
+{
+   static uint8_t vram[1024 * 96];
+   static uint8_t small[256 * 4];
+   int y, used_h = -1;
+
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   memset(vram, 0, sizeof(vram));
+   oam[0] = 0; oam[1] = 0; oam[2] = 0x200;
+   CHECK(check(0, 0) == 0, "scratch frame refused");
+   CHECK(ge_ppu_decode_objs(&plan, vram, oam, small, 256, 4, &used_h) == -1,
+         "an 8x8 sprite fit in 4 rows");
 }
 
 int main(void)
@@ -329,13 +441,16 @@ int main(void)
    test_log_regions();
    test_reg_refusals();
    test_obj_refusals();
+   test_obj_dispcnt();
    test_decode();
+   test_affine_decode();
+   test_scratch();
    if (fails)
    {
       printf("test_ge_ppu: %d FAIL\n", fails);
       return 1;
    }
    printf("test_ge_ppu: ok (Mode 4 plan, palette bands, log regions, "
-          "OBJ parse/decode)\n");
+          "OBJ parse/decode, affine OBJ, scratch)\n");
    return 0;
 }
