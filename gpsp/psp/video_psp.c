@@ -17,8 +17,8 @@
 #ifdef __PSP__
 #define GE_PPU_SECTION __attribute__((section(".text.fe_cold2.geppu"), noinline))
 #define GE_PPU_ATTR static GE_PPU_SECTION
-#define GE_PPU_EXPORT __attribute__((optimize("Os"))) GE_PPU_SECTION
-#define GE_PPU_COMPACT __attribute__((optimize("Os"))) GE_PPU_ATTR
+#define GE_PPU_EXPORT __attribute__((optimize("Oz"))) GE_PPU_SECTION
+#define GE_PPU_COMPACT __attribute__((optimize("Oz"))) GE_PPU_ATTR
 #else
 #define GE_PPU_ATTR static inline
 #define GE_PPU_COMPACT static inline
@@ -2980,6 +2980,14 @@ static int        g_ge_words;    /* conservative words in the open list    */
 static vid_ge_ppu_prof g_ge_ppu_prof;
 static unsigned   g_ge_ppu_syncs;
 
+static uint16_t g_ge_pal0_cache[512];
+static uint32_t g_ge_bg_abgr_cache[256];
+static uint32_t g_ge_obj_abgr_cache[256];
+static uint32_t g_ge_bg0_abgr_cache;
+static unsigned g_ge_pal0_mode;
+static const uint16_t *g_ge_pal0_lut;
+static int g_ge_pal0_valid;
+
 /* The target's VRAM offset: sharp_target()'s rule plus its extent. */
 GE_PPU_COMPACT uintptr_t ge_ppu_vram_off(void)
 {
@@ -3011,6 +3019,33 @@ GE_PPU_COMPACT unsigned ge_ppu_abgr(uint16_t c, unsigned alpha, unsigned mode,
    r = (r << 3) | (r >> 2);
    b = (b << 3) | (b >> 2);
    return ((alpha & 0xFFu) << 24) | (b << 16) | (g << 8) | r;
+}
+
+/* Cache line 0 before the palette log patches the working CLUTs. */
+GE_PPU_COMPACT void ge_ppu_cache_pal0(const uint16_t pal0[512], unsigned mode,
+                                     const uint16_t *lut)
+{
+   int i;
+   int refresh = !g_ge_pal0_valid || mode != g_ge_pal0_mode ||
+                 lut != g_ge_pal0_lut;
+   for (i = 0; i < 512; i++)
+   {
+      uint16_t c = pal0[i];
+      if (refresh || c != g_ge_pal0_cache[i])
+      {
+         unsigned alpha = (i & 255) ? 0xFFu : 0u;
+         uint32_t abgr = ge_ppu_abgr(c, alpha, mode, lut);
+         g_ge_pal0_cache[i] = c;
+         if (i < 256)
+            g_ge_bg_abgr_cache[i] = abgr;
+         else
+            g_ge_obj_abgr_cache[i - 256] = abgr;
+      }
+   }
+   g_ge_bg0_abgr_cache = g_ge_bg_abgr_cache[0] | 0xFF000000u;
+   g_ge_pal0_mode = mode;
+   g_ge_pal0_lut = lut;
+   g_ge_pal0_valid = 1;
 }
 
 /* Upload a 256-entry ABGR8888 CLUT.  The data lives in the display list
@@ -3207,6 +3242,11 @@ GE_PPU_COMPACT void ge_ppu_obj_pass(int front, int y0, int y1,
       sceGuDisable(GU_BLEND);
 }
 
+GE_PPU_COMPACT void ge_ppu_bg_quad(int y0, int y1)
+{
+   sharp_quad(0, y0, 240, y1, 0, y0, 240, y1);
+}
+
 /* THE ENTRY: draw a Mode 4 frame with the GE when ge_ppu.h's plan says it can.
  * Returns 1 when it drew (and, with dst_1x, copied the 1x picture there), 0
  * when it did not -- *why then holds the GE_WHY_* mask (0 is only possible
@@ -3307,15 +3347,11 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    g_ge_words = 128;
    ge_ppu_target_begin();
 
-   /* The CLUTs: convert once, then patch only the entries the log writes. */
-   for (b = 0; b < 256; b++)
-      bg_abgr[b] = ge_ppu_abgr(plan->pal0[b], b ? 0xFFu : 0u,
-                              color_mode, color_lut);
-   bg0_abgr = ge_ppu_abgr(plan->pal0[0], 0xFFu, color_mode, color_lut);
+   ge_ppu_cache_pal0(plan->pal0, color_mode, color_lut);
+   memcpy(bg_abgr, g_ge_bg_abgr_cache, sizeof(bg_abgr));
+   bg0_abgr = g_ge_bg0_abgr_cache;
    if (plan->nobj)
-      for (b = 0; b < 256; b++)
-         obj_abgr[b] = ge_ppu_abgr(plan->pal0[256 + b], b ? 0xFFu : 0u,
-                                  color_mode, color_lut);
+      memcpy(obj_abgr, g_ge_obj_abgr_cache, sizeof(obj_abgr));
 
    if (!plan->obj_pal_varies)
    {
@@ -3358,13 +3394,12 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
             if (!changed)
                continue;         /* same BG palette: merge with the next */
             ge_ppu_room(600);    /* the old band's quad + the new CLUT */
-            sharp_quad(0, start, 240, plan->bands.y0[b],
-                       0, start, 240, plan->bands.y0[b]);
+            ge_ppu_bg_quad(start, plan->bands.y0[b]);
             start = plan->bands.y0[b];
             ge_ppu_clut_upload(bg_abgr);
          }
          ge_ppu_room(300);
-         sharp_quad(0, start, 240, GE_PPU_LINES, 0, start, 240, GE_PPU_LINES);
+         ge_ppu_bg_quad(start, GE_PPU_LINES);
       }
       ge_ppu_obj_pass(1, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
    }
@@ -3391,7 +3426,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
          ge_ppu_clut_upload(bg_abgr);
          ge_ppu_tex8(vram + page, 240, 256);
          sceGuTexFlush();
-         sharp_quad(0, y0, 240, y1, 0, y0, 240, y1);
+         ge_ppu_bg_quad(y0, y1);
          ge_ppu_obj_pass(1, y0, y1, obj_abgr, eva_col, evb_col);
       }
    }

@@ -264,19 +264,26 @@ static void test_obj_refusals(void)
    /* semi-transparent OBJ: needs BG2 or the backdrop in the 2nd target */
    oam[0] = (uint16_t)(10 | (1 << 10));
    CHECK(check(0, 0) == GE_WHY_BLD, "ST-OBJ with no 2nd target accepted");
-   ioregs[0][GE_REG_BLDCNT] = 0x0800;     /* 2nd target: BG2 */
    {
+      static const uint16_t targets[] = { 0x0400, 0x2000, 0x2400, 0x0900 };
+      unsigned i;
       int ln;
+      for (i = 0; i < sizeof(targets) / sizeof(targets[0]); i++)
+      {
+         uint32_t want = targets[i] == 0x0900 ? GE_WHY_BLD : 0;
+         for (ln = 0; ln < GE_PPU_LINES; ln++)
+            ioregs[ln][GE_REG_BLDCNT] = targets[i];
+         CHECK(check(0, 0) == want, "ST-OBJ 2nd-target eligibility");
+         CHECK(plan.st_obj == 1, "ST-OBJ flagged");
+         CHECK(plan.bldc == (want ? targets[i] : 0), "ST-OBJ refusal diagnostic");
+      }
       for (ln = 0; ln < GE_PPU_LINES; ln++)
-         ioregs[ln][GE_REG_BLDCNT] = 0x0800;
+         ioregs[ln][GE_REG_BLDCNT] = 0x2400;
    }
-   CHECK(check(0, 0) == 0, "ST-OBJ over BG2 refused");
-   CHECK(plan.st_obj == 1, "ST-OBJ flagged");
-   CHECK(plan.bldc == 0, "accepted ST-OBJ has no blend refusal");
    ioregs[50][GE_REG_BLDALPHA] = 0x0808;  /* a per-line EVA/EVB change */
    ioregs[80][GE_REG_BLDCNT] |= 0x40;
    CHECK(check(0, 0) == GE_WHY_BLD, "per-line BLDALPHA accepted");
-   CHECK(plan.bldc == ((50u << 16) | 0x0800u), "earlier ST-OBJ refusal");
+   CHECK(plan.bldc == ((50u << 16) | 0x2400u), "earlier ST-OBJ refusal");
    ioregs[0][GE_REG_BLDCNT] = 0x10;
    CHECK(check(0, 0) == GE_WHY_BLD && plan.bldc == 0x10,
          "line 0 ST-OBJ target refusal");

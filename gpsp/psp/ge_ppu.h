@@ -300,7 +300,7 @@ static inline int ge_ppu_obj_parse(const uint16_t *oam, int i, int obj_1d,
 
 /* The visible rectangle of a sprite on the 240x160 screen (an affine
  * double-size sprite covers twice its base size). */
-static inline int ge_ppu_obj_rect(const ge_ppu_obj *o,
+GE_PPU_COMPACT int ge_ppu_obj_rect(const ge_ppu_obj *o,
                                    int *x0, int *y0, int *x1, int *y1)
 {
    int w = (o->affine == 2) ? o->w * 2 : o->w;
@@ -381,26 +381,106 @@ GE_PPU_COMPACT int ge_ppu_affine_corners(const ge_ppu_obj *o, float xy[4][2])
    return 1;
 }
 
-/* Decode the visible regular rectangle or the full affine base into T8.
- * The tile-row addresses are aligned and no row crosses the OBJ VRAM wrap.
- * PSP callers pass word-aligned VRAM. Fixed-size copies also allow
- * unaligned scratch offsets after clipping. */
-GE_PPU_ATTR int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
+/* Full tile rows start at a word-aligned scratch offset on PSP. */
+#ifdef __PSP__
+#define GE_PPU_ROW_ALIGNED(ptr) __builtin_assume_aligned(ptr, 4)
+#else
+#define GE_PPU_ROW_ALIGNED(ptr) (ptr)
+#endif
+
+static inline __attribute__((always_inline)) uint32_t ge_ppu_row_word(uint32_t bits)
+{
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+   return __builtin_bswap32(bits);
+#else
+   return bits;
+#endif
+}
+
+static inline __attribute__((always_inline)) uint32_t
+ge_ppu_pack4(uint32_t bits, const uint8_t lut[16])
+{
+   return (uint32_t)lut[bits & 15] |
+          ((uint32_t)lut[(bits >> 4) & 15] << 8) |
+          ((uint32_t)lut[(bits >> 8) & 15] << 16) |
+          ((uint32_t)lut[(bits >> 12) & 15] << 24);
+}
+
+GE_PPU_COMPACT void ge_ppu_store4(uint8_t *dst, uint32_t bits,
+                                 const uint8_t lut[16])
+{
+   uint32_t lo = ge_ppu_row_word(ge_ppu_pack4(bits, lut));
+   uint32_t hi = ge_ppu_row_word(ge_ppu_pack4(bits >> 16, lut));
+   dst = GE_PPU_ROW_ALIGNED(dst);
+   __builtin_memcpy(dst, &lo, 4);
+   __builtin_memcpy(dst + 4, &hi, 4);
+}
+
+typedef void (*ge_ppu_tiles_fn)(const uint8_t *, unsigned, uint8_t *, int,
+                                const uint8_t *);
+
+/* Keep only the full tile walk in the four specialized loops. */
+#define GE_PPU_TILES(NAME, IS8, HFLIP)                                       \
+   GE_PPU_COMPACT void NAME(const uint8_t *vram, unsigned off, uint8_t *dst, \
+                            int tiles, const uint8_t *lut)                   \
+   {                                                                         \
+      do                                                                     \
+      {                                                                      \
+         const uint8_t *src = GE_PPU_ROW_ALIGNED(vram + (off & 0x7FFFu));    \
+         if (!(IS8))                                                         \
+         {                                                                   \
+            uint32_t bits;                                                   \
+            __builtin_memcpy(&bits, src, 4);                                 \
+            bits = ge_ppu_row_word(bits);                                    \
+            if (HFLIP)                                                       \
+            {                                                                \
+               bits = __builtin_bswap32(bits);                               \
+               bits = ((bits & 0x0F0F0F0Fu) << 4) |                          \
+                      ((bits & 0xF0F0F0F0u) >> 4);                           \
+            }                                                                \
+            ge_ppu_store4(dst, bits, lut);                                   \
+         }                                                                   \
+         else if (HFLIP)                                                     \
+         {                                                                   \
+            uint32_t lo, hi;                                                 \
+            __builtin_memcpy(&lo, src + 4, 4);                               \
+            __builtin_memcpy(&hi, src, 4);                                   \
+            lo = __builtin_bswap32(lo);                                      \
+            hi = __builtin_bswap32(hi);                                      \
+            __builtin_memcpy(GE_PPU_ROW_ALIGNED(dst), &lo, 4);               \
+            __builtin_memcpy(GE_PPU_ROW_ALIGNED(dst + 4), &hi, 4);           \
+         }                                                                   \
+         else                                                                \
+            __builtin_memcpy(GE_PPU_ROW_ALIGNED(dst), src, 8);               \
+         dst += 8;                                                           \
+         off += ((HFLIP) ? -1 : 1) * ((IS8) ? 64 : 32);                      \
+      } while (--tiles);                                                     \
+   }
+
+GE_PPU_TILES(ge_ppu_tiles4, 0, 0)
+GE_PPU_TILES(ge_ppu_tiles4_flip, 0, 1)
+GE_PPU_TILES(ge_ppu_tiles8, 1, 0)
+GE_PPU_TILES(ge_ppu_tiles8_flip, 1, 1)
+#undef GE_PPU_TILES
+#undef GE_PPU_ROW_ALIGNED
+
+/* Decode the visible regular rectangle or the full affine base into T8. */
+GE_PPU_COMPACT int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
                                      uint8_t *scratch, int sw, int sh,
                                      int *out_used_h)
 {
-   int i, x = 0, y = 0, rh = 0;
+   int i, x = 0, y = 0, rh = 0, last_bank = -1;
+   uint8_t lut[16] = {0};
 
    for (i = 0; i < p->nobj; i++)
    {
       ge_ppu_obj *o = &p->obj[i];
-      int x0, y0, x1, y1, ty;
+      int x0, y0, x1, y1;
       int is8 = o->bpp == 8, hflip = o->flip & 1, vflip = o->flip & 2;
       unsigned row_bytes = is8 ? 8u : 4u;
       unsigned tile_bytes = row_bytes * 8;
       unsigned pitch = p->obj_1d ? (o->w / 8) * tile_bytes : 1024u;
       unsigned base = o->tile * 32u;
-      uint8_t lut[16];
 
       if (o->affine)
       {
@@ -432,86 +512,39 @@ GE_PPU_ATTR int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
          return -1;
       o->tex_x = (uint16_t)x;
       o->tex_y = (uint16_t)y;
-      if (!is8)
+      if (!is8 && o->bank != last_bank)
       {
          int c;
-         lut[0] = 0;
+         last_bank = o->bank;
          for (c = 1; c < 16; c++)
-            lut[c] = (uint8_t)(o->bank * 16 + c);
+            lut[c] = (uint8_t)(last_bank * 16 + c);
       }
-      for (ty = y0; ty < y1; ty++)
       {
-         int tx = x0;
-         unsigned uy = vflip ? o->h - 1 - ty : ty;
-         unsigned row = base + (uy / 8) * pitch + (uy & 7) * row_bytes;
-         uint8_t *dst = scratch + (size_t)(y + ty - y0) * sw + x;
+         ge_ppu_tiles_fn decode = is8 ? (hflip ? ge_ppu_tiles8_flip : ge_ppu_tiles8)
+                                      : (hflip ? ge_ppu_tiles4_flip : ge_ppu_tiles4);
+         int first = x0 & 7;
+         int clipped = (x0 | x1) & 7;
+         int tiles = (x1 + 7) / 8 - x0 / 8;
+         int ystep = vflip ? -1 : 1;
+         unsigned uy = vflip ? o->h - 1 - y0 : y0;
+         unsigned tile = (hflip ? (o->w - 1 - x0) / 8 : x0 / 8) * tile_bytes;
+         const uint8_t *obj_vram = vram + 0x10000u;
+         size_t dst_off = (size_t)y * sw + x;
+         uint32_t row_buf[64 / sizeof(uint32_t)];
+         int rows = y1 - y0;
+
+         /* Partial tiles use a word-aligned row buffer to keep the atlas
+          * writes within the visible rectangle. */
          do
          {
-            unsigned tile = hflip ? (o->w - 1 - tx) / 8 : tx / 8;
-            const uint8_t *src = vram + 0x10000u +
-                                 ((row + tile * tile_bytes) & 0x7FFFu);
-            int first = tx & 7;
-            int n = 8 - first;
-#ifdef __PSP__
-            src = __builtin_assume_aligned(src, 4);
-#endif
-            if (n > x1 - tx)
-               n = x1 - tx;
-            if (is8)
-            {
-               if (!hflip && n == 8)
-               {
-                  /* The PSP's scratch base and pitch are word-aligned. */
-#ifdef __PSP__
-                  __builtin_memcpy(__builtin_assume_aligned(dst, 4), src, 8);
-#else
-                  __builtin_memcpy(dst, src, 8);
-#endif
-               }
-               else
-               {
-                  int pos = hflip ? 7 - first : first;
-                  int step = hflip ? -1 : 1;
-                  int j;
-                  for (j = 0; j < n; j++, pos += step)
-                     dst[j] = src[pos];
-               }
-            }
-            else
-            {
-               uint32_t bits;
-               __builtin_memcpy(&bits, src, 4);
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-               bits = __builtin_bswap32(bits);
-#endif
-               if (hflip)
-               {
-                  bits = __builtin_bswap32(bits);
-                  bits = ((bits & 0x0F0F0F0Fu) << 4) |
-                         ((bits & 0xF0F0F0F0u) >> 4);
-               }
-               if (n == 8)
-               {
-                  dst[0] = lut[(bits >> 0) & 15];
-                  dst[1] = lut[(bits >> 4) & 15];
-                  dst[2] = lut[(bits >> 8) & 15];
-                  dst[3] = lut[(bits >> 12) & 15];
-                  dst[4] = lut[(bits >> 16) & 15];
-                  dst[5] = lut[(bits >> 20) & 15];
-                  dst[6] = lut[(bits >> 24) & 15];
-                  dst[7] = lut[bits >> 28];
-               }
-               else
-               {
-                  int j;
-                  bits >>= first * 4;
-                  for (j = 0; j < n; j++, bits >>= 4)
-                     dst[j] = lut[bits & 15];
-               }
-            }
-            tx += n;
-            dst += n;
-         } while (tx < x1);
+            unsigned off = base + (uy / 8) * pitch + (uy & 7) * row_bytes + tile;
+            uint8_t *dst = scratch + dst_off;
+            decode(obj_vram, off, clipped ? (uint8_t *)row_buf : dst, tiles, lut);
+            if (clipped)
+               __builtin_memcpy(dst, (const uint8_t *)row_buf + first, o->vis_w);
+            dst_off += sw;
+            uy += ystep;
+         } while (--rows);
       }
       x += o->vis_w;
       if (o->vis_h > rh)
@@ -521,6 +554,7 @@ GE_PPU_ATTR int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
       *out_used_h = y + rh;
    return 0;
 }
+
 
 /* THE CHECK: fill *plan and return the GE_WHY_* mask (0 = draw it on the GE).
  * Reads only the capture and the line-160 memory; no PSP call. */
@@ -566,6 +600,8 @@ GE_PPU_COMPACT uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
    if (in->affine_seed[0] != 0 || in->affine_seed[2] != 0)
       why |= GE_WHY_AFFINE;
 
+   plan->obj_pal_varies = 0;
+   plan->pal0_moves = 0;
    /* The mid-frame log: what the GE path can follow. */
    for (k = 0; k < in->log_n; k++)
    {
@@ -585,24 +621,19 @@ GE_PPU_COMPACT uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
          if (d0 & 0x1000u)
             why |= GE_WHY_OAMLOG;
       }
+      else if (region == GE_LOG_PAL && ge_ppu_log_line(e) < GE_PPU_LINES)
+      {
+         if (idx >= 256)
+            plan->obj_pal_varies = 1;
+         if (idx == 0 && ge_ppu_log_line(e) > 0)
+            plan->pal0_moves = 1;
+      }
    }
 
    plan->bg2_prio = in->ioregs[0][GE_REG_BG2CNT] & 3;
    plan->obj_1d = (d0 & 0x0040u) != 0;
    plan->obj_on = (d0 & 0x1000u) != 0;
    plan->st_obj = 0;
-   plan->obj_pal_varies = 0;
-   plan->pal0_moves = 0;
-   for (k = 0; k < in->log_n; k++)
-      if (ge_ppu_log_region(&in->log[k]) == GE_LOG_PAL &&
-          ge_ppu_log_line(&in->log[k]) < GE_PPU_LINES)
-      {
-         if (ge_ppu_log_index(&in->log[k]) >= 256)
-            plan->obj_pal_varies = 1;
-         if (ge_ppu_log_index(&in->log[k]) == 0 &&
-             ge_ppu_log_line(&in->log[k]) > 0)
-            plan->pal0_moves = 1;
-      }
    ge_ppu_pal_plan(in->log, in->log_n, in->palette, &plan->bands,
                    plan->pal0);
 
@@ -633,7 +664,7 @@ GE_PPU_COMPACT uint32_t ge_ppu_check_mode4(const ge_ppu_input *in,
    {
       uint16_t b0 = in->ioregs[0][GE_REG_BLDCNT];
       uint16_t a0 = in->ioregs[0][GE_REG_BLDALPHA];
-      if (!(b0 & 0x0900u))
+      if (!(b0 & 0x2400u))            /* 2nd target: BG2 or backdrop */
          bld_line = 0;
       for (y = 1; y < bld_line; y++)
          if (in->ioregs[y][GE_REG_BLDCNT] != b0 ||
