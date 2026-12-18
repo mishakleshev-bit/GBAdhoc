@@ -1230,6 +1230,72 @@ grid'ом. `vid_cycle_preset()` (Triangle) получает имена `fit scal
 | `EBOOT.PBP` | 3 416 061 B, SHA256 `0cdd5daf0776d9b33c6492efe8430265195a4cca95405933558fd497a8a13be7` |
 | `gbadhoc_me.prx` | 163 202 B, SHA256 `8b8cac86e686597a5952be6e9368db4a072fd22b32bfe463ef561341adbfb4c5` (не менялся) |
 | `gpsp_adhoc.elf` | 7 612 608 B, md5 `b9b93219471e3bcba45b0b99bd9579fd` |
-| `layout.lock` | `release:ok`, без `--spend-page`; `write` перезаписал `size frame_loop` 22400→22600 и `pace_frame` 0x0488→0x0878; пины не двигались (`pin ro` gap 1468 B) |
+| PSP-1000 boot heap | 11 122 076 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.1 — быстрый побитово точный путь Mode 3/4/5 на Media Engine
+
+### Зачем
+
+Замер `perf_log.csv` (Шаг 3.0) на PSP Street для DRIV3R (`mode=4`, `bld=0`):
+главный CPU уже укладывается в 60 FPS на 222 МГц (`core_us` 12.0–12.5 мс),
+а ME тратит 11.5–12.5 мс на 333 МГц (19.0 мс на 222) на простейший
+256-цветный битмап через 122 КБ шаблонного кода `video.cc` + scale2x sharp.
+
+### Быстрый путь
+
+- `psp/me/me_fast_bitmap.h` (новый, header-only, чистый C без PSP-вызовов):
+  `mfb_draw()` сначала проверяет кадр ЦЕЛИКОМ, и только если это простой
+  статичный BG2-битмап, рисует его напрямую в 240x160 RGB565.
+- Условия входа (любое несовпадение — обычный `me_replay_lines`):
+  - `log_n == 0` и нет `ME_LOGF_OVERFLOW`;
+  - `DISPCNT` одинаков на всех 160 строках: mode 3/4/5, BG2 вкл. (0x0400),
+    выключены forced blank (0x80), OBJ (0x1000) и окна (0xE000);
+  - `BG2CNT` bit 6 (mosaic) = 0 на всех строках;
+  - `BLDCNT == 0` на всех строках (нет цветовых эффектов);
+  - `BG2PA == BG2PD == 0x0100`, `BG2PB == BG2PC == 0`, `affine_seed` X/Y = 0,
+    и при `ME_AFFINE_LINES` `affine_line[y][0] == 0`,
+    `affine_line[y][2] == (y << 8)` для всех y. Именно `y << 8`, а не 0:
+    при `PD = 0x100` счётчик Y растёт на строку (`video.cc affine_advance`),
+    а проверка ловит mid-frame reload.
+  - биты BG0/BG1/BG3 не проверяются: в режимах 3–5 `active_layers` их
+    маскирует, на картинку они не влияют.
+- Отрисовка повторяет `render_scanline_bitmap` (BLIT-плечо) поверх
+  `fill_line_background`: строка начинается с backdrop
+  `palette_ram_converted[0]`; Mode 4 пишет `palette_ram_converted[idx]`
+  только для ненулевых индексов (палитра уже преобразована в phase 1);
+  Mode 3/5 конвертируют прямой цвет через `vcol_raw()` из `video_color.h` —
+  та же модель, что у `video_color_direct` в `video.cc`; Mode 5 рисует
+  160x128, правый и нижний край остаются backdrop. Mode 4 идёт по 4
+  индекса за 32-битное чтение и два 32-битных store; Mode 3/5 — по два
+  пикселя за чтение.
+- Побитовость при `BLDCNT == 0` держится и в ветке Mode 4 с полупрозрачными
+  OBJ (`merge_blend<OBJ_BLEND>`): при нулевых flags `force_blend`/`do_blend`
+  невозможны, и merge сводится к тому же `palette_ram_converted[..]`.
+- `me_render_glue.cc`: `me_fast_bitmap(cap, me_out)` (`noinline`, 1 332 B в
+  PRX) перед `me_replay_lines(cap, NULL, 1)`; если путь отказал, replay как
+  раньше. EBOOT-часть не менялась (`layout.lock` без отличий).
+- Если DRIV3R держит OBJ включённым для HUD/спидометра, такие кадры уйдут в
+  fallback — это сразу видно по `me_busy_us` в `perf_log.csv`. Поддержка
+  OBJ поверх быстрого фона — отдельный шаг, если замер покажет нужду.
+
+### Тест
+
+`tools/test_me_fast_bitmap.c` (в наборе `video_buffers`, в обоих пиксельных
+форматах): Mode 3/4/5 × страницы 0/1 × NATIVE/GBA/BW против модели того, что
+рисует `video.cc` для того же кадра; backdrop; геометрия Mode 5; строка 160
+не трогается; отказы: mid-frame log, overflow, OBJ, WIN0/1/OBJ, forced
+blank, BG2 off, mode 0/2, смена page bit посреди кадра, `BLDCNT`, mosaic,
+`BG2PA/PB/PC/PD`, `BG2X/Y`, per-line reload X/Y.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers` (вкл. `test_scale2x`, `test_display_profiles`, новый `test_me_fast_bitmap`), `ctl_map`, `sleep_power`, `ff`, `fe_readme` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `6455957a49fbc0e74363c00d8fcb117ab62c2fc149ffa16891fb98b096de4921` (пересобран; код EBOOT в шаге не менялся) |
+| `gbadhoc_me.prx` | 164 642 B, SHA256 `e23a761b5d7858870f5a96e1e4a8830f17f2d4c56df38929112a6499454f5ec3` (+1 440 B; `me_fast_bitmap` 1 332 B) |
+| `gpsp_adhoc.elf` | 7 607 560 B, md5 `ed98da11a588780d7bc5c60de611e89f` |
+| `layout.lock` | `release:ok`, без `--spend-page`, 77 записей, 0 отличий (пины не двигались) |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

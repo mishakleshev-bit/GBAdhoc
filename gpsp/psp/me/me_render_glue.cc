@@ -31,6 +31,7 @@ extern "C" {
 #define SCALE2X_ME_CACHE
 #endif
 #include "../scale2x.h"     /* the shared 2x kernels (host tests run them too) */
+#include "me_fast_bitmap.h" /* the static bitmap 3/4/5 fast path (host test too) */
 
 /* Must match gba_memory.h -- the ME does not include it. */
 #define VRAM_DIRTY_SHIFT 10
@@ -111,6 +112,31 @@ static __attribute__((noinline)) void me_run_scale2x_sharp(const u16 *src,
 {
    scale2x_sharp_rgb565(src, ME_SCALE2X_W, ME_SCALE2X_H, GBA_SCREEN_PITCH,
                         dst, dst_pitch);
+}
+
+/* A STATIC PLAIN BITMAP FRAME, DRAWN WITHOUT THE TEMPLATE RENDERER (Step 3.1):
+ * modes 3/4/5 with only BG2, no OBJ, no window, no colour effect and an
+ * identity affine transform on every line.  me_fast_bitmap.h holds the
+ * checks and the loops; this names the engine's inputs.  Returns 1 when it
+ * drew the frame -- the caller then skips the replay -- and 0 to replay.
+ * noinline: it runs once a frame and must stay compact (16 KiB I-cache). */
+static __attribute__((noinline)) int me_fast_bitmap(const me_capture_frame *cap,
+                                                   u16 *out)
+{
+   return mfb_draw(cap->ioregs,
+                   cap->affine_seed,
+#if ME_AFFINE_LINES
+                   cap->affine_line,
+#else
+                   NULL,
+#endif
+#if ME_MIDFRAME_LOG
+                   cap->log_n, cap->log_flags,
+#else
+                   0, 0,
+#endif
+                   out, me_work_vram, palette_ram_converted,
+                   video_color_mode, video_color_lut);
 }
 
 /* ME_CMD_RENDER entry (called from me_dispatch with the command's seq).
@@ -261,7 +287,8 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    /* The shared loop (video.cc): per-line registers and, with
     * ME_AFFINE_LINES, the per-line affine reference.  The desktop models
     * (ME_CAP_VALIDATE, ME_TIMING_SIM) run this same function. */
-   me_replay_lines(cap, NULL, 1);
+   if (!me_fast_bitmap(cap, me_out))
+      me_replay_lines(cap, NULL, 1);
 
    /* The 1x side: nothing when the host wants this frame only at 2x (the 2x
     * kernel below reads me_out directly), else the pitched copy of me_out,

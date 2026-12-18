@@ -641,6 +641,14 @@ def suites(env: Env, baseline: Path | None):
           # edge clamping, the +1 edge copies, canaries.
           "gcc -std=gnu99 -w tools/test_scale2x.c -o /tmp/t_s2x && "
           "/tmp/t_s2x && "
+          # The ME's static-bitmap fast path (psp/me/me_fast_bitmap.h):
+          # modes 3/4/5 on both pages, the backdrop, the colour model and
+          # every refusal condition, against the renderer's own semantics;
+          # in the ME's pixel format too.
+          "gcc -std=gnu99 -O2 -Wall -Wextra -Werror "
+          "-o /tmp/t_mfb tools/test_me_fast_bitmap.c && /tmp/t_mfb && "
+          "gcc -std=gnu99 -O2 -Wall -Wextra -Werror -DUSE_PSP_RGB565_FORMAT "
+          "-o /tmp/t_mfb565 tools/test_me_fast_bitmap.c && /tmp/t_mfb565 && "
           # Filters v2's Colour row: the model video.cc and the ME run
           # (video_color.h) against gba_cc_lut, both pixel orders; and the
           # three-row config mapping (it also rides in the ff suite, whose
