@@ -1045,6 +1045,231 @@ static void test_mode0_compose(void)
 }
 
 
+/* ---- windows and colour effects (Step 4.3a) ------------------------------ */
+
+/* video.cc's predicates, written out independently of ge_ppu.h. */
+static int ref_win_x(int x, unsigned h)
+{
+   int l = (int)(h >> 8), r = (int)(h & 0xFF);
+   if (l == r)
+      return 0;
+   if (l < r)
+      return x >= l && x < r;
+   return x < r || x >= l;
+}
+static int ref_win_y(int y, unsigned v)
+{
+   int t = (int)(v >> 8), b = (int)(v & 0xFF);
+   if (t > 227)
+      return 0;
+   if (b > 227)
+      return 1;
+   if (t > b)
+      return y > t || y <= b;
+   return y >= t && y < b;
+}
+/* The nested passes: WIN0 wraps WIN1 wraps WINOUT. */
+static unsigned ref_win_mask(int x, int y)
+{
+   unsigned d = ioregs[0][GE_REG_DISPCNT];
+   unsigned m = ioregs[0][GE_REG_WINOUT] & 0x3F;
+   if ((d & 0x4000u) && ref_win_y(y, ioregs[0][GE_REG_WIN1V]) &&
+       ref_win_x(x, ioregs[0][GE_REG_WIN1H]))
+      m = (ioregs[0][GE_REG_WININ] >> 8) & 0x3F;
+   if ((d & 0x2000u) && ref_win_y(y, ioregs[0][GE_REG_WIN0V]) &&
+       ref_win_x(x, ioregs[0][GE_REG_WIN0H]))
+      m = ioregs[0][GE_REG_WININ] & 0x3F;
+   return m;
+}
+
+/* Every pixel covered exactly once by the rect partition, with the mask the
+ * nested passes give it. */
+static void check_win_rects(void)
+{
+   ge_ppu_win_rect r[GE_PPU_WIN_RECTS];
+   int n = ge_ppu_window_rects(ioregs, 0, GE_PPU_LINES, r, GE_PPU_WIN_RECTS);
+   int x, y, i;
+   CHECK(n > 0, "window partition overflowed");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      for (x = 0; x < 240; x++)
+      {
+         int hits = 0;
+         unsigned m = 0;
+         for (i = 0; i < n; i++)
+            if (x >= r[i].x0 && x < r[i].x1 && y >= r[i].y0 && y < r[i].y1)
+            {
+               hits++;
+               m = r[i].mask;
+            }
+         CHECK(hits == 1, "a pixel is covered twice or not at all");
+         CHECK(m == ref_win_mask(x, y), "a pixel has the wrong window mask");
+      }
+}
+
+static void test_windows(void)
+{
+   int y;
+   /* Constant WIN0 with all layers inside and a few outside. */
+   mode0_setup(0, 0, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] |= 0x2000;
+      ioregs[y][GE_REG_WIN0H] = (uint16_t)((20 << 8) | 180);
+      ioregs[y][GE_REG_WIN0V] = (uint16_t)((30 << 8) | 100);
+      ioregs[y][GE_REG_WININ] = 0x3F;
+      ioregs[y][GE_REG_WINOUT] = 0x05;
+   }
+   CHECK(check(0, 0) == 0, "constant WIN0 refused");
+   check_win_rects();
+   /* Wrap-around: left > right is the inverted window. */
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_WIN0H] = (uint16_t)((200 << 8) | 50);
+   CHECK(check(0, 0) == 0, "wrapped WIN0 refused");
+   check_win_rects();
+   /* x2 > 240 clamps, y2 > 160 clamps, and the reversed Y range. */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_WIN0H] = (uint16_t)((10 << 8) | 250);
+      ioregs[y][GE_REG_WIN0V] = (uint16_t)((120 << 8) | 40);
+   }
+   CHECK(check(0, 0) == 0, "clamped/reversed WIN0 refused");
+   check_win_rects();
+   /* The empty window (left == right) and a top past the screen: nothing
+    * inside, the whole line is WINOUT. */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_WIN0H] = (uint16_t)((70 << 8) | 70);
+      ioregs[y][GE_REG_WIN0V] = (uint16_t)((250 << 8) | 20);
+   }
+   CHECK(check(0, 0) == 0, "empty WIN0 refused");
+   check_win_rects();
+   /* WIN0 nested in WIN1: WIN0 wins where both apply. */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] |= 0x4000;
+      ioregs[y][GE_REG_WIN0H] = (uint16_t)((0 << 8) | 120);
+      ioregs[y][GE_REG_WIN0V] = (uint16_t)((0 << 8) | 100);
+      ioregs[y][GE_REG_WIN1H] = (uint16_t)((60 << 8) | 200);
+      ioregs[y][GE_REG_WIN1V] = (uint16_t)((50 << 8) | 150);
+      ioregs[y][GE_REG_WININ] = 0x0A0A;
+      ioregs[y][GE_REG_WINOUT] = 0x1F1F;
+   }
+   CHECK(check(0, 0) == 0, "WIN0+WIN1 refused");
+   check_win_rects();
+   CHECK(ge_ppu_win_mask(ioregs, 100, 80) == 0x0A, "WIN0 inside");
+   CHECK(ge_ppu_win_mask(ioregs, 150, 80) == 0x0A, "WIN1 inside");
+   CHECK(ge_ppu_win_mask(ioregs, 220, 80) == 0x1F, "WINOUT");
+   /* The OBJ window is still refused, and a mid-frame window write too. */
+   mode0_setup(0, 0, 0);
+   ioregs[50][GE_REG_DISPCNT] |= 0x8000;
+   CHECK(check(0, 0) == GE_WHY_WIN, "OBJ window accepted");
+   mode0_setup(0, 0, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x2000;
+   ioregs[50][GE_REG_WIN0H] = 0x2810;
+   CHECK(check(0, 0) == GE_WHY_WIN, "mid-frame WIN0H accepted");
+   /* Windowed bitmap mode too (the same rects, checked for Mode 4). */
+   setup_mode(4, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] |= 0x2000;
+      ioregs[y][GE_REG_WIN0H] = (uint16_t)((30 << 8) | 90);
+      ioregs[y][GE_REG_WIN0V] = (uint16_t)((10 << 8) | 70);
+      ioregs[y][GE_REG_WININ] = 0x15;
+      ioregs[y][GE_REG_WINOUT] = 0x3F;
+   }
+   CHECK(check(0, 0) == 0, "windowed Mode 4 refused");
+   check_win_rects();
+}
+
+static void test_bld(void)
+{
+   int y;
+   /* mode 0: no effect */
+   mode0_setup(0, 0, 0);
+   CHECK(check(0, 0) == 0 && plan.bld.mode == 0 && !plan.bld.apply,
+         "a plain frame wants an effect");
+   /* Alpha, 100 % / 0 %: nothing to do */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_BLDCNT] = 0x0051;   /* alpha, BG0 + OBJ 1st */
+      ioregs[y][GE_REG_BLDALPHA] = (uint16_t)((0 << 8) | 16);
+   }
+   CHECK(check(0, 0) == 0 && plan.bld.mode == 1 && !plan.bld.apply,
+         "EVA 16 / EVB 0 should need no blend");
+   /* Metroid Fusion's 0x3e41: BG0 1st, BG1/BG2/BG3/OBJ/BD 2nd */
+   mode0_setup(0, 0, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x0F00;
+      ioregs[y][GE_REG_BG0CNT] = 3;
+      ioregs[y][GE_REG_BG1CNT] = 2;
+      ioregs[y][GE_REG_BG2CNT] = 1;
+      ioregs[y][GE_REG_BG3CNT] = 0;
+      ioregs[y][GE_REG_BLDCNT] = 0x3E41;
+      ioregs[y][GE_REG_BLDALPHA] = (uint16_t)((8 << 8) | 8);
+   }
+   CHECK(check(0, 0) == 0, "0x3e41 refused");
+   CHECK(plan.bld.mode == 1 && plan.bld.apply && plan.bld.eva == 8,
+         "0x3e41 planned");
+   /* A mismatched case: the OBJ is the 1st target but the layers below it
+    * are not all 2nd targets */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x1F00;
+      ioregs[y][GE_REG_BLDCNT] = 0x0250;   /* OBJ 1st, BG1 2nd */
+      ioregs[y][GE_REG_BLDALPHA] = (uint16_t)((8 << 8) | 8);
+   }
+   oam[0] = 20; oam[1] = 30; oam[2] = 0;
+   CHECK(check(0, 0) == GE_WHY_BLD, "0x0250 accepted with BG0/BG2/BG3/BD on");
+   /* ...and once every layer below the OBJ is a 2nd target, it is drawable */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x1400;   /* BG2 + OBJ */
+      ioregs[y][GE_REG_BLDCNT] = 0x2450;   /* OBJ 1st; BG2 + BD 2nd */
+   }
+   CHECK(check(0, 0) == 0, "OBJ over a 2nd target refused");
+   CHECK(plan.bld.apply, "OBJ blend not planned");
+   /* A mid-frame BLDCNT change refuses */
+   mode0_setup(0, 0, 0);
+   ioregs[80][GE_REG_BLDCNT] = 0x0040;
+   CHECK(check(0, 0) == GE_WHY_BLD, "mid-frame BLDCNT accepted");
+   /* White fade: every layer + backdrop 1st target */
+   mode0_setup(0, 0, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_BLDCNT] = 0x00BF;   /* 0x80 | all 1st targets */
+      ioregs[y][GE_REG_BLDY] = 10;
+   }
+   CHECK(check(0, 0) == 0, "full white fade refused");
+   CHECK(plan.bld.mode == 2 && plan.bld.apply && plan.bld.fade &&
+         plan.bld.evy == 10, "white fade planned");
+   /* EVY 0 is a no-op */
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDY] = 0;
+   CHECK(check(0, 0) == 0 && !plan.bld.apply, "EVY 0 wants a fade");
+   /* A layer left out of the 1st targets cannot be faded exactly */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_BLDCNT] = 0x009F;   /* BG0..BG3 + BD, no OBJ */
+      ioregs[y][GE_REG_BLDY] = 10;
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+      oam[y % 128 * 4] = 0x0200;
+   }
+   oam[0] = 20; oam[1] = 30; oam[2] = 0;
+   CHECK(check(0, 0) == GE_WHY_BLD, "partial fade accepted");
+   /* Black fade in a bitmap mode */
+   setup_mode(4, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_BLDCNT] = 0x00E4;   /* black, BG2 + BD 1st */
+      ioregs[y][GE_REG_BLDY] = 16;
+   }
+   CHECK(check(0, 0) == 0, "black fade refused");
+   CHECK(plan.bld.mode == 3 && plan.bld.fade, "black fade planned");
+}
+
+
 int main(void)
 {
    test_clean();
@@ -1064,6 +1289,8 @@ int main(void)
    test_mode0_tile_copy();
    test_mode0_order();
    test_mode0_compose();
+   test_windows();
+   test_bld();
    test_decode();
    test_affine_decode();
    test_fast_decode_matches();

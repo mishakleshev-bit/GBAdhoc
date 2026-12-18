@@ -231,7 +231,11 @@ static int link_session_any(void);    /* below, beside the link UI */
  * feature: the frame loop sums the counters and the cold writer below
  * appends them, opening and closing the file every second so a console
  * switched off mid-run keeps every row before it (batt_log.csv's rule).
- * Times are integer microseconds. */
+ * Times are integer microseconds.
+ *
+ * The file starts with one `# session` line per game boot (build, local time,
+ * game), after the column header when the file is new; `#` lines are
+ * comments, so every existing CSV reader still sees only its columns. */
 typedef struct perf_win
 {
    unsigned start_us;      /* window opened (0: the next frame opens one) */
@@ -247,6 +251,17 @@ typedef struct perf_win
    unsigned smc0, dma0;    /* flush counters at window open */
 } perf_win;
 static perf_win g_perf;
+
+/* The row header; the session line and every row follow it. */
+#define PERF_CSV_HEADER \
+   "t_s,mhz,smooth,emu_fps,drw_fps,core_us,me_wait_us," \
+   "me_busy_us,gu_us,smc,dma,gba_mode,bld_mode,ge_why," \
+   "ge_chk,ge_dec,ge_bld,ge_end,ge_bands,ge_nobj,ge_aff," \
+   "ge_syncs,ge_opv,ge_bldc\n"
+
+#ifndef PERF_BUILD_TAG
+#define PERF_BUILD_TAG "dev"
+#endif
 
 static inline __attribute__((always_inline)) void perf_core_add(unsigned us)
 {
@@ -296,16 +311,47 @@ static void perf_log_write(unsigned t_s, int mhz, int smooth,
       return;
    fseek(f, 0, SEEK_END);
    if (ftell(f) == 0)
-      fprintf(f, "t_s,mhz,smooth,emu_fps,drw_fps,core_us,me_wait_us,"
-                 "me_busy_us,gu_us,smc,dma,gba_mode,bld_mode,ge_why,"
-                 "ge_chk,ge_dec,ge_bld,ge_end,ge_bands,ge_nobj,ge_aff,"
-                 "ge_syncs,ge_opv,ge_bldc\n");
+      fputs(PERF_CSV_HEADER, f);
    fprintf(f, "%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,0x%x,"
            "%u,%u,%u,%u,%u,%u,%u,%u,%u,0x%x\n",
            t_s, mhz, smooth, emu_fps, drw_fps, core_us, me_wait_us,
            me_busy_us, gu_us, smc, dma, gba_mode, bld_mode, ge_why,
            gp->chk_us, gp->dec_us, gp->bld_us, gp->end_us, gp->bands,
            gp->nobj, gp->aff_n, gp->syncs, gp->obj_pv, gp->bldc);
+   fclose(f);
+}
+
+/* Cold: one `# session` line per game boot, naming the build, the local time
+ * and the game (the ROM's basename), with the column header first when the
+ * file is new.  The line starts with '#', so it is a comment to every CSV
+ * reader (and a game name with a comma cannot break the columns). */
+__attribute__((section(".text.sorted.fe_perf"), noinline))
+static void perf_log_session(const char *rom_path)
+{
+   extern char g_dir_base[];
+   char path[192], stamp[40];
+   const char *base = rom_path, *p;
+   ScePspDateTime dt;
+   FILE *f;
+
+   for (p = rom_path; *p; p++)
+      if (*p == '/' || *p == '\\')
+         base = p + 1;
+   if (sceRtcGetCurrentClockLocalTime(&dt) < 0)
+      snprintf(stamp, sizeof(stamp), "0000-00-00 00:00:00");
+   else
+      snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d %02d:%02d:%02d",
+               (int)dt.year, (int)dt.month, (int)dt.day,
+               (int)dt.hour, (int)dt.minute, (int)dt.second);
+   snprintf(path, sizeof(path), "%s/perf_log.csv", g_dir_base);
+   f = fopen(path, "a");
+   if (!f)
+      return;
+   fseek(f, 0, SEEK_END);
+   if (ftell(f) == 0)
+      fputs(PERF_CSV_HEADER, f);
+   fprintf(f, "# session build=%s time=%s game=%s\n",
+           PERF_BUILD_TAG, stamp, base);
    fclose(f);
 }
 

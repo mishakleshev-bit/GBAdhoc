@@ -84,9 +84,28 @@
 #define GE_REG_BG2PB   0x11
 #define GE_REG_BG2PC   0x12
 #define GE_REG_BG2PD   0x13
+#define GE_REG_BG2X_L  0x14
+#define GE_REG_BG2X_H  0x15
+#define GE_REG_BG2Y_L  0x16
+#define GE_REG_BG2Y_H  0x17
+#define GE_REG_BG3PA   0x18
+#define GE_REG_BG3PB   0x19
+#define GE_REG_BG3PC   0x1A
+#define GE_REG_BG3PD   0x1B
+#define GE_REG_BG3X_L  0x1C
+#define GE_REG_BG3X_H  0x1D
+#define GE_REG_BG3Y_L  0x1E
+#define GE_REG_BG3Y_H  0x1F
+#define GE_REG_WIN0H   0x20
+#define GE_REG_WIN1H   0x21
+#define GE_REG_WIN0V   0x22
+#define GE_REG_WIN1V   0x23
+#define GE_REG_WININ   0x24
+#define GE_REG_WINOUT  0x25
 #define GE_REG_MOSAIC  0x26
 #define GE_REG_BLDCNT  0x28
 #define GE_REG_BLDALPHA 0x29
+#define GE_REG_BLDY    0x2A
 
 /* video.h's ME_LOGF_OVERFLOW and ME_LOG_* regions. */
 #define GE_LOGF_OVERFLOW 1u
@@ -167,11 +186,32 @@ typedef struct ge_ppu_obj
    uint8_t  vis_w, vis_h;
 } ge_ppu_obj;
 
+/* Step 4.3a: one disjoint window segment -- a rectangle of the screen and the
+ * 6-bit GBA enable mask it draws with (bits 0-3 BG0-3, 4 OBJ, 5 SFX). */
+#define GE_PPU_WIN_RECTS 16
+typedef struct ge_ppu_win_rect
+{
+   uint8_t x0, y0, x1, y1;
+   uint8_t mask;
+} ge_ppu_win_rect;
+
+/* Step 4.3a: the frame's colour effect, decided to be drawable exactly.
+ * mode is BLDCNT's 0 none / 1 alpha / 2 white / 3 black; apply says the GE
+ * has something to do (blend a 1st target, or fade); fade says draw the
+ * white/black quad over every SFX rect.  t1/t2 are BLDCNT's 1st and 2nd
+ * target masks; eva/evb/evy are clamped to 0..16. */
+typedef struct ge_ppu_bld
+{
+   uint8_t mode, apply, fade;
+   uint8_t eva, evb, evy;
+   uint8_t t1, t2;
+} ge_ppu_bld;
+
 typedef struct ge_ppu_plan
 {
    ge_ppu_bands bands;
    uint16_t     pal0[512];   /* the palette line 0 draws with            */
-   uint8_t      mode;       /* 0, 3, 4 or 5                             */
+   uint8_t      mode;       /* 0, 1, 2, 3, 4 or 5                        */
    int          bg2_prio;   /* BG2CNT & 3                              */
    int          obj_1d;     /* DISPCNT & 0x40                          */
    int          obj_on;     /* DISPCNT & 0x1000                        */
@@ -183,6 +223,8 @@ typedef struct ge_ppu_plan
    uint32_t     bldc;       /* first blend refusal: line << 16 | BLDCNT */
    int          nobj;
    ge_ppu_obj   obj[128];
+   /* Step 4.3a: windows (WIN0/WIN1, OBJWIN still refused) and the effect. */
+   ge_ppu_bld   bld;
    /* Mode 0 (Step 4.2a): the four text BG layers, constant over the frame. */
    uint8_t      bg_mask;       /* DISPCNT & 0x0F00 >> 8                 */
    uint8_t      bg_prio[4];
@@ -802,6 +844,218 @@ static inline int ge_ppu_mode0_bands(const ge_ppu_input *in, ge_ppu_plan *p)
    return 0;
 }
 
+/* ---- windows (Step 4.3a) -------------------------------------------------
+ *
+ * video.cc's own semantics, reproduced exactly: WIN0 is checked first, then
+ * WIN1, then WINOUT; a Y range whose top is past the screen hides the window
+ * and one whose bottom is past it shows the window (in_window_y's 227
+ * quirks); a left > right rectangle is the inverted window, left == right is
+ * empty.  Only the OBJ window is refused (DISPCNT bit 15).
+ */
+static inline int ge_ppu_win_in_y(int y, unsigned vreg)
+{
+   unsigned top = vreg >> 8, bot = vreg & 0xFFu;
+   if (top > 227u)
+      return 0;
+   if (bot > 227u)
+      return 1;
+   if (top > bot)
+      return y > (int)top || y <= (int)bot;
+   return y >= (int)top && y < (int)bot;
+}
+
+static inline int ge_ppu_win_in_x(int x, unsigned hreg)
+{
+   unsigned l = hreg >> 8, r = hreg & 0xFFu;
+   if (l == r)
+      return 0;
+   if (l < r)
+      return (unsigned)x >= l && (unsigned)x < r;
+   return (unsigned)x < r || (unsigned)x >= l;
+}
+
+/* The enable mask at one pixel: WIN0's WININ byte, else WIN1's, else WINOUT
+ * (the nested passes of video.cc's render_scanline_window). */
+static inline unsigned ge_ppu_win_mask(const uint16_t (*ir)[GE_PPU_IOREGS],
+                                       int x, int y)
+{
+   uint16_t d = ir[0][GE_REG_DISPCNT];
+   if ((d & 0x2000u) && ge_ppu_win_in_y(y, ir[0][GE_REG_WIN0V]) &&
+       ge_ppu_win_in_x(x, ir[0][GE_REG_WIN0H]))
+      return ir[0][GE_REG_WININ] & 0x3Fu;
+   if ((d & 0x4000u) && ge_ppu_win_in_y(y, ir[0][GE_REG_WIN1V]) &&
+       ge_ppu_win_in_x(x, ir[0][GE_REG_WIN1H]))
+      return (ir[0][GE_REG_WININ] >> 8) & 0x3Fu;
+   return ir[0][GE_REG_WINOUT] & 0x3Fu;
+}
+
+static inline void ge_ppu_win_sort(int *v, int n)
+{
+   int i, j;
+   for (i = 1; i < n; i++)
+      for (j = i; j > 0 && v[j - 1] > v[j]; j--)
+      {
+         int t = v[j];
+         v[j] = v[j - 1];
+         v[j - 1] = t;
+      }
+}
+
+/* Partition [0, 240) x [y0, y1) into disjoint rectangles of one enable mask
+ * each: the X and Y cuts of the active windows, merged while the mask holds.
+ * Returns the count, -1 when `cap` is too small.  With no window active the
+ * whole band is one rect with every layer and SFX on (0x3F), as
+ * render_scanline_conditional's default flags. */
+static inline int ge_ppu_window_rects(const uint16_t (*ir)[GE_PPU_IOREGS],
+                                      int y0, int y1,
+                                      ge_ppu_win_rect *out, int cap)
+{
+   uint16_t d = ir[0][GE_REG_DISPCNT];
+   int xs[6], ys[10];
+   int nx = 0, ny = 0, n = 0, i, j, y, k, same = 1;
+
+   if (!(d & 0x6000u))
+   {
+      if (cap < 1)
+         return -1;
+      out[0].x0 = 0; out[0].y0 = (uint8_t)y0;
+      out[0].x1 = 240; out[0].y1 = (uint8_t)y1;
+      out[0].mask = 0x3F;
+      return 1;
+   }
+   xs[nx++] = 0;
+   xs[nx++] = 240;
+   for (i = 0; i < 2; i++)
+   {
+      uint16_t h;
+      if (!(d & (0x2000u << i)))
+         continue;
+      h = ir[0][GE_REG_WIN0H + i];
+      for (j = 0; j < 2; j++)
+      {
+         int c = j ? (int)(h & 0xFFu) : (int)(h >> 8);
+         if (c > 0 && c < 240)
+            xs[nx++] = c;
+      }
+   }
+   ge_ppu_win_sort(xs, nx);
+   for (i = 1, k = 1; i < nx; i++)
+      if (xs[i] != xs[k - 1])
+         xs[k++] = xs[i];
+   nx = k;
+
+   ys[ny++] = y0;
+   for (y = y0 + 1; y < y1; y++)
+      if (ge_ppu_win_in_y(y, ir[0][GE_REG_WIN0V]) !=
+             ge_ppu_win_in_y(y - 1, ir[0][GE_REG_WIN0V]) ||
+          ge_ppu_win_in_y(y, ir[0][GE_REG_WIN1V]) !=
+             ge_ppu_win_in_y(y - 1, ir[0][GE_REG_WIN1V]))
+         ys[ny++] = y;
+   ys[ny++] = y1;
+
+   for (j = 0; j + 1 < ny; j++)
+      for (i = 0; i + 1 < nx; i++)
+      {
+         unsigned mask = ge_ppu_win_mask(ir, xs[i], ys[j]);
+         if (n && out[n - 1].y0 == ys[j] && out[n - 1].y1 == ys[j + 1] &&
+             out[n - 1].x1 == xs[i] && out[n - 1].mask == mask)
+            out[n - 1].x1 = (uint8_t)xs[i + 1];
+         else
+         {
+            if (n >= cap)
+               return -1;
+            out[n].x0 = (uint8_t)xs[i]; out[n].y0 = (uint8_t)ys[j];
+            out[n].x1 = (uint8_t)xs[i + 1]; out[n].y1 = (uint8_t)ys[j + 1];
+            out[n].mask = (uint8_t)mask;
+            n++;
+         }
+      }
+   /* One mask everywhere (a full-screen WIN0, or WINOUT covering all):
+    * collapse to the band. */
+   for (i = 1; i < n; i++)
+      if (out[i].mask != out[0].mask)
+         same = 0;
+   if (same && n)
+   {
+      out[0].x0 = 0; out[0].x1 = 240;
+      out[0].y0 = (uint8_t)y0; out[0].y1 = (uint8_t)y1;
+      n = 1;
+   }
+   return n;
+}
+
+/* Decide the frame's colour effect: no-op, exactly drawable, or refusal.
+ * `layers` is the set of active layers (bits 0-3 BG, 4 OBJ).  Fills
+ * p->bld and returns 1 when it must be refused (the caller reports
+ * GE_WHY_BLD).  Exactness is the rule:
+ *   - alpha (mode 1): at most one active layer may be a 1st target, and
+ *     everything that can sit below it -- the other layers and the
+ *     backdrop -- must be a 2nd target.  EVA 16 / EVB 0 is a no-op.
+ *   - white/black (modes 2/3): every active layer AND the backdrop must be
+ *     a 1st target, so one fade quad over the picture is the whole effect.
+ *     EVY 0 is a no-op. */
+static inline int ge_ppu_bld_plan(const ge_ppu_input *in, ge_ppu_plan *p,
+                                 unsigned layers)
+{
+   uint16_t b0 = in->ioregs[0][GE_REG_BLDCNT];
+   uint16_t a0 = in->ioregs[0][GE_REG_BLDALPHA];
+   uint16_t yr = in->ioregs[0][GE_REG_BLDY];
+   unsigned mode = (b0 >> 6) & 3u;
+   int y, uniform = 1;
+
+   p->bld.mode = (uint8_t)mode;
+   p->bld.t1 = (uint8_t)(b0 & 0x3Fu);
+   p->bld.t2 = (uint8_t)((b0 >> 8) & 0x3Fu);
+   p->bld.eva = (uint8_t)((a0 & 0x1Fu) > 16u ? 16u : (a0 & 0x1Fu));
+   p->bld.evb = (uint8_t)(((a0 >> 8) & 0x1Fu) > 16u ? 16u : ((a0 >> 8) & 0x1Fu));
+   p->bld.evy = (uint8_t)((yr & 0x1Fu) > 16u ? 16u : (yr & 0x1Fu));
+   p->bld.apply = 0;
+   p->bld.fade = 0;
+   for (y = 1; y < GE_PPU_LINES; y++)
+      if (in->ioregs[y][GE_REG_BLDCNT] != b0 ||
+          (mode == 1u && in->ioregs[y][GE_REG_BLDALPHA] != a0) ||
+          (mode >= 2u && in->ioregs[y][GE_REG_BLDY] != yr))
+      {
+         uniform = 0;
+         break;
+      }
+   if (!uniform)
+      return 1;
+   if (mode == 0u)
+      return 0;
+   if (mode == 1u)
+   {
+      unsigned n1 = 0, l, first = 0;
+      if (p->bld.eva >= 16u && p->bld.evb == 0u)
+         return 0;
+      for (l = 0; l < 5; l++)
+         if ((layers & (1u << l)) && (p->bld.t1 & (1u << l)))
+         {
+            n1++;
+            first = l;
+         }
+      if (!n1)
+         return 0;               /* no 1st target above the backdrop */
+      if (n1 > 1)
+         return 1;               /* 1st target over 1st target */
+      if (((p->bld.t2 & (layers & ~(1u << first))) !=
+           (layers & ~(1u << first))) || !(p->bld.t2 & 0x20u))
+         return 1;               /* something below it is not a 2nd target */
+      p->bld.apply = 1;
+      return 0;
+   }
+   if (p->bld.evy == 0)
+      return 0;
+   {
+      unsigned all = layers | 0x20u;     /* the backdrop is always drawn */
+      if ((p->bld.t1 & all) != all)
+         return 1;
+   }
+   p->bld.apply = 1;
+   p->bld.fade = 1;
+   return 0;
+}
+
 /* THE CHECK: fill *plan and return the GE_WHY_* mask (0 = draw it on the GE).
  * Reads only the capture and the line-160 memory; no PSP call. */
 GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
@@ -837,7 +1091,18 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
          why |= GE_WHY_MODE;
       if (d & 0x0080u)
          why |= GE_WHY_BLANK;
-      if (d & 0xE000u)
+      if (d & 0x8000u)
+         why |= GE_WHY_WIN;               /* the OBJ window is refused */
+      /* WIN0/WIN1 are drawn as scissored rects, so their rectangles, masks
+       * and enable bits must hold for the frame. */
+      if (((d ^ d0) & 0x6000u) ||
+          ((d & 0x6000u) &&
+           (r[GE_REG_WIN0H] != in->ioregs[0][GE_REG_WIN0H] ||
+            r[GE_REG_WIN1H] != in->ioregs[0][GE_REG_WIN1H] ||
+            r[GE_REG_WIN0V] != in->ioregs[0][GE_REG_WIN0V] ||
+            r[GE_REG_WIN1V] != in->ioregs[0][GE_REG_WIN1V] ||
+            r[GE_REG_WININ] != in->ioregs[0][GE_REG_WININ] ||
+            r[GE_REG_WINOUT] != in->ioregs[0][GE_REG_WINOUT])))
          why |= GE_WHY_WIN;
       if ((d ^ d0) & 0x1000u)
          why |= GE_WHY_OBJ_DISPCNT;        /* OBJ enabled mid-frame  */
@@ -966,6 +1231,15 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
          else if (r > 0)
             plan->st_obj |= plan->obj[plan->nobj++].st;
       }
+   }
+   /* Colour effect (Step 4.3a): no-op, exactly drawable, or refused. */
+   {
+      unsigned layers = (mode == 0u ? (unsigned)plan->bg_mask : 0x04u) |
+                        ((plan->obj_on && plan->nobj) ? 0x10u : 0u);
+      if (ge_ppu_bld_plan(in, plan, layers))
+         bld_line = bld_line < GE_PPU_LINES ? bld_line : 0;
+      else
+         bld_line = GE_PPU_LINES;
    }
    /* A semi-transparent OBJ is drawn with one EVA/EVB pair and one target
     * mask; per-line changes of either are not followed. */

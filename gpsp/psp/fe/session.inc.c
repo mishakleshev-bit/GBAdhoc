@@ -1040,6 +1040,10 @@ static __attribute__((noinline, section(".text.fe_cold.session_load"))) int sess
     * owns that RAM); the writer thread only writes the copy it is handed
     * (fe_host.c, gb_save_flush_periodic). */
    io_thread_start();
+   /* A fresh game starts its own perf_log window: one session line and
+    * counters at zero, so its first row is t_s = 1. */
+   perf_log_session(rom_path);
+   memset(&g_perf, 0, sizeof(g_perf));
    return -1;
 }
 

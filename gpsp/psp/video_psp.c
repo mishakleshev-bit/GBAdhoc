@@ -3162,6 +3162,14 @@ GE_PPU_COMPACT void ge_ppu_target_end(void)
    sceGuTexWrap(GU_CLAMP, GU_CLAMP);
 }
 
+/* A clipped rectangle of the target: the band, cut by a window rect.  Every
+ * pass draws inside one and re-issues its scissor after ge_ppu_room, which
+ * may restart the list. */
+typedef struct ge_clip
+{
+   int x0, y0, x1, y1;
+} ge_clip;
+
 /* Room in the list for `words` more commands: at the cap, finish and sync
  * this list and open the next one (GU state persists; only the target and
  * scissor have to be re-issued).  gu_list holds 8192 words; the cap leaves
@@ -3195,6 +3203,33 @@ GE_PPU_COMPACT void ge_ppu_fill(int x0, int y0, int x1, int y1, unsigned col)
    v[1].x = (short)x1; v[1].y = (short)y1; v[1].z = 0;
    sceGuDrawArray(GU_SPRITES,
                   GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 2, 0, v);
+}
+
+/* The backdrop over a clip rect. */
+GE_PPU_COMPACT void ge_ppu_fill_rect(const ge_clip *c, unsigned col)
+{
+   ge_ppu_room(16);
+   ge_ppu_fill(c->x0, c->y0, c->x1, c->y1, col);
+}
+
+/* White (mode 2) or black (mode 3) fade over a clip rect: the GE's fixed
+ * blend factors, EVY and 16-EVY, give the GBA's pa + pb arithmetic. */
+GE_PPU_COMPACT void ge_ppu_fade(const ge_clip *c, const ge_ppu_bld *b,
+                               unsigned evy_col, unsigned inv_col)
+{
+   cvtx_t *v;
+   sceGuDisable(GU_TEXTURE_2D);
+   sceGuDisable(GU_ALPHA_TEST);
+   sceGuEnable(GU_BLEND);
+   sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, evy_col, inv_col);
+   ge_ppu_room(24);
+   v = (cvtx_t *)sceGuGetMemory(2 * sizeof(cvtx_t));
+   v[0].color = v[1].color = b->mode == 2u ? 0xFFFFFFFFu : 0xFF000000u;
+   v[0].x = (short)c->x0; v[0].y = (short)c->y0; v[0].z = 0;
+   v[1].x = (short)c->x1; v[1].y = (short)c->y1; v[1].z = 0;
+   sceGuDrawArray(GU_SPRITES,
+                  GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 2, 0, v);
+   sceGuDisable(GU_BLEND);
 }
 
 /* The shared texture state for an indexed source. */
@@ -3241,19 +3276,28 @@ GE_PPU_COMPACT int ge_ppu_apply_abgr(const ge_ppu_log_entry *log, uint32_t from,
    return nbg;
 }
 
-/* Draw the sprites of priorities [pmin, pmax] that reach the band [y0, y1).
+/* A clipped rectangle of the target: the band, cut by a window rect.  Every
+ * pass draws inside one and re-issues its scissor after ge_ppu_room, which
+ * may restart the list. */
+typedef struct ge_clip
+{
+   int x0, y0, x1, y1;
+} ge_clip;
+
+/* Draw the sprites of priorities [pmin, pmax] that reach `c`.
  * Higher-priority-number sprites (further back) first; inside one priority
  * OAM 127 -> 0, so OAM 0 ends up on top, as on the GBA.  The scissor is the
- * band, so a sprite crossing bands is drawn once per band and a
- * semi-transparent one is never blended twice. */
-GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, int y0, int y1,
+ * clip rect, so a sprite crossing rects is drawn once per rect and a
+ * semi-transparent one is never blended twice.  `blend_all` blends every
+ * sprite (a 1st-target OBJ layer under an alpha effect). */
+GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, const ge_clip *c,
                             const uint32_t obj_abgr[256],
-                            unsigned eva_col, unsigned evb_col)
+                            unsigned eva_col, unsigned evb_col, int blend_all)
 {
    ge_ppu_plan *p = &g_ge_ppu_plan;
    int started = 0, i, pr;
 
-   sceGuScissor(0, y0, 240, y1 - y0);
+   sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
    for (pr = pmax; pr >= pmin; pr--)
       for (i = p->nobj - 1; i >= 0; i--)
       {
@@ -3264,8 +3308,8 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, int y0, int y1,
             continue;
          if (!ge_ppu_obj_rect(o, &x0, &oy0, &x1, &oy1))
             continue;
-         sy0 = oy0 > y0 ? oy0 : y0;
-         sy1 = oy1 < y1 ? oy1 : y1;
+         sy0 = oy0 > c->y0 ? oy0 : c->y0;
+         sy1 = oy1 < c->y1 ? oy1 : c->y1;
          if (sy0 >= sy1)
             continue;
          if (o->affine && !ge_ppu_affine_corners(o, xy))
@@ -3279,7 +3323,7 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, int y0, int y1,
             started = 1;
          }
          ge_ppu_room(o->affine ? 40 : 24);
-         if (o->st && p->st_blend)
+         if ((o->st && p->st_blend) || blend_all)
          {
             sceGuEnable(GU_BLEND);
             sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
@@ -3289,7 +3333,7 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, int y0, int y1,
          if (o->affine)
          {
             struct { uint16_t u, v; float x, y, z; } *verts;
-            int j;
+            int j, ax0 = x0 > c->x0 ? x0 : c->x0, ax1 = x1 < c->x1 ? x1 : c->x1;
             verts = sceGuGetMemory(4 * sizeof(*verts));
             for (j = 0; j < 4; j++)
             {
@@ -3299,11 +3343,11 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, int y0, int y1,
                verts[j].y = xy[j][1];
                verts[j].z = 0.0f;
             }
-            sceGuScissor(x0, sy0, x1 - x0, sy1 - sy0);
+            sceGuScissor(ax0, sy0, ax1 - ax0, sy1 - sy0);
             sceGuDrawArray(GU_TRIANGLE_STRIP,
                            GU_TEXTURE_16BIT | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
                            4, 0, verts);
-            sceGuScissor(0, y0, 240, y1 - y0);
+            sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
          }
          else
             sharp_quad(o->tex_x, o->tex_y + (sy0 - oy0),
@@ -3317,49 +3361,19 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, int y0, int y1,
 
 /* Mode 4: the sprites on one side of BG2's priority: `front` = priority <=
  * BG2's (after the bitmap), else > (before it). */
-GE_PPU_COMPACT void ge_ppu_obj_pass(int front, int y0, int y1,
+GE_PPU_COMPACT void ge_ppu_obj_pass(int front, const ge_clip *c,
                             const uint32_t obj_abgr[256],
-                            unsigned eva_col, unsigned evb_col)
+                            unsigned eva_col, unsigned evb_col, int blend_all)
 {
    ge_ppu_plan *p = &g_ge_ppu_plan;
    int pmin = front ? 0 : p->bg2_prio + 1;
    int pmax = front ? p->bg2_prio : 3;
-   ge_ppu_obj_range(pmin, pmax, y0, y1, obj_abgr, eva_col, evb_col);
+   ge_ppu_obj_range(pmin, pmax, c, obj_abgr, eva_col, evb_col, blend_all);
 }
 
 GE_PPU_COMPACT void ge_ppu_bg_quad(int y0, int y1)
 {
    sharp_quad(0, y0, 240, y1, 0, y0, 240, y1);
-}
-
-/* The backdrop over the frame, band by band when palette entry 0 moves: its
- * writes are replayed without touching the layers' CLUTs. */
-GE_PPU_COMPACT void ge_ppu_backdrop_bands(const ge_ppu_plan *p,
-                                  const ge_ppu_log_entry *log,
-                                  unsigned color_mode, const uint16_t *color_lut,
-                                  uint32_t bg0_abgr)
-{
-   int b;
-   if (!p->pal0_moves)
-   {
-      ge_ppu_fill(0, 0, 240, 160, bg0_abgr);
-      return;
-   }
-   {
-      uint32_t kk = p->bands.k0[0];
-      for (b = 0; b < p->bands.n; b++)
-      {
-         int y0 = p->bands.y0[b];
-         int y1 = (b + 1 < p->bands.n) ? p->bands.y0[b + 1] : GE_PPU_LINES;
-         for (; kk < p->bands.k0[b]; kk++)
-            if (ge_ppu_log_region(&log[kk]) == GE_LOG_PAL &&
-                ge_ppu_log_index(&log[kk]) == 0)
-               bg0_abgr = ge_ppu_abgr((uint16_t)log[kk].new_v, 0xFFu,
-                                     color_mode, color_lut);
-         ge_ppu_room(16);
-         ge_ppu_fill(0, y0, 240, y1, bg0_abgr);
-      }
-   }
 }
 
 /* Modes 3/5 (Step 4.1): the GBA's 15-bit bitmap page as the GE's 5650 at the
@@ -3406,47 +3420,69 @@ GE_PPU_COMPACT void ge_ppu_bm_quad(int w, int h, int y0, int y1)
    sharp_quad(0, y0, w, y1, 0, y0, w, y1);
 }
 
-/* Modes 3/5 (Step 4.1): backdrop, sprites and the direct-colour bitmap, in
- * bands when the OBJ palette moves mid-frame.  The bitmap itself never needs
- * a CLUT, so a palette band only re-draws the backdrop and the sprites. */
+/* Modes 3/5 (Step 4.1; windows and effects 4.3a): per band and window rect,
+ * backdrop, sprites and the direct-colour bitmap.  The bitmap is never a
+ * CLUT user, so a palette band only re-draws the backdrop and the sprites;
+ * it blends into the backdrop when it is the 1st target of an alpha effect. */
 GE_PPU_COMPACT void ge_ppu_bitmap_modes(const ge_ppu_plan *plan,
+                               const uint16_t (*ir)[GE_PPU_IOREGS],
                                const ge_ppu_log_entry *log,
                                unsigned color_mode, const uint16_t *color_lut,
                                uint32_t bg_abgr[256], uint32_t obj_abgr[256],
                                uint32_t *bg0_abgr, unsigned eva_col,
-                               unsigned evb_col)
+                               unsigned evb_col, unsigned evy_col,
+                               unsigned inv_col)
 {
    int bw = plan->mode == 3u ? 240 : 160;
    int bh = plan->mode == 3u ? 160 : 128;
    int b;
-   uint32_t k;
+   uint32_t k = plan->bands.k0[0];
 
-   if (!plan->obj_pal_varies)
-   {
-      ge_ppu_backdrop_bands(plan, log, color_mode, color_lut, *bg0_abgr);
-      ge_ppu_obj_pass(0, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
-      ge_ppu_room(40);
-      ge_ppu_bm_quad(bw, bh, 0, GE_PPU_LINES);
-      ge_ppu_obj_pass(1, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
-      return;
-   }
-   k = plan->bands.k0[0];
    for (b = 0; b < plan->bands.n; b++)
    {
       int y0 = plan->bands.y0[b];
       int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1] : GE_PPU_LINES;
+      ge_ppu_win_rect wr[GE_PPU_WIN_RECTS];
+      int nw, w;
+
       if (b)
       {
          ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr, obj_abgr,
                            bg0_abgr, plan->nobj, color_mode, color_lut);
          k = plan->bands.k0[b];
       }
-      ge_ppu_room(16);
-      ge_ppu_fill(0, y0, 240, y1, *bg0_abgr);
-      ge_ppu_obj_pass(0, y0, y1, obj_abgr, eva_col, evb_col);
-      ge_ppu_room(40);
-      ge_ppu_bm_quad(bw, bh, y0, y1);
-      ge_ppu_obj_pass(1, y0, y1, obj_abgr, eva_col, evb_col);
+      nw = ge_ppu_window_rects(ir, y0, y1, wr, GE_PPU_WIN_RECTS);
+      for (w = 0; w < nw; w++)
+      {
+         ge_clip c;
+         unsigned wm = wr[w].mask;
+         int blend_obj = (wm & 0x20) && plan->bld.apply &&
+                         plan->bld.mode == 1 && (plan->bld.t1 & 0x10);
+         c.x0 = wr[w].x0; c.y0 = wr[w].y0;
+         c.x1 = wr[w].x1; c.y1 = wr[w].y1;
+         ge_ppu_fill_rect(&c, *bg0_abgr);
+         if (wm & 0x10)
+            ge_ppu_obj_pass(0, &c, obj_abgr, eva_col, evb_col, blend_obj);
+         if (wm & 0x04)
+         {
+            int blend = (wm & 0x20) && plan->bld.apply &&
+                        plan->bld.mode == 1 && (plan->bld.t1 & 0x04);
+            ge_ppu_room(40);
+            sceGuScissor(c.x0, c.y0, c.x1 - c.x0, c.y1 - c.y0);
+            if (blend)
+            {
+               sceGuEnable(GU_BLEND);
+               sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
+            }
+            ge_ppu_bm_quad(bw, bh, c.y0, c.y1);
+            if (blend)
+               sceGuDisable(GU_BLEND);
+         }
+         if (wm & 0x10)
+            ge_ppu_obj_pass(1, &c, obj_abgr, eva_col, evb_col, blend_obj);
+         if ((wm & 0x20) && plan->bld.apply && plan->bld.fade)
+            ge_ppu_fade(&c, &plan->bld, evy_col, inv_col);
+      }
    }
 }
 
@@ -3504,9 +3540,10 @@ GE_PPU_COMPACT void ge_ppu_tile_emit(ge_tile_vtx *v, const ge_ppu_tile *t)
    v[1].x = (int16_t)(t->x + 8); v[1].y = (int16_t)(t->y + 8); v[1].z = 0;
 }
 
-/* Draw the tiles of one bank (-1 = all, for 8 bpp) as one GU_SPRITES call. */
+/* Draw the tiles of one bank (-1 = all, for 8 bpp) as one GU_SPRITES call,
+ * clipped to `c`. */
 GE_PPU_COMPACT void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int bank,
-                                     int y0, int y1)
+                                     const ge_clip *c)
 {
    ge_tile_vtx *v;
    int i, cnt = 0, w = 0;
@@ -3518,7 +3555,7 @@ GE_PPU_COMPACT void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int bank,
    /* 2 vertices of 10 B (u,v,x,y,z) = 5 words a tile, plus the draw call. */
    ge_ppu_room(32 + cnt * 6);
    /* ge_ppu_room may have restarted the list (its scissor is the screen). */
-   sceGuScissor(0, y0, 240, y1 - y0);
+   sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
    if (bank >= 0)
       sceGuClutMode(GU_PSM_8888, 0, 0x0Fu, (unsigned)bank);
    else
@@ -3532,13 +3569,15 @@ GE_PPU_COMPACT void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int bank,
                   cnt * 2, 0, v);
 }
 
-/* One text BG layer of the band [y0, y1). */
+/* One text BG layer of the clip rect, alpha-blended when `blend` (the layer
+ * is the 1st target of the effect and the rect enables SFX). */
 GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
                             const uint16_t (*ir)[GE_PPU_IOREGS],
-                            const uint8_t *vram, int bg, int y0, int y1,
-                            const uint32_t bg_abgr[256])
+                            const uint8_t *vram, int bg, const ge_clip *c,
+                            const uint32_t bg_abgr[256], int blend,
+                            unsigned eva_col, unsigned evb_col)
 {
-   int n = ge_ppu_bg_band(plan, ir, vram, bg, y0, y1, g_ge_tiles,
+   int n = ge_ppu_bg_band(plan, ir, vram, bg, c->y0, c->y1, g_ge_tiles,
                          GE_PPU_TILE_MAX);
    const uint16_t *slot;
    int i;
@@ -3549,12 +3588,17 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
    for (i = 0; i < n; i++)
       g_ge_tiles[i].tile = slot[g_ge_tiles[i].tile];
    ge_ppu_room(320);            /* the CLUT upload below has no room check */
+   if (blend)
+   {
+      sceGuEnable(GU_BLEND);
+      sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
+   }
    if (plan->bg_is8bpp[bg])
    {
       ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
       ge_ppu_tex_t8();
       sceGuTexFlush();
-      ge_ppu_tile_batch(g_ge_tiles, n, -1, y0, y1);
+      ge_ppu_tile_batch(g_ge_tiles, n, -1, c);
    }
    else
    {
@@ -3564,8 +3608,10 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
       ge_ppu_tex_t4();
       sceGuTexFlush();
       for (bank = 0; bank < 16; bank++)
-         ge_ppu_tile_batch(g_ge_tiles, n, bank, y0, y1);
+         ge_ppu_tile_batch(g_ge_tiles, n, bank, c);
    }
+   if (blend)
+      sceGuDisable(GU_BLEND);
 }
 
 /* Convert every tile the frame references into its atlas slot.  Runs before
@@ -3621,7 +3667,9 @@ GE_PPU_COMPACT int ge_ppu_atlas_build(const ge_ppu_plan *plan,
    return 0;
 }
 
-/* The whole Mode 0 frame: one band at a time, its layers back to front. */
+/* The whole Mode 0 frame: per band and window rect, the backdrop then every
+ * layer back to front, blending the 1st targets of an alpha effect and fading
+ * the SFX rects of a white/black one. */
 GE_PPU_COMPACT void ge_ppu_mode0_frame(const ge_ppu_plan *plan,
                               const uint16_t (*ir)[GE_PPU_IOREGS],
                               const uint8_t *vram,
@@ -3629,7 +3677,8 @@ GE_PPU_COMPACT void ge_ppu_mode0_frame(const ge_ppu_plan *plan,
                               unsigned color_mode, const uint16_t *color_lut,
                               uint32_t bg_abgr[256], uint32_t obj_abgr[256],
                               uint32_t *bg0_abgr,
-                              unsigned eva_col, unsigned evb_col)
+                              unsigned eva_col, unsigned evb_col,
+                              unsigned evy_col, unsigned inv_col)
 {
    int b;
    uint32_t k = plan->bands.k0[0];
@@ -3638,8 +3687,9 @@ GE_PPU_COMPACT void ge_ppu_mode0_frame(const ge_ppu_plan *plan,
    {
       int y0 = plan->bands.y0[b];
       int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1] : GE_PPU_LINES;
+      ge_ppu_win_rect wr[GE_PPU_WIN_RECTS];
       uint8_t order[8];
-      int n, i;
+      int nw, n, i, w;
 
       if (b)
       {
@@ -3647,16 +3697,41 @@ GE_PPU_COMPACT void ge_ppu_mode0_frame(const ge_ppu_plan *plan,
                            bg0_abgr, plan->nobj, color_mode, color_lut);
          k = plan->bands.k0[b];
       }
-      ge_ppu_room(16);
-      ge_ppu_fill(0, y0, 240, y1, *bg0_abgr);
+      nw = ge_ppu_window_rects(ir, y0, y1, wr, GE_PPU_WIN_RECTS);
       n = ge_ppu_layer_order(plan, order, 8);
-      for (i = 0; i < n; i++)
+      for (w = 0; w < nw; w++)
       {
-         if (order[i] & GE_PPU_OBJ_LAYER)
-            ge_ppu_obj_range(order[i] & 3, order[i] & 3, y0, y1, obj_abgr,
-                             eva_col, evb_col);
-         else
-            ge_ppu_bg_layer(plan, ir, vram, order[i], y0, y1, bg_abgr);
+         ge_clip c;
+         unsigned wm = wr[w].mask;
+         c.x0 = wr[w].x0; c.y0 = wr[w].y0;
+         c.x1 = wr[w].x1; c.y1 = wr[w].y1;
+         ge_ppu_fill_rect(&c, *bg0_abgr);
+         if (wm & 0x1Fu)
+         {
+            for (i = 0; i < n; i++)
+            {
+               if (order[i] & GE_PPU_OBJ_LAYER)
+               {
+                  int pr = order[i] & 3;
+                  if (wm & 0x10u)
+                     ge_ppu_obj_range(pr, pr, &c, obj_abgr, eva_col, evb_col,
+                                      (wm & 0x20u) && plan->bld.apply &&
+                                      plan->bld.mode == 1 && (plan->bld.t1 & 0x10u));
+               }
+               else
+               {
+                  int bg = order[i];
+                  if (wm & (1u << bg))
+                     ge_ppu_bg_layer(plan, ir, vram, bg, &c, bg_abgr,
+                                     (wm & 0x20u) && plan->bld.apply &&
+                                     plan->bld.mode == 1 &&
+                                     (plan->bld.t1 & (1u << bg)),
+                                     eva_col, evb_col);
+               }
+            }
+         }
+         if ((wm & 0x20u) && plan->bld.apply && plan->bld.fade)
+            ge_ppu_fade(&c, &plan->bld, evy_col, inv_col);
       }
    }
 }
@@ -3684,7 +3759,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    ge_ppu_input in;
    uint32_t bg_abgr[256], obj_abgr[256], bg0_abgr;
    uint32_t k;
-   unsigned mask, eva, evb, eva_col, evb_col;
+   unsigned mask, eva, evb, eva_col, evb_col, evy, inv, evy_col, inv_col;
    unsigned t0, t1, t2, t3, t4;
    int b, used_h = 0;
    int page = (ir[0][GE_REG_DISPCNT] & 0x10u) ? 0xA000 : 0;
@@ -3749,6 +3824,11 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    if (evb > 16) evb = 16;
    eva_col = ((eva * 255u + 8u) / 16u) * 0x010101u;
    evb_col = ((evb * 255u + 8u) / 16u) * 0x010101u;
+   /* White/black fade: EVY for the white (or black) quad, 16-EVY kept. */
+   evy = plan->bld.evy;
+   inv = 16u - evy;
+   evy_col = ((evy * 255u + 8u) / 16u) * 0x010101u;
+   inv_col = ((inv * 255u + 8u) / 16u) * 0x010101u;
 
    /* The bitmap page the frame draws from, coherent for the GE (the CPU
     * wrote it through its D-cache); the decoded sprite scratch too.  Modes
@@ -3801,87 +3881,125 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
       memcpy(obj_abgr, g_ge_obj_abgr_cache, sizeof(obj_abgr));
 
    g_ge_clut_cur = -1;
-   if (plan->mode == 0u)
-      ge_ppu_mode0_frame(plan, ir, vram, log, color_mode, color_lut,
-                         bg_abgr, obj_abgr, &bg0_abgr, eva_col, evb_col);
-   else if (plan->mode != 4u)
-      ge_ppu_bitmap_modes(plan, log, color_mode, color_lut, bg_abgr, obj_abgr,
-                          &bg0_abgr, eva_col, evb_col);
-   else if (!plan->obj_pal_varies)
    {
-      /* FAST LAYERS: the OBJ palette is constant over the frame, so the
-       * sprites are one whole-screen pass each side of BG2 and only the BG
-       * bitmap needs a per-band CLUT. */
-      if (!plan->pal0_moves)
-         ge_ppu_fill(0, 0, 240, 160, bg0_abgr);
-      else
+      ge_clip full;
+      int blend_obj = plan->bld.apply && plan->bld.mode == 1u &&
+                      (plan->bld.t1 & 0x10u);
+      full.x0 = 0; full.y0 = 0; full.x1 = 240; full.y1 = 160;
+      if (plan->mode == 0u)
+         ge_ppu_mode0_frame(plan, ir, vram, log, color_mode, color_lut,
+                            bg_abgr, obj_abgr, &bg0_abgr, eva_col, evb_col,
+                            evy_col, inv_col);
+      else if (plan->mode != 4u)
+         ge_ppu_bitmap_modes(plan, ir, log, color_mode, color_lut, bg_abgr,
+                             obj_abgr, &bg0_abgr, eva_col, evb_col, evy_col,
+                             inv_col);
+      else if (!plan->obj_pal_varies && !plan->bld.apply &&
+               !(ir[0][GE_REG_DISPCNT] & 0x6000u))
       {
-         /* Replay backdrop writes without changing the bitmap CLUT. */
-         uint32_t kk = plan->bands.k0[0];
-         for (b = 0; b < plan->bands.n; b++)
+         /* FAST LAYERS: the OBJ palette is constant over the frame, so the
+          * sprites are one whole-screen pass each side of BG2 and only the BG
+          * bitmap needs a per-band CLUT. */
+         if (!plan->pal0_moves)
+            ge_ppu_fill(0, 0, 240, 160, bg0_abgr);
+         else
          {
-            int yy0 = plan->bands.y0[b];
-            int yy1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1]
-                                             : GE_PPU_LINES;
-            for (; kk < plan->bands.k0[b]; kk++)
-               if ((log[kk].tag >> 8) == GE_LOG_PAL)
-                  bg0_abgr = ge_ppu_abgr((uint16_t)log[kk].new_v, 0xFFu,
-                                        color_mode, color_lut);
-            ge_ppu_room(16);
-            ge_ppu_fill(0, yy0, 240, yy1, bg0_abgr);
-         }
-      }
-      ge_ppu_obj_pass(0, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
-      ge_ppu_tex8(vram + page, 240, 256);
-      sceGuTexFlush();
-      k = plan->bands.k0[0];
-      ge_ppu_room(300);
-      ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
-      {
-         int start = 0;
-         for (b = 1; b < plan->bands.n; b++)
-         {
-            int changed = ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr,
-                                           obj_abgr, &bg0_abgr, plan->nobj,
+            /* Replay backdrop writes without changing the bitmap CLUT. */
+            uint32_t kk = plan->bands.k0[0];
+            for (b = 0; b < plan->bands.n; b++)
+            {
+               int yy0 = plan->bands.y0[b];
+               int yy1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1]
+                                                : GE_PPU_LINES;
+               for (; kk < plan->bands.k0[b]; kk++)
+                  if ((log[kk].tag >> 8) == GE_LOG_PAL)
+                     bg0_abgr = ge_ppu_abgr((uint16_t)log[kk].new_v, 0xFFu,
                                            color_mode, color_lut);
-            k = plan->bands.k0[b];
-            if (!changed)
-               continue;         /* same BG palette: merge with the next */
-            ge_ppu_room(600);    /* the old band's quad + the new CLUT */
-            ge_ppu_bg_quad(start, plan->bands.y0[b]);
-            start = plan->bands.y0[b];
-            ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
+               ge_ppu_room(16);
+               ge_ppu_fill(0, yy0, 240, yy1, bg0_abgr);
+            }
          }
-         ge_ppu_room(300);
-         ge_ppu_bg_quad(start, GE_PPU_LINES);
-      }
-      ge_ppu_obj_pass(1, 0, GE_PPU_LINES, obj_abgr, eva_col, evb_col);
-   }
-   else
-   {
-      /* PER-BAND LAYERS: the OBJ palette moves too, so each band draws its
-       * own backdrop, sprites and bitmap with that band's palettes. */
-      k = plan->bands.k0[0];
-      for (b = 0; b < plan->bands.n; b++)
-      {
-         int y0 = plan->bands.y0[b];
-         int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1]
-                                          : GE_PPU_LINES;
-         if (b)
-         {
-            ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr, obj_abgr,
-                              &bg0_abgr, plan->nobj, color_mode, color_lut);
-            k = plan->bands.k0[b];
-         }
-         ge_ppu_room(16);
-         ge_ppu_fill(0, y0, 240, y1, bg0_abgr);
-         ge_ppu_obj_pass(0, y0, y1, obj_abgr, eva_col, evb_col);
-         ge_ppu_room(300);
-         ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
+         ge_ppu_obj_pass(0, &full, obj_abgr, eva_col, evb_col, blend_obj);
          ge_ppu_tex8(vram + page, 240, 256);
          sceGuTexFlush();
-         ge_ppu_bg_quad(y0, y1);
-         ge_ppu_obj_pass(1, y0, y1, obj_abgr, eva_col, evb_col);
+         k = plan->bands.k0[0];
+         ge_ppu_room(300);
+         ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
+         {
+            int start = 0;
+            for (b = 1; b < plan->bands.n; b++)
+            {
+               int changed = ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr,
+                                              obj_abgr, &bg0_abgr, plan->nobj,
+                                              color_mode, color_lut);
+               k = plan->bands.k0[b];
+               if (!changed)
+                  continue;      /* same BG palette: merge with the next */
+               ge_ppu_room(600); /* the old band's quad + the new CLUT */
+               ge_ppu_bg_quad(start, plan->bands.y0[b]);
+               start = plan->bands.y0[b];
+               ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
+            }
+            ge_ppu_room(300);
+            ge_ppu_bg_quad(start, GE_PPU_LINES);
+         }
+         ge_ppu_obj_pass(1, &full, obj_abgr, eva_col, evb_col, blend_obj);
+      }
+      else
+      {
+         /* PER-BAND, PER-RECT LAYERS: the OBJ palette moves, a window is
+          * active, or a colour effect is on, so each rect draws its own
+          * backdrop, sprites and bitmap with that band's palettes. */
+         k = plan->bands.k0[0];
+         for (b = 0; b < plan->bands.n; b++)
+         {
+            int y0 = plan->bands.y0[b];
+            int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1]
+                                             : GE_PPU_LINES;
+            ge_ppu_win_rect wr[GE_PPU_WIN_RECTS];
+            int nw, w;
+            if (b)
+            {
+               ge_ppu_apply_abgr(log, k, plan->bands.k0[b], bg_abgr, obj_abgr,
+                                 &bg0_abgr, plan->nobj, color_mode, color_lut);
+               k = plan->bands.k0[b];
+            }
+            nw = ge_ppu_window_rects(ir, y0, y1, wr, GE_PPU_WIN_RECTS);
+            for (w = 0; w < nw; w++)
+            {
+               ge_clip c;
+               unsigned wm = wr[w].mask;
+               c.x0 = wr[w].x0; c.y0 = wr[w].y0;
+               c.x1 = wr[w].x1; c.y1 = wr[w].y1;
+               ge_ppu_fill_rect(&c, bg0_abgr);
+               if (wm & 0x10u)
+                  ge_ppu_obj_pass(0, &c, obj_abgr, eva_col, evb_col,
+                                  blend_obj);
+               if (wm & 0x04u)
+               {
+                  int blend = (wm & 0x20u) && plan->bld.apply &&
+                              plan->bld.mode == 1u && (plan->bld.t1 & 0x04u);
+                  ge_ppu_room(600);
+                  ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
+                  ge_ppu_tex8(vram + page, 240, 256);
+                  sceGuTexFlush();
+                  sceGuScissor(c.x0, c.y0, c.x1 - c.x0, c.y1 - c.y0);
+                  if (blend)
+                  {
+                     sceGuEnable(GU_BLEND);
+                     sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
+                  }
+                  ge_ppu_bg_quad(c.y0, c.y1);
+                  if (blend)
+                     sceGuDisable(GU_BLEND);
+               }
+               if (wm & 0x10u)
+                  ge_ppu_obj_pass(1, &c, obj_abgr, eva_col, evb_col,
+                                  blend_obj);
+               if ((wm & 0x20u) && plan->bld.apply && plan->bld.fade)
+                  ge_ppu_fade(&c, &plan->bld, evy_col, inv_col);
+            }
+         }
       }
    }
 
