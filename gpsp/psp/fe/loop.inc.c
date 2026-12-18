@@ -52,7 +52,7 @@ static void perf_window_reset(void)
    g_perf.sec = sec;
 }
 
-static __attribute__((noinline)) void perf_window_tick(void)
+static __attribute__((noinline, section(".text.fe_cold2.perfwin"))) void perf_window_tick(void)
 {
    unsigned now = (unsigned)sceKernelGetSystemTimeLow();
    unsigned el, drw;

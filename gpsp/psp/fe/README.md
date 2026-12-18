@@ -2,7 +2,7 @@
      tools/refactor/cutlist.txt, psp/main_psp.c, psp/fe/, the host tests that read main_psp.c or
      tools/refactor/generated/: python3 tools/refactor/fe_readme.py
      (python3 tools/refactor/fe_readme.py --check exits 1 when this file is stale).
-     inputs: cutlist.txt sha256 ca83d6c6ce6e64f0; split.py inverse of the shell sha256 cdd4764ab2247149 (19278 lines) -->
+     inputs: cutlist.txt sha256 162c78536fe11de5; split.py inverse of the shell sha256 f7916d3638a2a4b0 (19278 lines) -->
 
 # psp/fe: the fragments of main_psp.c
 

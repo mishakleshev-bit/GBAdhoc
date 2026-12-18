@@ -1422,3 +1422,20 @@ bitmap-путь Шагов 3.1/3.2 такие кадры не берёт по з
 | `layout.lock` | `release:ok`, без `--spend-page`, 77 записей, 0 отличий |
 | PSP-1000 boot heap | 11 122 076 B |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.3b — размещение perf-хелперов (ci_greps R6)
+
+`ci_greps` R6 требует, чтобы статичная функция, которую зовёт только
+`main()`/`frame_loop`, несла `noinline` + `section()` либо `always_inline`.
+Два хелпера Шага 3.0 были без этого (R6 красный уже на HEAD, не из-за 3.3):
+
+- `perf_core_add` → `static inline __attribute__((always_inline))`;
+- `perf_window_tick` → `noinline, section(".text.fe_cold2.perfwin")`
+  (тик раз в итерацию, код ушёл в холодный хвост).
+
+`layout_lock.py write` переписал анкер `pace_frame` 0x08f4 → 0x0548; пины не
+двигались, `--spend-page` не использовался. R6: 0 новых нарушений, T11 green.
+Release после правки: `EBOOT.PBP` SHA256
+`f6ba59ee077514e2b976a3179794d075e9c97eb6711adc09188f73c80988a51d`,
+`gpsp_adhoc.elf` md5 `f44795a73280023e66f764b441005fcd`; `gbadhoc_me.prx`
+тот же (`0af903fd…`), 0 предупреждений.

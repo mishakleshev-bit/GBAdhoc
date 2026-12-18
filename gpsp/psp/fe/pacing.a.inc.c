@@ -248,7 +248,7 @@ typedef struct perf_win
 } perf_win;
 static perf_win g_perf;
 
-static void perf_core_add(unsigned us)
+static inline __attribute__((always_inline)) void perf_core_add(unsigned us)
 {
    g_perf.core_sum += us;
    g_perf.frames++;
