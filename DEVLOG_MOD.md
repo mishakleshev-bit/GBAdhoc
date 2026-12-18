@@ -1554,3 +1554,34 @@ PSP, а ME при `scale2x sharp` получает только 2x-ядро по
 | `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`; `pin ro` `--move` 0x08add05c → 0x08ade000 (+4 004 B, gap 636 B), анкеры `pace_frame` 0x0548→0x074c и `netpacket_iface` 0x0030→0x0fc8 перезаписаны `write`; аппаратный A/B перемещения — за рамками задачи |
 | PSP-1000 boot heap | 11 081 116 B (было 11 122 076; −40 960 = 32 KiB scratch + план/CLUT + код) |
 | `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |
+
+## Шаг 3.4b — хотфикс GE PPU: alpha func, CLUT в display list, 6-битный зелёный
+
+Только `gpsp/psp/video_psp.c` (+DEVLOG); `ge_ppu.h` и ME PRX не менялись.
+
+- `ge_ppu_target_begin()` явно ставит `sceGuAlphaFunc(GU_NOTEQUAL, 0, 0xFF)`
+  (при включённом `GU_ALPHA_TEST` без этого сравнение оставалось
+  дефолтным), а `GE_CMD_REGION2` теперь инклюзивный:
+  `((160 - 1) << 10) | (240 - 1)`, как в `ge_ppu_target_end()`.
+- Статический `g_ge_clut[256]` удалён: `ge_ppu_clut()` берёт 1 KiB из
+  текущего display list (`sceGuGetMemory(256 * 4 + 16)`), выравнивает на
+  16 B, заполняет, пишет D-cache и грузит в GE. Статический буфер мог быть
+  перетёрт, пока GE ещё читал его из поставленного в очередь списка.
+  Все `ge_ppu_room()` перед CLUT резервируют >= 300 слов (260 на CLUT).
+- `ge_ppu_abgr()`: для `USE_PSP_RGB565_FORMAT` и обычного RGB565 зелёный
+  распаковывается как 6-битный (`(c >> 5) & 0x3F`, расширение
+  `(g << 2) | (g >> 4)`); `USE_XBGR1555_FORMAT` остаётся 5-битным.
+- `vid_ge_ppu_render_mode4()` отказывает (`GE_WHY_LOG`), если
+  `vram + page` не выровнен на 16 B: GE никогда не сдвинет текстуру молча.
+
+### Результаты
+
+| Что | Значение |
+|---|---|
+| `video_buffers`, `ctl_map`, `sleep_power`, `ff`, `fe_readme`, `ci_greps R6` (Docker `gcc:13`) | все PASS, 0 FAIL |
+| `EBOOT.PBP` | 3 416 061 B, SHA256 `a0ac91a54a44ac00960796ec26f4d69b96aec51019bbd9a8313c23025b651c71` |
+| `gbadhoc_me.prx` | 142 274 B, SHA256 `14b4a224e60526468338966c6c4f0ec6fe3dd70f184d6043514cfcb2057df2ac` (не менялся) |
+| `gpsp_adhoc.elf` | md5 `349f5fe74f21ba953c9f01bec7c9c34f` |
+| `layout.lock` | `release:ok`, 77 записей, 0 отличий, без `--spend-page`, пины не двигались (`ro` gap 572 B) |
+| PSP-1000 boot heap | 11 081 116 B |
+| `psp-fixup-imports` / предупреждения компилятора | чисто / 0 |

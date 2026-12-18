@@ -2969,7 +2969,6 @@ static int        g_ge_ppu_tried;
 static ge_ppu_plan g_ge_ppu_plan;
 static uint8_t    g_ge_ppu_scratch[GE_PPU_SCR_W * GE_PPU_SCR_H]
    __attribute__((aligned(64)));
-static uint32_t   g_ge_clut[256] __attribute__((aligned(16)));
 static int        g_ge_words;    /* conservative words in the open list    */
 
 /* The target's VRAM offset: sharp_target()'s rule plus its extent. */
@@ -2992,28 +2991,37 @@ static unsigned ge_ppu_abgr(uint16_t c, unsigned alpha, unsigned mode,
       c = vcol_conv(c, mode, lut);
 #if defined(USE_XBGR1555_FORMAT)
    r = c & 0x1F; g = (c >> 5) & 0x1F; b = (c >> 10) & 0x1F;
+   g = (g << 3) | (g >> 2);
 #elif defined(USE_PSP_RGB565_FORMAT)
-   r = c & 0x1F; g = (c >> 6) & 0x1F; b = (c >> 11) & 0x1F;
+   r = c & 0x1F; g = (c >> 5) & 0x3F; b = (c >> 11) & 0x1F;
+   g = (g << 2) | (g >> 4);
 #else
-   r = (c >> 11) & 0x1F; g = (c >> 6) & 0x1F; b = c & 0x1F;
+   r = (c >> 11) & 0x1F; g = (c >> 5) & 0x3F; b = c & 0x1F;
+   g = (g << 2) | (g >> 4);
 #endif
    r = (r << 3) | (r >> 2);
-   g = (g << 3) | (g >> 2);
    b = (b << 3) | (b >> 2);
    return ((alpha & 0xFFu) << 24) | (b << 16) | (g << 8) | r;
 }
 
-/* Upload pal[base .. base+255] as the GE's 256-entry CLUT.  Index 0 is
+/* Upload pal[base .. base+255] as the GE's 256-entry CLUT.  The CLUT data
+ * lives in the display list itself (sceGuGetMemory): a static buffer would be
+ * reused while the GE is still reading it from a queued list.  Index 0 is
  * transparent (the GBA's index 0 is the backdrop / nothing). */
 static void ge_ppu_clut(const uint16_t *pal, int base, unsigned mode,
                         const uint16_t *lut)
 {
+   void *raw = sceGuGetMemory(256 * sizeof(uint32_t) + 16u);
+   uint32_t *clut;
    int i;
+   if (!raw)
+      return;
+   clut = (uint32_t *)(((uintptr_t)raw + 15u) & ~(uintptr_t)15u);
    for (i = 0; i < 256; i++)
-      g_ge_clut[i] = ge_ppu_abgr(pal[base + i], i ? 0xFFu : 0u, mode, lut);
-   sceKernelDcacheWritebackRange(g_ge_clut, sizeof(g_ge_clut));
+      clut[i] = ge_ppu_abgr(pal[base + i], i ? 0xFFu : 0u, mode, lut);
+   sceKernelDcacheWritebackRange(clut, 256 * sizeof(uint32_t));
    sceGuClutMode(GU_PSM_8888, 0, 0xFF, 0);
-   sceGuClutLoad(256 / 8, g_ge_clut);
+   sceGuClutLoad(256 / 8, clut);
 }
 
 static void ge_ppu_target_begin(void)
@@ -3021,8 +3029,11 @@ static void ge_ppu_target_begin(void)
    sceGuDrawBufferList(GU_PSM_5650, (void *)g_ge_ppu_off, GE_PPU_TEX_W);
    sceGuScissor(0, 0, 240, 160);
    sceGuSendCommandi(GE_CMD_REGION1, 0);
-   sceGuSendCommandi(GE_CMD_REGION2, (160 << 10) | 240);
+   sceGuSendCommandi(GE_CMD_REGION2, ((160 - 1) << 10) | (240 - 1));
    sceGuDepthMask(GU_TRUE);
+   /* GU_ALPHA_TEST is enabled for the indexed draws below; the compare has to
+    * be stated too -- the GE's reset default is not "discard index 0". */
+   sceGuAlphaFunc(GU_NOTEQUAL, 0, 0xFF);
 }
 
 static void ge_ppu_target_end(void)
@@ -3231,6 +3242,14 @@ GE_PPU_ATTR int vid_ge_ppu_render_mode4(const void *ioregs,
    /* The bitmap page the frame draws from, coherent for the GE (the CPU
     * wrote it through its D-cache); the decoded sprite scratch too. */
    page = (ir[0][GE_REG_DISPCNT] & 0x10u) ? 0xA000 : 0x0000;
+   /* The GE texture base must be 16-byte aligned; a shifted texture is a
+    * silently wrong picture, so refuse instead. */
+   if (((uintptr_t)(vram + page) & 15u) != 0)
+   {
+      if (why)
+         *why = GE_WHY_LOG;
+      return 0;
+   }
    sceKernelDcacheWritebackRange((void *)(vram + page), 0x9600);
    sceKernelDcacheWritebackRange(g_ge_ppu_scratch, sizeof(g_ge_ppu_scratch));
 
