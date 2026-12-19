@@ -24,6 +24,24 @@ extern "C" {
 #define GOV_DOWN_WINDOWS     3u        /* 3 * 250 ms = 750 ms */
 #define GOV_PROBE_US         1000000u  /* 1000 ms probe window */
 #define GOV_ME_GAP_MAX_US    750u      /* ME uncertainty gap threshold */
+#define GOV_DEEP_DOWN_PCT    65u       /* below 133 MHz: only very light */
+#define GOV_DEEP_DOWN_WINDOWS 6u       /* 6 * 250 ms = 1.5 s of steady calm */
+#define GOV_FPS_DROP_US      17800u    /* below ~56.2 emulated FPS */
+#define GOV_STEADY_US        17100u    /* solidly at 58.5+ FPS before any drop */
+
+/* Why the governor last moved (logged in perf_log_v2.csv). */
+enum
+{
+   GOV_RSN_HOLD = 0,
+   GOV_RSN_DOWN,
+   GOV_RSN_UP_LOAD,
+   GOV_RSN_UP_WAIT,
+   GOV_RSN_UP_FPS,
+   GOV_RSN_UP_MISS,
+   GOV_RSN_UP_AUDIO,
+   GOV_RSN_UP_SPIKE,
+   GOV_RSN_OVERRIDE
+};
 
 #define ME_IDLE_SPIN_MIN     384u
 #define ME_IDLE_SPIN_MAX     1184u
@@ -45,6 +63,7 @@ typedef struct clock_gov_t
    unsigned retry_after_us;
    unsigned failed_probes;
    unsigned light_windows;
+   int      last_reason;
 } clock_gov_t;
 
 typedef struct clock_gov_input_t
@@ -56,6 +75,8 @@ typedef struct clock_gov_input_t
    unsigned main_us;         /* avg per-frame core_exclusive + gu_host */
    unsigned me_lo_us;        /* avg per-frame me_lower_us */
    unsigned me_hi_us;        /* avg per-frame me_upper_us */
+   unsigned me_wait_us;      /* avg per-frame main wait for the ME */
+   unsigned max_frame_us;    /* peak wall frametime in this window */
    unsigned deadline_misses; /* real missed deadlines in window */
    unsigned audio_underruns; /* new audio underruns in window */
    int      audio_safe;      /* 1 = ring healthy or startup grace */
@@ -157,8 +178,8 @@ static inline unsigned gov_predict_us(unsigned us, unsigned cur, unsigned next)
 {
    if (!next)
       return us;
-   if (us > 10000000u)
-      return (unsigned)(((unsigned long long)us * cur + next - 1u) / next);
+   /* Every input here is a frame or window time (< 1 s) times a clock
+    * (<= 333), far below 2^32, so the 64-bit path is never needed. */
    return (us * cur + next - 1u) / next;
 }
 
@@ -174,14 +195,15 @@ static inline void clock_gov_reset(clock_gov_t *g)
    g->retry_after_us = 0;
    g->failed_probes = 0;
    g->light_windows = 0;
+   g->last_reason = GOV_RSN_HOLD;
 }
 
-static inline int clock_gov_decide(clock_gov_t *g,
-                                   const clock_gov_input_t *in)
+static inline __attribute__((always_inline))
+int clock_gov_decide(clock_gov_t *g, const clock_gov_input_t *in)
 {
-   unsigned budget, obs_main, me_gap, obs_me, obs_crit;
-   unsigned down_limit, high_limit, target_limit;
-   int in_probe, me_reliable, real_miss, high_load;
+   unsigned budget, obs_main, me_gap, obs_me, obs_wait, obs_total, obs_crit;
+   unsigned down_limit, high_limit, target_limit, wall_frame_us;
+   int in_probe, me_reliable, real_miss, high_load, me_stall, fps_drop;
 
    if (in->ff_active || in->link_active)
    {
@@ -191,6 +213,7 @@ static inline int clock_gov_decide(clock_gov_t *g,
       g->overload_windows = 0;
       g->probe_until_us = 0;
       g->light_windows = 0;
+      g->last_reason = GOV_RSN_OVERRIDE;
       return clock_gov_steps[CLOCK_GOV_MAX_IDX];
    }
 
@@ -203,22 +226,33 @@ static inline int clock_gov_decide(clock_gov_t *g,
    else if (g->safe_idx > CLOCK_GOV_MAX_IDX)
       g->safe_idx = CLOCK_GOV_MAX_IDX;
 
+   g->last_reason = GOV_RSN_HOLD;
    if (!in->frames || !in->elapsed_us)
       return clock_gov_steps[g->idx];
+
+   /* Real wall frametime: the average alone misses a game running at 49 FPS
+    * while the ME wait hides inside it.  Nominal is 16,683 us in both modes. */
+   wall_frame_us = in->elapsed_us / in->frames;
 
    budget       = in->eco_mode ? GOV_PAIR_US : GOV_VB_US;
    obs_main     = in->eco_mode ? (in->main_us * 2u) : in->main_us;
    me_gap       = in->me_hi_us > in->me_lo_us ? (in->me_hi_us - in->me_lo_us) : 0u;
    me_reliable  = (me_gap <= GOV_ME_GAP_MAX_US);
    obs_me       = me_reliable ? in->me_hi_us : in->me_lo_us;
-   obs_crit     = obs_main > obs_me ? obs_main : obs_me;
+   obs_wait     = in->eco_mode ? (in->me_wait_us * 2u) : in->me_wait_us;
+   obs_total    = obs_main + obs_wait;
+   obs_crit     = obs_total > obs_me ? obs_total : obs_me;
    down_limit   = (budget * GOV_DOWN_PCT) / 100u;
    high_limit   = (budget * GOV_HIGH_PCT) / 100u;
    target_limit = (budget * GOV_TARGET_PCT) / 100u;
 
    in_probe = (g->probe_until_us != 0u);
    real_miss = (in->deadline_misses > 0u) || (in->audio_underruns > 0u);
-   high_load = (obs_main > high_limit) || (me_reliable && in->me_hi_us > high_limit);
+   me_stall = (!in->eco_mode && in->me_wait_us >= 1500u) ||
+              (in->eco_mode && in->me_wait_us >= 2500u);
+   fps_drop = wall_frame_us > GOV_FPS_DROP_US;
+   high_load = (obs_total > high_limit) ||
+               (me_reliable && in->me_hi_us > high_limit) || me_stall;
 
    if (high_load)
       g->overload_windows++;
@@ -226,7 +260,7 @@ static inline int clock_gov_decide(clock_gov_t *g,
       g->overload_windows = 0;
 
    if (in_probe && gov_time_reached(in->now_us, g->probe_until_us) &&
-       !real_miss && !high_load)
+       !real_miss && !high_load && !fps_drop)
    {
       g->safe_idx = g->idx;
       g->failed_probes = 0;
@@ -234,11 +268,23 @@ static inline int clock_gov_decide(clock_gov_t *g,
       in_probe = 0;
    }
 
-   if (real_miss || g->overload_windows >= 2u)
+   if (real_miss || g->overload_windows >= 2u || fps_drop ||
+       in->me_wait_us >= 2500u || obs_total > budget)
    {
       g->good_windows = 0;
       g->light_windows = 0;
       g->overload_windows = 0;
+      if (in->audio_underruns > 0u)
+         g->last_reason = GOV_RSN_UP_AUDIO;
+      else if (in->deadline_misses >= 2u)
+         g->last_reason = GOV_RSN_UP_MISS;
+      else if (fps_drop)
+         g->last_reason = GOV_RSN_UP_FPS;
+      else if (in->me_wait_us >= 2500u || obs_total > budget || me_stall)
+         g->last_reason = GOV_RSN_UP_WAIT;
+      else
+         g->last_reason = GOV_RSN_UP_LOAD;
+
       if (in_probe)
       {
          unsigned shift;
@@ -264,12 +310,27 @@ static inline int clock_gov_decide(clock_gov_t *g,
       {
          unsigned cur_mhz = (unsigned)clock_gov_steps[g->idx];
          unsigned req = gov_predict_us(obs_crit, cur_mhz, target_limit);
-         int next = g->idx + 1;
-         while (next < CLOCK_GOV_MAX_IDX &&
-                (unsigned)clock_gov_steps[next] < req)
-            next++;
-         g->idx = next > CLOCK_GOV_MAX_IDX ? CLOCK_GOV_MAX_IDX : next;
-         g->safe_idx = g->idx;
+         if (wall_frame_us > GOV_VB_US)
+         {
+            /* The wall time is the truth the average hides: aim it at the
+             * target share of one LCD frame too. */
+            unsigned req_wall =
+               gov_predict_us(wall_frame_us, cur_mhz,
+                              (GOV_VB_US * GOV_TARGET_PCT) / 100u);
+            if (req_wall > req)
+               req = req_wall;
+         }
+         {
+            int next = g->idx + 1;
+            while (next < CLOCK_GOV_MAX_IDX &&
+                   (unsigned)clock_gov_steps[next] < req)
+               next++;
+            g->idx = next > CLOCK_GOV_MAX_IDX ? CLOCK_GOV_MAX_IDX : next;
+            g->safe_idx = g->idx;
+         }
+         if (g->last_reason == GOV_RSN_UP_LOAD &&
+             in->max_frame_us > (in->eco_mode ? 34000u : 19500u))
+            g->last_reason = GOV_RSN_UP_SPIKE;
       }
       return clock_gov_steps[g->idx];
    }
@@ -278,14 +339,29 @@ static inline int clock_gov_decide(clock_gov_t *g,
    {
       unsigned cur_mhz  = (unsigned)clock_gov_steps[g->idx];
       unsigned cand_mhz = (unsigned)clock_gov_steps[g->idx - 1];
-      unsigned pred_main = gov_predict_us(obs_main, cur_mhz, cand_mhz);
+      unsigned pred_total = gov_predict_us(obs_total, cur_mhz, cand_mhz);
       unsigned pred_me   = gov_predict_us(obs_me,   cur_mhz, cand_mhz);
+      unsigned pred_peak = gov_predict_us(in->max_frame_us, cur_mhz, cand_mhz);
       unsigned light_lim = (budget * 60u) / 100u;
-      int me_ok = !me_reliable || (pred_me <= down_limit);
-      int main_ok = (pred_main <= down_limit);
-      int very_light = (pred_main <= light_lim) &&
+      int deep_low = (cand_mhz < 133u);
+      unsigned step_down_limit = deep_low
+         ? (budget * GOV_DEEP_DOWN_PCT) / 100u : down_limit;
+      unsigned peak_limit = deep_low
+         ? (in->eco_mode ? 20000u : 17500u)
+         : (in->eco_mode ? 24000u : 19500u);
+      unsigned need_windows = deep_low
+         ? GOV_DEEP_DOWN_WINDOWS : GOV_DOWN_WINDOWS;
+      int me_ok = !me_reliable || (pred_me <= step_down_limit);
+      int total_ok = (pred_total <= step_down_limit);
+      int peak_ok = (in->max_frame_us == 0u) || (pred_peak <= peak_limit);
+      int very_light = (pred_total <= light_lim) &&
                        (!me_reliable || pred_me <= light_lim);
       int cooldown_ok;
+
+      /* A ME wait or a frame that is not solidly at 60 FPS blocks every
+       * step: something is already late. */
+      if (in->me_wait_us >= 800u || wall_frame_us > GOV_STEADY_US)
+         total_ok = 0;
 
       if (very_light)
       {
@@ -304,9 +380,9 @@ static inline int clock_gov_decide(clock_gov_t *g,
       if (cooldown_ok && g->retry_after_us != 0u)
          g->retry_after_us = 0;
 
-      if (main_ok && me_ok && in->audio_safe && cooldown_ok)
+      if (total_ok && me_ok && peak_ok && in->audio_safe && cooldown_ok)
       {
-         if (++g->good_windows >= GOV_DOWN_WINDOWS)
+         if (++g->good_windows >= need_windows)
          {
             g->safe_idx = g->idx;
             g->idx--;
@@ -314,6 +390,7 @@ static inline int clock_gov_decide(clock_gov_t *g,
             g->probe_until_us = in->now_us + GOV_PROBE_US;
             if (!g->probe_until_us)
                g->probe_until_us = 1u;
+            g->last_reason = GOV_RSN_DOWN;
          }
       }
       else

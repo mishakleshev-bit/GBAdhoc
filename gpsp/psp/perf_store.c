@@ -91,7 +91,7 @@ void perf_store_flush(const char *base_dir)
       fputs(PERF_CSV_V2_HEADER, f);
    if (g_sess_pending)
    {
-      fprintf(f, "# session schema=2 build=%s time=%s clock_mode=%d "
+      fprintf(f, "# session schema=3 build=%s time=%s clock_mode=%d "
               "smooth=%d game=%s\n",
               g_sess_build, g_sess_time, g_sess_clock_mode,
               g_sess_smooth, g_sess_game);
@@ -109,7 +109,7 @@ void perf_store_flush(const char *base_dir)
       unsigned me_busy = (unsigned)((r->me_lower_us + r->me_upper_us) / 2u);
       fprintf(f, "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,0x%x,"
               "%u,%u,%u,%u,%u,%u,%u,%u,%u,0x%x,"
-              "%u,%u,%u,%u,%u,%u,%u,%u\n",
+              "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
               (unsigned)r->t_s, (unsigned)r->mhz, (unsigned)r->smooth,
               (unsigned)r->emu_fps, (unsigned)r->drw_fps,
               (unsigned)r->core_us, (unsigned)r->me_wait_us,
@@ -124,7 +124,9 @@ void perf_store_flush(const char *base_dir)
               (unsigned)r->clock_mode, (unsigned)r->bus_mhz,
               (unsigned)r->target_mhz, (unsigned)r->me_lower_us,
               (unsigned)r->me_upper_us, (unsigned)r->max_frame_us,
-              (unsigned)r->ge_attempt, (unsigned)r->ge_accept);
+              (unsigned)r->ge_attempt, (unsigned)r->ge_accept,
+              (unsigned)r->stut_20, (unsigned)r->stut_34,
+              (unsigned)r->gov_reason);
    }
    g_perf_count = 0;
    fclose(f);

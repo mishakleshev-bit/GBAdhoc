@@ -96,13 +96,27 @@ void gov_miss_sample(void)
                          g_pcfg.bench_mode);
 }
 
+/* A pause, mode switch or load broke the timeline: sample first, then make
+ * the governor's anchors match the post-break counters so the first window
+ * after it cannot read as a huge miss or a 333 MHz emergency. */
+static void gov_reanchor(void)
+{
+   gov_miss_sample();
+   g_gov_aux.prev_miss = g_gov_miss.total;
+   g_gov_aux.prev_au = g_audio_underruns;
+   g_gov_aux.ring_min = ~0u;
+   g_gov_snap.valid = 0;
+}
+
 __attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
 static int clock_gov_step_cold(const clock_gov_input_t *in)
 {
    return clock_gov_decide(&g_gov, in);
 }
 
-static __attribute__((noinline, section(".text.sorted.fe_perf")))
+/* Cold: once per 250 ms window.  The section fills the gap before the
+ * frame_loop pin, so its size moves no pin. */
+static __attribute__((noinline, section(".text.unlikely")))
 void clock_gov_window_tick(int ff_active, int link_active)
 {
    unsigned now = (unsigned)sceKernelGetSystemTimeLow();
@@ -121,6 +135,7 @@ void clock_gov_window_tick(int ff_active, int link_active)
    {
       clock_gov_win_reset();
       g_gov_aux.ring_min = ~0u;
+      g_gov_max_frame_us = 0;
       psp_clock_auto_apply(clock_gov_step_cold(&in));
       return;
    }
@@ -136,6 +151,7 @@ void clock_gov_window_tick(int ff_active, int link_active)
       g_gov_aux.prev_au = cur_au;
       g_gov_aux.prev_miss = cur_miss;
       g_gov_aux.ring_min = ~0u;
+      g_gov_max_frame_us = 0;
       return;
    }
    el = now - g_gov_snap.now_us;
@@ -148,6 +164,7 @@ void clock_gov_window_tick(int ff_active, int link_active)
       g_gov_aux.prev_au = cur_au;
       g_gov_aux.prev_miss = cur_miss;
       g_gov_aux.ring_min = ~0u;
+      g_gov_max_frame_us = 0;
       return;
    }
    in.elapsed_us      = el;
@@ -155,6 +172,9 @@ void clock_gov_window_tick(int ff_active, int link_active)
    in.drawn           = snap.totals.draw_done - g_gov_snap.totals.draw_done;
    in.main_us         = ((unsigned)(snap.totals.core_exclusive_us - g_gov_snap.totals.core_exclusive_us) +
                          (unsigned)(snap.totals.gu_host_us        - g_gov_snap.totals.gu_host_us)) / in.frames;
+   in.me_wait_us      = (unsigned)(snap.totals.me_wait_us - g_gov_snap.totals.me_wait_us) / in.frames;
+   in.max_frame_us    = g_gov_max_frame_us;
+   g_gov_max_frame_us = 0;
    eco = (psp_clock_mode() == PCFG_CLOCK_ECO);
    me_div = clock_gov_me_divisor(in.frames, in.drawn, eco);
    in.me_lo_us        = (unsigned)(snap.totals.me_lower_us - g_gov_snap.totals.me_lower_us) / me_div;
@@ -189,6 +209,7 @@ void perf_window_tick(void)
    {
       g_perf_csv_snap = snap;
       g_perf_max_frame_us = 0;
+      g_stut_20 = g_stut_34 = 0;
       return;
    }
    el = now - g_perf_csv_snap.now_us;
@@ -199,6 +220,7 @@ void perf_window_tick(void)
    {
       g_perf_csv_snap = snap;
       g_perf_max_frame_us = 0;
+      g_stut_20 = g_stut_34 = 0;
       return;
    }
    frames = snap.totals.emu_done  - g_perf_csv_snap.totals.emu_done;
@@ -243,9 +265,13 @@ void perf_window_tick(void)
    row.bld_mode     = (int8_t)(g_pcfg.console == FE_CONSOLE_GBA ? (int)((io_registers[0x28] >> 6) & 3) : -1);
    row.clock_mode   = (uint8_t)cmode;
    row.smooth       = (uint8_t)g_pcfg.smooth;
-   row.pad[0]       = row.pad[1] = 0;
+   row.stut_20      = g_stut_20;
+   row.stut_34      = g_stut_34;
+   row.gov_reason   = (uint8_t)g_gov.last_reason;
+   row.pad[0]       = 0;
    perf_ring_push(&row);
    g_perf_max_frame_us = 0;
+   g_stut_20 = g_stut_34 = 0;
    g_perf_csv_snap = snap;
 }
 

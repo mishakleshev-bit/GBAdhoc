@@ -2642,6 +2642,53 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 765 488 | md5 `d9cc006131d2afd7001f1cb2cc335cbb` |
 
+### Шаг 5.6 — Поставка 6: умный governor против ME-wait/FPS-провалов, осторожный вход в 75/100 MHz, телеметрия статтеров и причин
+
+Три проблемы из `perf_log_v2.csv` (сессии `stage5.5-025825d`):
+
+- **Слепота Performance к `me_wait_us` и реальному FPS.** В Mario Kart (`clock_mode=1`, t=117..210 s) при `mhz=222..265`, `emu_fps=48..58`, `me_wait_us=3.3..5.7 ms`, `me_lower=0.15 ms`, `me_upper=17..20 ms` разрыв ME > 750 us делал `me_reliable=0`, поэтому governor не видел ни `me_hi_us`, ни ожидания ME, ни `wall_frame_us ~19–20 ms`, и даже пытался снижать частоту. То же в Metroid Fusion Performance (`mhz=132`, `fps=52/52`, `me_wait=6.0 ms`).
+- **Стуттеры Eco из-за провала в 75–100 MHz.** Metroid Fusion Eco: `max_frame_us=37.2/85.2 ms`; Mario Kart Eco: 57.0/30.1 ms; Golden Sun Eco: 30..73 ms. Средний `main_us` за 250 ms не видит пиков, а порог 84% слишком мягок для 75/100 MHz.
+- **Ложный 333 MHz сразу после выхода из паузы** (Driv3r): первое окно после паузы не переякоривалось.
+
+- **Расширенный вход governor (`clock_gov.h`)**:
+  - В `clock_gov_input_t` добавлены `me_wait_us` (среднее ожидание ME на кадр) и `max_frame_us` (пик wall-frametime окна 250 ms, отдельно от 1-секундного `g_perf_max_frame_us`); в `clock_gov_t` — `last_reason` с `GOV_RSN_*`.
+  - `wall_frame_us = elapsed_us / frames`; `obs_wait = eco ? me_wait_us*2 : me_wait_us`; `obs_total = obs_main + obs_wait`; `obs_crit = max(obs_total, obs_me)`.
+  - Немедленный подъём: `wall_frame_us > 17 800` (`UP_FPS`), `me_wait_us >= 2500` или `obs_total > budget` (`UP_WAIT`), ME-stall (`me_wait >= 1500` Performance / `2500` Eco) входит в `high_load`, `obs_total > high_limit` тоже. При `wall_frame_us > GOV_VB_US` требуемая частота дополнительно считается от wall-времени к `GOV_VB_US*88%` и берётся максимум — Mario Kart с 49 FPS на 222 MHz прыгает сразу на 300/333.
+  - Снижение с учётом пиков: блокируется при `me_wait_us >= 800` или `wall_frame_us > 17 100`. Обычные ступени (`cand >= 133`): порог 84%, `peak_limit` 24 000 us Eco / 19 500 us Performance, 3 окна. Глубокие (`cand < 133`, т.е. 100/75): порог 65%, `peak_limit` 20 000/17 500 us, 6 окон (1.5 s). Проверяются `pred_total`, `pred_me` и `gov_predict_us(max_frame_us)`. Лестница из 8 ступеней не запрещена.
+  - `gov_predict_us()` оставлен 32-битным: все входы (время < 1 s × частота <= 333) заведомо ниже 2^32.
+- **Чистое переякоривание (`loop.inc.c`, `pacing.a.inc.c`)**: `gov_reanchor()` вызывается из `perf_mark_discont()`; сначала `gov_miss_sample()`, затем `prev_miss`/`prev_au` берутся из текущих счётчиков, `g_gov_snap.valid=0`, `g_gov_max_frame_us=0`.
+- **Размещение без сдвига пинов**: `clock_gov_window_tick()` перенесён в `.text.unlikely` (разрыв перед `frame_loop`), `perf_frame_note()` вынесен из дважды встроенного `perf_core_finish()` в холодную `.text.fe_cold2`.
+
+- **Телеметрия (`perf_store.h`, `perf_store.c`, `loop.inc.c`)**:
+  - `perf_row_t` 108 -> 112 B (`<= 128`): `stut_20`, `stut_34`, `gov_reason` (+ чистый `pad[1]`).
+  - `stut_20`/`stut_34` считают кадры с wall-frametime > 20 000/34 000 us в 1-секундном CSV-окне; `gov_reason` — `g_gov.last_reason` на снимке. Все три обновляются там же, где `g_perf_max_frame_us` (два сравнения на кадр, без I/O).
+  - CSV: в конец строки добавлены `stut_20,stut_34,gov_reason`, заголовок дополнен, `# session schema=3`.
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: `stage5.6-$(git rev-parse --short HEAD ...)` (в ELF: `stage5.6-2c76d23`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov` (обновлён): `PASS` (Mario Kart Performance `core+gu=14.4 ms`, `me_wait=4.5 ms`, `me_hi=19.8 ms`, `wall=20 ms` -> подъём до 300/333; ME-stall -> подъём; ультра-лёгкий Eco доходит до 100 и 75 MHz; шипастый Eco держится на 133; `sizeof(perf_row_t) <= 128`).
+- `test_batt_osd`: `ok`.
+- `test_me_alpha_noop`: `ok`.
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся; slack: `fe_head=736`, `fe_common=652`, `fe_tail=0`, `core=0`, `ro=2238`, `frame_loop=1976`). `layout_lock.py write release` перезаписал только не-пиновые `size frame_loop` `23156 -> 23188` и `at pace_frame` `0x08cc -> 0x08d0`.
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S: .space repeat count is zero`), `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 704 284 B (образ 13 392 268 B, floor 4 194 304 B): на одну 8 KiB страницу меньше из-за роста RAM ring на 2 KiB (`perf_row_t` +4 B × 512) и выравнивания `.bss`; это не потраченная pin-страница.
+- `gbadhoc_me.prx` **побайтно идентичен** сборке 5.5 (`26433c36…b0f946`): код ME не менялся.
+- В ELF проверена строка `stage5.6-2c76d23`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `7612d8590366df1db20dec4614cb56802a1dcb8d2bc12d8d8b71f2ebe815072a` |
+| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
+| `gpsp_adhoc.elf` | 7 768 124 | md5 `22eca6dbcdc4f6087743d5368ad44e09` |
+
 
 
 

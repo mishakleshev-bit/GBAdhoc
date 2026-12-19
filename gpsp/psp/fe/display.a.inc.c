@@ -186,7 +186,7 @@ static int psp_rewind_land(const char *why, unsigned budget_us);
 static int g_clk_sys_cpu, g_clk_sys_bus;   /* the clock the EBOOT found */
 static int g_clk_set;                      /* 1 = ours is in force        */
 static int g_clk_harness = -1;             /* harness cpu_clock; -1 none  */
-static clock_gov_t g_gov = { CLOCK_GOV_INIT_IDX, CLOCK_GOV_INIT_IDX, 0, 0, 0, 0, 0, 0, 0, 0 };
+static clock_gov_t g_gov = { CLOCK_GOV_INIT_IDX, CLOCK_GOV_INIT_IDX, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 static eco_state_t g_eco;                  /* Eco 1-of-2 pacing state */
 static void psp_dfr_refresh_clock(void);   /* defined in pacing.d.inc.c */
 

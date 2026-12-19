@@ -22,7 +22,7 @@ extern "C" {
    "ge_chk,ge_dec,ge_bld,ge_end,ge_bands,ge_nobj,ge_aff," \
    "ge_syncs,ge_opv,ge_bldc," \
    "clock_mode,bus_mhz,target_mhz,me_lower_us,me_upper_us," \
-   "max_frame_us,ge_attempt,ge_accept\n"
+   "max_frame_us,ge_attempt,ge_accept,stut_20,stut_34,gov_reason\n"
 
 typedef struct perf_row
 {
@@ -53,11 +53,14 @@ typedef struct perf_row
    uint16_t mhz;
    uint16_t bus_mhz;
    uint16_t target_mhz;
+   uint16_t stut_20;
+   uint16_t stut_34;
    int8_t   gba_mode;
    int8_t   bld_mode;
    uint8_t  clock_mode;
    uint8_t  smooth;
-   uint8_t  pad[2];
+   uint8_t  gov_reason;
+   uint8_t  pad[1];
 } perf_row_t;
 
 _Static_assert(sizeof(perf_row_t) <= 128, "perf row exceeded budget");

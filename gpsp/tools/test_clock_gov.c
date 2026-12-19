@@ -7,6 +7,7 @@
 #include "clock_gov.h"
 #include "config_psp.h"
 #include "eco_policy.h"
+#include "perf_store.h"
 
 static clock_gov_input_t make_in(unsigned now_us, unsigned main_us,
                                  unsigned me_lo, unsigned me_hi)
@@ -299,6 +300,75 @@ static void test_eco_smooth_descent(void)
    assert(g.idx == 2);
 }
 
+static void test_me_wait_and_fps_scale_up(void)
+{
+   clock_gov_t g;
+   clock_gov_input_t in;
+   unsigned t = 8000000u;
+
+   /* Mario Kart Performance: the ME gap makes me_hi "unreliable", but the
+    * main side is blocked 4.5 ms waiting for it and the wall frame is 20 ms
+    * (49 FPS).  The governor must go up, not stay at 222 or scale down. */
+   clock_gov_reset(&g);
+   in = make_in(t, 14400u, 150u, 19800u);
+   in.me_wait_us = 4500u;
+   in.elapsed_us = 20000u * in.frames;
+   assert(clock_gov_decide(&g, &in) >= 300);
+   assert(g.last_reason == GOV_RSN_UP_FPS);
+
+   /* A ME stall alone (no FPS drop yet) is urgent too. */
+   clock_gov_reset(&g);
+   in = make_in(t, 8000u, 100u, 200u);
+   in.me_wait_us = 3000u;
+   assert(clock_gov_decide(&g, &in) > 222);
+   assert(g.last_reason == GOV_RSN_UP_WAIT);
+}
+
+static void test_deep_low_entry_and_guard(void)
+{
+   clock_gov_t g;
+   clock_gov_input_t in;
+   unsigned t = 9000000u;
+   int guard, saw100 = 0;
+
+   /* Ultra-light, calm Eco: the full ladder stays reachable down to 75 MHz,
+    * but only after six calm windows for each step below 133 MHz. */
+   clock_gov_reset(&g);
+   in = make_in(t, 2500u, 100u, 200u);
+   in.eco_mode = 1;
+   in.max_frame_us = 8000u;
+   in.drawn = 30u;
+   for (guard = 0; guard < 80 && g.idx > 0; guard++)
+   {
+      t += GOV_WINDOW_US;
+      in.now_us = t;
+      assert(clock_gov_decide(&g, &in) != 333);
+      if (g.idx == 1)
+         saw100 = 1;
+   }
+   assert(saw100);
+   assert(g.idx == 0);            /* 75 MHz */
+
+   /* Spiky Eco at 133 MHz (18 ms peak, or a 70%-of-budget average): it must
+    * hold at 133 and not dive into 100/75 MHz. */
+   clock_gov_reset(&g);
+   g.idx = 2; g.safe_idx = 2;
+   in = make_in(t, 11678u, 100u, 200u);
+   in.eco_mode = 1;
+   in.max_frame_us = 18000u;
+   in.drawn = 30u;
+   for (guard = 0; guard < 20; guard++)
+   {
+      t += GOV_WINDOW_US;
+      in.now_us = t;
+      clock_gov_decide(&g, &in);
+      assert(g.idx == 2);        /* 133 MHz */
+   }
+
+   /* The row budget still holds with the new fields. */
+   assert(sizeof(perf_row_t) <= 128u);
+}
+
 static void test_eco_policy_helpers(void)
 {
    eco_state_t e;
@@ -344,6 +414,8 @@ int main(void)
    test_scale_up_and_overrides();
    test_miss_counter_is_monotonic();
    test_eco_smooth_descent();
+   test_me_wait_and_fps_scale_up();
+   test_deep_low_entry_and_guard();
    test_eco_policy_helpers();
    printf("PASS: test_clock_gov (probe governor, backoff, Eco pair, ME gap, DFR 299 MHz, ME idle spin, eco_policy)\n");
    return 0;

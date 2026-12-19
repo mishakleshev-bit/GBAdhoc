@@ -285,6 +285,10 @@ static struct
    unsigned pg, fus, xlat, jit;
 } g_osd_bench0;
 static uint32_t g_perf_max_frame_us;
+/* Governor-window peak (250 ms) and the CSV window's stutter counts. */
+static unsigned g_gov_max_frame_us;
+static uint16_t g_stut_20;
+static uint16_t g_stut_34;
 static uint32_t g_perf_sec;
 static unsigned g_perf_gu_depth;
 static unsigned g_perf_gu_t0;
@@ -298,6 +302,21 @@ static inline void clock_gov_win_reset(void)
    g_gov_snap.valid = 0;
 }
 
+/* Out of line: perf_core_finish is inlined at two per-frame sites, and the
+ * three comparisons doubled in each of them cost more than this call. */
+__attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
+static void perf_frame_note(unsigned raw)
+{
+   if (raw > g_gov_max_frame_us)
+      g_gov_max_frame_us = raw;
+   if (raw > 20000u)
+      g_stut_20++;
+   if (raw > 34000u)
+      g_stut_34++;
+}
+
+static void gov_reanchor(void);   /* loop.inc.c */
+
 __attribute__((section(".text.fe_cold2"), noinline))
 static void perf_mark_discont(void)
 {
@@ -307,6 +326,9 @@ static void perf_mark_discont(void)
    g_osd_ring_idx = 0;
    g_osd_ring_n = 0;
    g_perf_max_frame_us = 0;
+   g_gov_max_frame_us = 0;
+   g_stut_20 = g_stut_34 = 0;
+   gov_reanchor();
 }
 
 __attribute__((section(".text.sorted.fe_perf"), noinline, optimize("Os")))
@@ -322,6 +344,8 @@ static void perf_session_reset(void)
    g_osd_ring_n = 0;
    memset(&g_osd_bench0, 0, sizeof(g_osd_bench0));
    g_perf_max_frame_us = 0;
+   g_gov_max_frame_us = 0;
+   g_stut_20 = g_stut_34 = 0;
    g_perf_sec = 0;
    g_perf_gu_depth = 0;
    g_perf_gu_t0 = 0;
@@ -338,6 +362,7 @@ static inline __attribute__((always_inline)) void perf_core_finish(
    g_perf_totals.core_exclusive_us += excl;
    if (raw > g_perf_max_frame_us)
       g_perf_max_frame_us = raw;
+   perf_frame_note(raw);
    if (fc_adv == 1u)
       g_perf_totals.emu_done++;
    else if (fc_adv != 0u)
