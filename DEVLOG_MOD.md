@@ -2803,6 +2803,47 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 770 956 | md5 `8304f377c5bc37aff716b74c82d2415f` |
 
+### Шаг 6.2 — Scissor/clear в GE PPU, Mode 1/2 и перекрывающиеся blended OBJ
+
+Golden Sun (Ragnarok): комета мигала, а при прокрутке нижнего окна сообщений старые две строки текста просвечивали под новыми. На PSP Street воспроизводилось только с `ge_ppu=1`; `ME only` и `CPU` были чистыми.
+
+- **Протухший scissor (`video_psp.c`)**:
+  - `ge_ppu_fill_rect()` и `ge_ppu_fade()` теперь выставляют `sceGuScissor()` по своему `ge_clip` перед рисованием. Раньше после BG/affine-прохода оставался scissor предыдущей полосы или оконного прямоугольника, и backdrop/fade полностью отсекались на `b >= 1` / `w >= 1`, оставляя в текстуре старые пиксели (отсюда наложение текста и мигание).
+  - `ge_ppu_bm_draw()` в ветке `!plan->bm_affine` тоже ставит scissor, включает `GU_BLEND` с `eva_col`/`evb_col` при `blend`, рисует `ge_ppu_bm_quad()` и выключает blend.
+  - В цикле Mode 4 по прямоугольникам окон `r_blend_obj = (wm & 0x20) && blend_obj` передаётся в оба `ge_ppu_obj_pass()` вместо глобального `blend_obj`.
+- **Mode 1/2 (`ge_ppu.h`)**:
+  - `plan->bg_mask` маскируется `valid_bg` (Mode 1: `0x07`, Mode 2: `0x0C`, иначе `0x0F`). Посрочные проверки `DISPCNT`, `BGxCNT` и `MOSAIC` идут только по битам из `plan->bg_mask`; смена `BG3CNT` в Mode 1 больше не отказывает кадр.
+- **2nd-target OBJ (`ge_ppu.h`)**:
+  - Согласование 2nd-target бита всех включённых BG и backdrop теперь применяется ко всем tile-режимам (`mode <= 2`), а не только к Mode 0.
+  - Для bitmap-режимов BG2 (`(b0 >> 10) & 1`) и backdrop (`(b0 >> 13) & 1`) должны совпадать; `st_blend` равен их общему значению (оба 0 — OBJ просто не смешивается).
+- **Перекрывающиеся blended OBJ (`ge_ppu.h`)**:
+  - Если OBJ участвует в смешивании (`obj_blend_all` или ST OBJ при `st_blend`), проверяются все пары видимых OBJ по `ge_ppu_obj_rect()`. При пересечении кадр отказывается (`GE_WHY_BLD`) и его рисует ME, как GBA: один победивший пиксель OBJ, затем blend с BG/backdrop. Раньше GE последовательно смешивал OBJ друг в друга.
+- **`test_ge_ppu.c`**: добавлены проверки маски Mode 1 BG3 / Mode 2 BG0-1 и порядка слоёв, согласования 2nd-target в Mode 1 и Mode 4 (1/1 и 0/0), отказа при перекрытии двух ST OBJ, ST поверх обычного OBJ и двух обычных OBJ при OBJ как 1st target, а также приёма неперекрывающихся ST OBJ. Старые ожидания bitmap ST-OBJ обновлены: прежнее правило требовало бит BG2/backdrop, новое — согласие BG2 и backdrop; смена BLDCNT только на строке 0 теперь режет окно на строке 1.
+- **`PERF_TAG`**: `stage6.2-...` (в ELF: `stage6.2-ab615d2`).
+
+Тесты (Docker `gcc:13`):
+- `test_ge_ppu`: `ok`.
+- `test_clock_gov`: `PASS`.
+- `test_batt_osd`: `ok`.
+- `test_me_alpha_noop`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, **0 отличий без правок lock**; ни один пин не сдвинулся, страница не потрачена; slack: `fe_head=744`, `fe_common=308`, `fe_tail=0`, `core=0`, `ro=1278`, `frame_loop=1476`).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S: .space repeat count is zero`), `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 704 284 B (образ 13 392 268 B, floor 4 194 304 B).
+- `gbadhoc_me.prx` **побайтно идентичен** (`26433c36…b0f946`).
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `924946abdc3db7fb5c092e5e8ef5c1508e0538a5f9f120e21fff364905b89b08` |
+| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
+| `gpsp_adhoc.elf` | 7 771 892 | md5 `26d2ecf7d15594965d861f8d9d7c0039` |
+
 
 
 

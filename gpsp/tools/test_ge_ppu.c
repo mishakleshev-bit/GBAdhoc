@@ -274,16 +274,18 @@ static void test_obj_refusals(void)
    /* a disabled sprite is not checked */
    oam[0] = (uint16_t)(10 | 0x0200);
    CHECK(check(0, 0) == 0, "disabled OBJ refused");
-   /* semi-transparent OBJ: needs BG2 or the backdrop in the 2nd target */
+   /* semi-transparent OBJ in a bitmap mode: BG2 and the backdrop must agree
+    * on the 2nd-target bit (a 0/0 pair is just as drawable as 1/1). */
    oam[0] = (uint16_t)(10 | (1 << 10));
-   CHECK(check(0, 0) == GE_WHY_BLD, "ST-OBJ with no 2nd target accepted");
+   CHECK(check(0, 0) == 0, "ST-OBJ with no 2nd target refused");
    {
       static const uint16_t targets[] = { 0x0400, 0x2000, 0x2400, 0x0900 };
       unsigned i;
       int ln;
       for (i = 0; i < sizeof(targets) / sizeof(targets[0]); i++)
       {
-         uint32_t want = targets[i] == 0x0900 ? GE_WHY_BLD : 0;
+         uint32_t want = (targets[i] == 0x0400 || targets[i] == 0x2000)
+                            ? GE_WHY_BLD : 0;
          for (ln = 0; ln < GE_PPU_LINES; ln++)
             ioregs[ln][GE_REG_BLDCNT] = targets[i];
          CHECK(check(0, 0) == want, "ST-OBJ 2nd-target eligibility");
@@ -298,7 +300,8 @@ static void test_obj_refusals(void)
    CHECK(check(0, 0) == GE_WHY_BLD, "per-line BLDALPHA accepted");
    CHECK(plan.bldc == ((50u << 16) | 0x2400u), "earlier ST-OBJ refusal");
    ioregs[0][GE_REG_BLDCNT] = 0x10;
-   CHECK(check(0, 0) == GE_WHY_BLD && plan.bldc == 0x10,
+   /* Line 0 no longer matches the rest: the per-line scan cuts at line 1. */
+   CHECK(check(0, 0) == GE_WHY_BLD && plan.bldc == ((1u << 16) | 0x2400u),
          "line 0 ST-OBJ target refusal");
 }
 
@@ -1715,6 +1718,108 @@ static void test_mode1_bld_and_bands(void)
    CHECK((check(1, 0) & GE_WHY_ATLAS) != 0, "Mode 2 256x256 affine map accepted");
 }
 
+static void test_mode12_bg_mask(void)
+{
+   uint8_t order[8];
+   int y, n, i, has3;
+
+   setup_mode(1, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x0800;   /* BG3, which Mode 1 lacks */
+   ioregs[0][GE_REG_BG3CNT] = 1;             /* would sort high if present */
+   CHECK(check(0, 0) == 0, "Mode 1 BG3 bit refused");
+   CHECK((plan.bg_mask & 0x08u) == 0, "Mode 1 masks BG3");
+   n = ge_ppu_layer_order(&plan, order, 8);
+   has3 = 0;
+   for (i = 0; i < n; i++)
+      if (order[i] == 3)
+         has3 = 1;
+   CHECK(!has3, "Mode 1 layer order has no BG3");
+   ioregs[50][GE_REG_BG3CNT] = 3;
+   CHECK(check(0, 0) == 0, "Mode 1 BG3 control change refused");
+
+   setup_mode(2, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_DISPCNT] |= 0x0300;   /* BG0/BG1, which Mode 2 lacks */
+   CHECK(check(0, 0) == 0, "Mode 2 BG0/1 bit refused");
+   CHECK((plan.bg_mask & 0x03u) == 0, "Mode 2 masks BG0/BG1");
+}
+
+static void test_mode12_st_targets(void)
+{
+   int y;
+
+   setup_mode(1, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] |= 0x1700;   /* OBJ + BG0/BG1/BG2 */
+      ioregs[y][GE_REG_BLDCNT] = 0x2700;     /* BG0/1/2 + backdrop 2nd */
+   }
+   oam[0] = (uint16_t)(10 | (1 << 10));      /* semi-transparent OBJ */
+   CHECK(check(0, 0) == 0, "Mode 1 agreeing ST targets refused");
+   CHECK(plan.st_blend == 1, "Mode 1 ST blend when all agree on 1");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDCNT] = 0x0100;     /* only BG0 */
+   CHECK((check(0, 0) & GE_WHY_BLD) != 0, "Mode 1 disagreeing ST targets accepted");
+
+   setup_mode(4, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+      ioregs[y][GE_REG_BLDCNT] = 0x2400;     /* BG2 + backdrop */
+   }
+   oam[0] = (uint16_t)(10 | (1 << 10));      /* semi-transparent OBJ */
+   oam[2] = 0x200;                          /* bitmap modes: tile 512+ */
+   CHECK(check(0, 0) == 0, "Mode 4 agreeing ST targets refused");
+   CHECK(plan.st_blend == 1, "Mode 4 ST blend when BG2 and backdrop both 1");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDCNT] = 0x0400;     /* BG2 only */
+   CHECK((check(0, 0) & GE_WHY_BLD) != 0, "Mode 4 disagreeing ST targets accepted");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDCNT] = 0x0000;     /* both 0 */
+   CHECK(check(0, 0) == 0 && plan.st_blend == 0, "Mode 4 0/0 ST targets refused");
+}
+
+static void put_obj(int n, int x, int y, int st)
+{
+   oam[n * 4 + 0] = (uint16_t)(y | (st ? (1 << 10) : 0));
+   oam[n * 4 + 1] = (uint16_t)x;
+   oam[n * 4 + 2] = 0x200;                  /* bitmap modes: tile 512+ */
+}
+
+static void test_overlapping_blended_obj(void)
+{
+   int y;
+
+   setup_mode(4, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+      ioregs[y][GE_REG_BLDCNT] = 0x2400;
+   }
+   put_obj(0, 10, 10, 1);
+   put_obj(1, 12, 12, 1);
+   {
+      uint32_t w = check(0, 0);
+      CHECK(plan.nobj == 2, "two OBJs planned");
+      CHECK(plan.st_obj == 1, "ST OBJ flagged");
+      CHECK(plan.st_blend == 1, "ST OBJ blends");
+      CHECK((w & GE_WHY_BLD) != 0, "overlapping ST OBJs accepted");
+   }
+
+   put_obj(1, 12, 12, 0);                    /* ST over an opaque OBJ */
+   CHECK((check(0, 0) & GE_WHY_BLD) != 0, "ST OBJ over an overlapping OBJ accepted");
+
+   put_obj(1, 40, 40, 1);                    /* no overlap */
+   CHECK(check(0, 0) == 0, "non-overlapping ST OBJs refused");
+
+   /* Two opaque OBJs, but OBJ is a 1st target of alpha blending. */
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDCNT] = 0x2050;     /* OBJ 1st, backdrop 2nd */
+   put_obj(1, 12, 12, 0);
+   CHECK((check(0, 0) & GE_WHY_BLD) != 0, "overlapping blended OBJs accepted");
+}
+
 int main(void)
 {
    test_clean();
@@ -1741,6 +1846,9 @@ int main(void)
    test_affine_poly();
    test_affine_modes_plan();
    test_affine_bitmap();
+   test_mode12_bg_mask();
+   test_mode12_st_targets();
+   test_overlapping_blended_obj();
    test_decode();
    test_affine_decode();
    test_fast_decode_matches();

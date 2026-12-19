@@ -3227,6 +3227,8 @@ GE_PPU_COMPACT void ge_ppu_fill(int x0, int y0, int x1, int y1, unsigned col)
 GE_PPU_COMPACT void ge_ppu_fill_rect(const ge_clip *c, unsigned col)
 {
    ge_ppu_room(16);
+   /* A previous band's or window rect's scissor must not clip this fill. */
+   sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
    ge_ppu_fill(c->x0, c->y0, c->x1, c->y1, col);
 }
 
@@ -3238,6 +3240,7 @@ GE_PPU_COMPACT void ge_ppu_fade(const ge_clip *c, const ge_ppu_bld *b,
    cvtx_t *v;
    /* Room first: a restart resets the GE state this pass sets up. */
    ge_ppu_room(24);
+   sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
    sceGuDisable(GU_TEXTURE_2D);
    sceGuDisable(GU_ALPHA_TEST);
    sceGuEnable(GU_BLEND);
@@ -3538,7 +3541,15 @@ GE_PPU_COMPACT void ge_ppu_bm_draw(const ge_ppu_plan *plan, const uint8_t *vram,
    ge_ppu_bm_bind(plan, vram, page);
    if (!plan->bm_affine)
    {
+      sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
+      if (blend)
+      {
+         sceGuEnable(GU_BLEND);
+         sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
+      }
       ge_ppu_bm_quad(bw, bh, c->y0, c->y1);
+      if (blend)
+         sceGuDisable(GU_BLEND);
       return;
    }
    {
@@ -4329,12 +4340,13 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
             {
                ge_clip c;
                unsigned wm = wr[w].mask;
+               int r_blend_obj = (wm & 0x20u) && blend_obj;
                c.x0 = wr[w].x0; c.y0 = wr[w].y0;
                c.x1 = wr[w].x1; c.y1 = wr[w].y1;
                ge_ppu_fill_rect(&c, bg0_abgr);
                if (wm & 0x10u)
                   ge_ppu_obj_pass(0, &c, obj_abgr, eva_col, evb_col,
-                                  blend_obj);
+                                  r_blend_obj);
                if (wm & 0x04u)
                {
                   int blend = (wm & 0x20u) && plan->bld.apply &&
@@ -4348,7 +4360,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
                }
                if (wm & 0x10u)
                   ge_ppu_obj_pass(1, &c, obj_abgr, eva_col, evb_col,
-                                  blend_obj);
+                                  r_blend_obj);
                if ((wm & 0x20u) && plan->bld.apply && plan->bld.fade)
                   ge_ppu_fade(&c, &plan->bld, evy_col, inv_col);
             }

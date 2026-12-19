@@ -1255,6 +1255,7 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
 {
    uint32_t why = 0, k, mode;
    uint16_t d0;
+   unsigned valid_bg;
    int y, i, b, bld_line = GE_PPU_LINES;
 
    if (!in->log || (in->log_flags & GE_LOGF_OVERFLOW))
@@ -1265,8 +1266,10 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
    if (mode > 5u)
       why |= GE_WHY_MODE;
    /* The tile modes' four layers, read from line 0 (BGxCNT is required
-    * constant).  In Mode 1 only BG2 is affine; in Mode 2 only BG2/BG3. */
-   plan->bg_mask = (uint8_t)((d0 >> 8) & 0x0Fu);
+    * constant).  In Mode 1 only BG2 is affine; in Mode 2 only BG2/BG3.
+    * A BG the mode does not have is not a layer, whatever DISPCNT says. */
+   valid_bg = (mode == 1u) ? 0x07u : (mode == 2u) ? 0x0Cu : 0x0Fu;
+   plan->bg_mask = (uint8_t)(((d0 >> 8) & 0x0Fu) & valid_bg);
    for (b = 0; b < 4; b++)
    {
       uint16_t cnt = in->ioregs[0][GE_REG_BG0CNT + b];
@@ -1319,15 +1322,16 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
          /* The tile modes: the enable mask and every enabled BG's control
           * word hold; mosaic is off (per-line HOFS/VOFS of a text BG is the
           * one thing followed, and affine references are read per line). */
-         if ((d ^ d0) & 0x0F00u)
+         if ((d ^ d0) & (valid_bg << 8))
             why |= GE_WHY_BG_CNT;
          for (b = 0; b < 4; b++)
-            if ((d0 & (0x0100u << b)) && r[GE_REG_BG0CNT + b] !=
-                                           in->ioregs[0][GE_REG_BG0CNT + b])
+            if ((plan->bg_mask & (1u << b)) && r[GE_REG_BG0CNT + b] !=
+                                            in->ioregs[0][GE_REG_BG0CNT + b])
                why |= GE_WHY_BG_CNT;
          if (r[GE_REG_MOSAIC] & 0x00FFu)
             for (b = 0; b < 4; b++)
-               if ((d0 & (0x0100u << b)) && (r[GE_REG_BG0CNT + b] & 0x40u))
+               if ((plan->bg_mask & (1u << b)) &&
+                   (r[GE_REG_BG0CNT + b] & 0x40u))
                   why |= GE_WHY_MOSAIC;
          for (b = 2; b < 4; b++)
             if (plan->aff_mask & (1u << b))
@@ -1489,7 +1493,7 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
    {
       uint16_t b0 = in->ioregs[0][GE_REG_BLDCNT];
       uint16_t a0 = in->ioregs[0][GE_REG_BLDALPHA];
-      if (mode == 0u)
+      if (mode <= 2u)
       {
          /* The GE blends one OBJ over whatever is below it: every layer
           * that can be below (the enabled BGs and the backdrop) must agree
@@ -1502,14 +1506,49 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
       }
       else
       {
-         if (!(b0 & 0x2400u))         /* 2nd target: BG2 or backdrop */
+         /* Bitmap modes draw BG2 over the backdrop: they must agree too. */
+         unsigned t2 = (b0 >> 13) & 1u;
+         if (((b0 >> 10) & 1u) != t2)
             bld_line = 0;
-         plan->st_blend = 1;
+         plan->st_blend = (int)t2;
       }
       for (y = 1; y < bld_line; y++)
          if (in->ioregs[y][GE_REG_BLDCNT] != b0 ||
              in->ioregs[y][GE_REG_BLDALPHA] != a0)
             bld_line = y;
+   }
+   /* Overlapping blended OBJs: the GE draws them one after another, so the
+    * second would blend into the first, while GBA hardware picks one winning
+    * OBJ pixel and blends that with the BG/backdrop.  Refuse the frame. */
+   if (bld_line == GE_PPU_LINES && plan->nobj > 1)
+   {
+      int obj_blend_all = plan->bld.apply && plan->bld.mode == 1u &&
+                          (plan->bld.t1 & 0x10u);
+      if (obj_blend_all || (plan->st_obj && plan->st_blend))
+      {
+         int oi, oj;
+         for (oi = 0; oi < plan->nobj; oi++)
+         {
+            for (oj = oi + 1; oj < plan->nobj; oj++)
+            {
+               int ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
+               if (!(obj_blend_all ||
+                     (plan->obj[oi].st && plan->st_blend) ||
+                     (plan->obj[oj].st && plan->st_blend)))
+                  continue;
+               if (!ge_ppu_obj_rect(&plan->obj[oi], &ax0, &ay0, &ax1, &ay1) ||
+                   !ge_ppu_obj_rect(&plan->obj[oj], &bx0, &by0, &bx1, &by1))
+                  continue;
+               if (ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1)
+               {
+                  bld_line = 0;
+                  break;
+               }
+            }
+            if (bld_line != GE_PPU_LINES)
+               break;
+         }
+      }
    }
    plan->bldc = 0;
    if (bld_line < GE_PPU_LINES)
