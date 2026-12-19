@@ -3319,8 +3319,8 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, const ge_clip *c,
       for (i = p->nobj - 1; i >= 0; i--)
       {
          ge_ppu_obj *o = &p->obj[i];
-         int x0, oy0, x1, oy1, sy0, sy1;
-         float xy[4][2];
+         int x0, oy0, x1, oy1, sy0, sy1, ax0 = 0, ax1 = 0, n = 0, j;
+         ge_ppu_aff_vtx av[18], *verts;
          if (o->prio != pr)
             continue;
          if (!ge_ppu_obj_rect(o, &x0, &oy0, &x1, &oy1))
@@ -3329,8 +3329,19 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, const ge_clip *c,
          sy1 = oy1 < c->y1 ? oy1 : c->y1;
          if (sy0 >= sy1)
             continue;
-         if (o->affine && !ge_ppu_affine_corners(o, xy))
-            continue;
+         if (o->affine)
+         {
+            /* GU_TRANSFORM_2D takes unsigned 12.4 coordinates: a corner
+             * left of or above the screen wraps on the GE.  Clip the rect
+             * first and tessellate only what is visible. */
+            ax0 = x0 > c->x0 ? x0 : c->x0;
+            ax1 = x1 < c->x1 ? x1 : c->x1;
+            if (ax0 >= ax1)
+               continue;
+            n = ge_ppu_aff_obj_poly(o, ax0, sy0, ax1, sy1, av, 18);
+            if (n <= 0)
+               continue;
+         }
          if (!started)
          {
             ge_ppu_room(320);
@@ -3339,7 +3350,7 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, const ge_clip *c,
             sceGuTexFlush();
             started = 1;
          }
-         ge_ppu_room(o->affine ? 40 : 24);
+         ge_ppu_room(o->affine ? 128 : 24);
          /* ge_ppu_room may have restarted the list (its scissor is the screen). */
          sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
          if ((o->st && p->st_blend) || blend_all)
@@ -3351,21 +3362,14 @@ GE_PPU_COMPACT void ge_ppu_obj_range(int pmin, int pmax, const ge_clip *c,
             sceGuDisable(GU_BLEND);
          if (o->affine)
          {
-            struct { uint16_t u, v; float x, y, z; } *verts;
-            int j, ax0 = x0 > c->x0 ? x0 : c->x0, ax1 = x1 < c->x1 ? x1 : c->x1;
-            verts = sceGuGetMemory(4 * sizeof(*verts));
-            for (j = 0; j < 4; j++)
-            {
-               verts[j].u = o->tex_x + ((j & 1) ? o->w : 0);
-               verts[j].v = o->tex_y + ((j & 2) ? o->h : 0);
-               verts[j].x = xy[j][0];
-               verts[j].y = xy[j][1];
-               verts[j].z = 0.0f;
-            }
+            verts = (ge_ppu_aff_vtx *)sceGuGetMemory((unsigned)n *
+                                                    sizeof(ge_ppu_aff_vtx));
+            for (j = 0; j < n; j++)
+               verts[j] = av[j];
             sceGuScissor(ax0, sy0, ax1 - ax0, sy1 - sy0);
-            sceGuDrawArray(GU_TRIANGLE_STRIP,
-                           GU_TEXTURE_16BIT | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
-                           4, 0, verts);
+            sceGuDrawArray(GU_TRIANGLES,
+                           GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
+                           n, 0, verts);
             sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
          }
          else
@@ -4138,6 +4142,10 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
     * converted buffer, which is aligned by construction. */
    if (!mask && plan->mode == 4u && ((uintptr_t)(vram + page) & 15u))
       mask = GE_WHY_LOG;
+   /* The scratch is about to be overwritten: in 1x/Nearest the previous GE
+    * list may still be reading it, so finish that list first. */
+   if (!mask && plan->nobj > 0)
+      vid_gu_flush();
    if (!mask &&
        ge_ppu_decode_objs(plan, vram, g_ge_ppu_scratch,
                           GE_PPU_SCR_W, GE_PPU_SCR_H, &used_h) != 0)

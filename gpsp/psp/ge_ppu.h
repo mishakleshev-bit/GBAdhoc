@@ -446,7 +446,8 @@ static inline uint32_t ge_ppu_obj_index(const uint8_t *vram,
 /* The OAM matrix maps screen deltas to 8.8 source coordinates. Invert it
  * for the GE strip (TL, TR, BL, BR). The GBA samples at integer screen
  * coordinates, so put its origin at the GE's half-integer pixel centre. */
-GE_PPU_COMPACT int ge_ppu_affine_corners(const ge_ppu_obj *o, float xy[4][2])
+GE_PPU_COMPACT __attribute__((unused))
+int ge_ppu_affine_corners(const ge_ppu_obj *o, float xy[4][2])
 {
    int64_t det = (int64_t)o->aff_dx * o->aff_dmy -
                  (int64_t)o->aff_dmx * o->aff_dy;
@@ -1200,8 +1201,13 @@ static inline int ge_ppu_aff_poly(const ge_ppu_aff *a, int y0, int y1,
                                   ge_ppu_aff_vtx *out, int cap)
 {
    float xs[16], ys[16], tx[16], ty[16], vx[16], vy[16];
+   float rx, ry;
    int n = 4, i, cnt = 0;
 
+   /* ref_x/ref_y are at y0: bring them back to the band's origin before
+    * applying pb/pd to (y - y0). */
+   rx = (float)a->ref_x - (float)a->pb * (float)y0;
+   ry = (float)a->ref_y - (float)a->pd * (float)y0;
    xs[0] = 0;    ys[0] = (float)y0;
    xs[1] = 240;  ys[1] = (float)y0;
    xs[2] = 240;  ys[2] = (float)y1;
@@ -1210,14 +1216,14 @@ static inline int ge_ppu_aff_poly(const ge_ppu_aff *a, int y0, int y1,
    {
       /* Half-texel bounds: integer source points 0..w*256-1 stay in. */
       n = ge_ppu_clip_half(xs, ys, n, (float)a->pa, (float)a->pb,
-                           (float)a->ref_x + 0.5f, tx, ty);
+                           rx + 0.5f, tx, ty);
       n = ge_ppu_clip_half(tx, ty, n, (float)-a->pa, (float)-a->pb,
-                           (float)a->w * 256.0f - 0.5f - (float)a->ref_x,
+                           (float)a->w * 256.0f - 0.5f - rx,
                            xs, ys);
       n = ge_ppu_clip_half(xs, ys, n, (float)a->pc, (float)a->pd,
-                           (float)a->ref_y + 0.5f, tx, ty);
+                           ry + 0.5f, tx, ty);
       n = ge_ppu_clip_half(tx, ty, n, (float)-a->pc, (float)-a->pd,
-                           (float)a->h * 256.0f - 0.5f - (float)a->ref_y,
+                           (float)a->h * 256.0f - 0.5f - ry,
                            xs, ys);
    }
    if (n < 3)
@@ -1226,10 +1232,8 @@ static inline int ge_ppu_aff_poly(const ge_ppu_aff *a, int y0, int y1,
    {
       vx[i] = xs[i] + 0.5f;
       vy[i] = ys[i] + 0.5f;
-      tx[i] = ((float)a->pa * xs[i] + (float)a->pb * ys[i] +
-               (float)a->ref_x) / 256.0f;
-      ty[i] = ((float)a->pc * xs[i] + (float)a->pd * ys[i] +
-               (float)a->ref_y) / 256.0f;
+      tx[i] = ((float)a->pa * xs[i] + (float)a->pb * ys[i] + rx) / 256.0f;
+      ty[i] = ((float)a->pc * xs[i] + (float)a->pd * ys[i] + ry) / 256.0f;
    }
    for (i = 1; i + 1 < n; i++)
    {
@@ -1242,6 +1246,69 @@ static inline int ge_ppu_aff_poly(const ge_ppu_aff *a, int y0, int y1,
       out[cnt].x = vx[i]; out[cnt].y = vy[i]; out[cnt].z = 0.0f;
       cnt++;
       out[cnt].u = tx[i + 1]; out[cnt].v = ty[i + 1];
+      out[cnt].x = vx[i + 1]; out[cnt].y = vy[i + 1]; out[cnt].z = 0.0f;
+      cnt++;
+   }
+   return cnt;
+}
+
+/* One affine OBJ over the screen rect [x0, x1] x [y0, y1], as a clipped
+ * triangle fan.  GBA OAM maps texel (u, v) to
+ *   u = (pa*x + pb*y + rx) / 256,  v = (pc*x + pd*y + ry) / 256
+ * around the sprite's centre.  The rect is clipped to the texture bounds
+ * exactly as ge_ppu_aff_poly clips a BG, so every emitted vertex is inside
+ * the rect and every UV inside the sprite.  Returns the vertex count, 0 for
+ * nothing visible, -1 if cap is too small (18 is the maximum). */
+static inline __attribute__((always_inline))
+int ge_ppu_aff_obj_poly(const ge_ppu_obj *o, int x0, int y0,
+                        int x1, int y1, ge_ppu_aff_vtx *out, int cap)
+{
+   float xs[16], ys[16], tx[16], ty[16], vx[16], vy[16];
+   float pa, pb, pc, pd, rx, ry;
+   int cx, cy, n = 4, i, cnt = 0;
+
+   if (!o || x0 >= x1 || y0 >= y1)
+      return 0;
+   cx = o->x + (o->affine == 2 ? o->w : o->w / 2);
+   cy = o->y + (o->affine == 2 ? o->h : o->h / 2);
+   pa = (float)o->aff_dx;  pb = (float)o->aff_dmx;
+   pc = (float)o->aff_dy;  pd = (float)o->aff_dmy;
+   rx = (float)(o->w * 128) - pa * (float)cx - pb * (float)cy;
+   ry = (float)(o->h * 128) - pc * (float)cx - pd * (float)cy;
+
+   xs[0] = (float)x0; ys[0] = (float)y0;
+   xs[1] = (float)x1; ys[1] = (float)y0;
+   xs[2] = (float)x1; ys[2] = (float)y1;
+   xs[3] = (float)x0; ys[3] = (float)y1;
+   n = ge_ppu_clip_half(xs, ys, n, pa, pb, rx + 0.5f, tx, ty);
+   n = ge_ppu_clip_half(tx, ty, n, -pa, -pb,
+                        (float)o->w * 256.0f - 0.5f - rx, xs, ys);
+   n = ge_ppu_clip_half(xs, ys, n, pc, pd, ry + 0.5f, tx, ty);
+   n = ge_ppu_clip_half(tx, ty, n, -pc, -pd,
+                        (float)o->h * 256.0f - 0.5f - ry, xs, ys);
+   if (n < 3)
+      return 0;
+   for (i = 0; i < n; i++)
+   {
+      vx[i] = xs[i] + 0.5f;
+      vy[i] = ys[i] + 0.5f;
+      tx[i] = (pa * xs[i] + pb * ys[i] + rx) / 256.0f;
+      ty[i] = (pc * xs[i] + pd * ys[i] + ry) / 256.0f;
+   }
+   for (i = 1; i + 1 < n; i++)
+   {
+      if (cnt + 3 > cap)
+         return -1;
+      out[cnt].u = (float)o->tex_x + tx[0];
+      out[cnt].v = (float)o->tex_y + ty[0];
+      out[cnt].x = vx[0]; out[cnt].y = vy[0]; out[cnt].z = 0.0f;
+      cnt++;
+      out[cnt].u = (float)o->tex_x + tx[i];
+      out[cnt].v = (float)o->tex_y + ty[i];
+      out[cnt].x = vx[i]; out[cnt].y = vy[i]; out[cnt].z = 0.0f;
+      cnt++;
+      out[cnt].u = (float)o->tex_x + tx[i + 1];
+      out[cnt].v = (float)o->tex_y + ty[i + 1];
       out[cnt].x = vx[i + 1]; out[cnt].y = vy[i + 1]; out[cnt].z = 0.0f;
       cnt++;
    }
@@ -1512,6 +1579,10 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
             bld_line = 0;
          plan->st_blend = (int)t2;
       }
+      /* A semi-transparent OBJ overrides a white/black fade on the GBA; the
+       * GE would fade it too, so let the ME draw this frame. */
+      if (plan->bld.fade)
+         bld_line = 0;
       for (y = 1; y < bld_line; y++)
          if (in->ioregs[y][GE_REG_BLDCNT] != b0 ||
              in->ioregs[y][GE_REG_BLDALPHA] != a0)

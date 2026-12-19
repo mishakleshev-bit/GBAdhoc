@@ -2844,6 +2844,42 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 771 892 | md5 `26d2ecf7d15594965d861f8d9d7c0039` |
 
+### Шаг 6.3 — Affine OBJ clipping, y0 affine BG, ST OBJ + fade, порядок flush scratch
+
+После 6.2 текст Golden Sun больше не накладывался, но комета Ragnarok всё ещё мигала в `Renderer=Auto` (0% в `ME only`). В боях Mode 1 с 4–5 affine OBJ (`ge_nobj=5, ge_aff=5`) кадры чередовались между GE и ME.
+
+- **Клиппинг affine OBJ (`ge_ppu.h`, `video_psp.c`)**:
+  - Добавлена `ge_ppu_aff_obj_poly()`: экранный прямоугольник `[x0,x1] x [y0,y1]` клипуется по границам текстуры спрайта (half-texel, как `ge_ppu_aff_poly`) с GBA-отображением вокруг центра (`cx/cy`, `rx = w*128 - pa*cx - pb*cy`, `ry = h*128 - pc*cx - pd*cy`). На выходе triangle fan (`GU_TRIANGLES`, максимум 18 вершин), все вершины неотрицательны и лежат в прямоугольнике, все UV — в пределах спрайта.
+  - `ge_ppu_obj_range()` сначала считает `ax0 = max(x0,c->x0)`, `ax1 = min(x1,c->x1)` и пропускает `ax0 >= ax1`; затем рисует клипнутый fan с `ge_ppu_room(128)`, scissor по `[ax0,sy0,ax1,sy1]` и восстанавливает scissor клипа. Прежний неклипнутый `GU_TRIANGLE_STRIP | GU_TRANSFORM_2D` удалён: на GE аппаратные 12.4-координаты беззнаковые, и отрицательные углы (комета, входящая сверху или растущая при взрыве) ломали треугольник только на GE-кадрах.
+- **Affine BG `y0` (`ge_ppu.h`)**: в `ge_ppu_aff_poly()` вычисляются `rx = ref_x - pb*y0`, `ry = ref_y - pd*y0`, и именно они используются в четырёх `ge_ppu_clip_half()` и в UV. Теперь `src_x = ref_x + pa*x + pb*(y-y0)`, `src_y = ref_y + pc*x + pd*(y-y0)` при любом `y0 >= 0` (раньше `pb*y0`/`pd*y0` добавлялись дважды).
+- **ST OBJ + fade (`ge_ppu.h`)**: если `plan->st_obj && plan->bld.fade`, `bld_line = 0` -> `GE_WHY_BLD`; на GBA полупрозрачный OBJ перекрывает fade-режим, а GE накладывал fade и на него.
+- **Порядок flush (`video_psp.c`)**: `vid_gu_flush()` вызывается до `ge_ppu_decode_objs()` при `plan->nobj > 0`: в 1x/Nearest предыдущий список ещё может читать `g_ge_ppu_scratch`.
+- **`test_ge_ppu.c`**: добавлены проверки `y0 > 0` с ненулевыми `pb/pd` (вершины на `y0` дают `(ref_x + pa*x)/256`), клиппинга affine OBJ, выходящего за `x<0`/`y<0` (все вершины в пределах экрана, UV в пределах спрайта), и отказа ST OBJ под fade при приёме обычного OBJ.
+- **`PERF_TAG`**: `stage6.3-...` (в ELF: `stage6.3-e3f8928`).
+
+Тесты (Docker `gcc:13`):
+- `test_ge_ppu`: `ok`.
+- `test_clock_gov`: `PASS`.
+- `test_batt_osd`: `ok`.
+- `test_me_alpha_noop`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, **0 отличий без правок lock**; ни один пин не сдвинулся, страница не потрачена; slack: `fe_head=744`, `fe_common=20`, `fe_tail=0`, `core=0`, `ro=574`, `frame_loop=1476`).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S: .space repeat count is zero`), `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 704 284 B (образ 13 392 268 B, floor 4 194 304 B).
+- `gbadhoc_me.prx` **побайтно идентичен** (`26433c36…b0f946`).
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `bbd08b9b23ed372a247ca90a6da32849158299ec0bba62fa524df498ad3c1f82` |
+| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
+| `gpsp_adhoc.elf` | 7 774 252 | md5 `04d446e8aba78c9c019aa8b162c5f489` |
+
 
 
 

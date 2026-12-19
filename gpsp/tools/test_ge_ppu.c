@@ -1820,6 +1820,77 @@ static void test_overlapping_blended_obj(void)
    CHECK((check(0, 0) & GE_WHY_BLD) != 0, "overlapping blended OBJs accepted");
 }
 
+static void test_aff_poly_y0(void)
+{
+   ge_ppu_aff a;
+   ge_ppu_aff_vtx v[18];
+   int n, i, on_y0 = 0;
+
+   memset(&a, 0, sizeof(a));
+   a.ref_x = 1000;
+   a.ref_y = 1000;
+   a.pa = 0x100; a.pb = 0x40;
+   a.pc = 0x20;  a.pd = 0x100;
+   a.w = 200; a.h = 200;
+   n = ge_ppu_aff_poly(&a, 40, 41, v, 18);
+   CHECK(n > 0, "affine BG band outside the source");
+   for (i = 0; i < n; i++)
+   {
+      float x = v[i].x - 0.5f, y = v[i].y - 0.5f;
+      if (y > 40.01f || y < 39.99f)
+         continue;
+      float want = (float)a.ref_x + (float)a.pa * x;
+      on_y0 = 1;
+      /* At y == y0 the sample is (ref_x + pa*x)/256: no pb*y0. */
+      CHECK(v[i].u * 256.0f - want < 2.0f && want - v[i].u * 256.0f < 2.0f,
+            "affine BG y0 reference double-counted");
+   }
+   CHECK(on_y0, "no vertex on the band's first line");
+}
+
+static void test_aff_obj_poly_clip(void)
+{
+   ge_ppu_obj o;
+   ge_ppu_aff_vtx v[18];
+   int n, i;
+
+   memset(&o, 0, sizeof(o));
+   o.x = 110; o.y = -8;
+   o.w = 32;  o.h = 32;
+   o.affine = 1;
+   o.aff_dx = 0x200;  o.aff_dmx = 0;
+   o.aff_dy = 0;      o.aff_dmy = 0x200;   /* 2x scale */
+   o.tex_x = 0; o.tex_y = 64;
+
+   n = ge_ppu_aff_obj_poly(&o, 0, 0, 240, 160, v, 18);
+   CHECK(n > 0, "affine OBJ crossing the top edge produced nothing");
+   for (i = 0; i < n; i++)
+   {
+      CHECK(v[i].x >= 0.0f && v[i].x <= 240.5f, "affine OBJ vertex x outside");
+      CHECK(v[i].y >= 0.0f && v[i].y <= 160.5f, "affine OBJ vertex y outside");
+      CHECK(v[i].u >= -0.01f && v[i].u <= 32.01f, "affine OBJ u outside");
+      CHECK(v[i].v >= 63.99f && v[i].v <= 96.01f, "affine OBJ v outside");
+   }
+}
+
+static void test_st_obj_fade_refused(void)
+{
+   int y;
+
+   setup_mode(4, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+      ioregs[y][GE_REG_BLDCNT] = 0x20B4;   /* fade, BG2+OBJ+backdrop 1st */
+      ioregs[y][GE_REG_BLDY] = 8;
+   }
+   oam[0] = (uint16_t)(10 | (1 << 10));
+   oam[2] = 0x200;
+   CHECK((check(0, 0) & GE_WHY_BLD) != 0, "ST OBJ under a fade accepted");
+   oam[0] = 10;                            /* plain OBJ: the fade is fine */
+   CHECK(check(0, 0) == 0, "plain OBJ under a fade refused");
+}
+
 int main(void)
 {
    test_clean();
@@ -1844,6 +1915,9 @@ int main(void)
    test_windows();
    test_bld();
    test_affine_poly();
+   test_aff_poly_y0();
+   test_aff_obj_poly_clip();
+   test_st_obj_fade_refused();
    test_affine_modes_plan();
    test_affine_bitmap();
    test_mode12_bg_mask();
