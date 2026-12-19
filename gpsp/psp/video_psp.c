@@ -3236,11 +3236,12 @@ GE_PPU_COMPACT void ge_ppu_fade(const ge_clip *c, const ge_ppu_bld *b,
                                unsigned evy_col, unsigned inv_col)
 {
    cvtx_t *v;
+   /* Room first: a restart resets the GE state this pass sets up. */
+   ge_ppu_room(24);
    sceGuDisable(GU_TEXTURE_2D);
    sceGuDisable(GU_ALPHA_TEST);
    sceGuEnable(GU_BLEND);
    sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, evy_col, inv_col);
-   ge_ppu_room(24);
    v = (cvtx_t *)sceGuGetMemory(2 * sizeof(cvtx_t));
    v[0].color = v[1].color = b->mode == 2u ? 0xFFFFFFFFu : 0xFF000000u;
    v[0].x = (short)c->x0; v[0].y = (short)c->y0; v[0].z = 0;
@@ -3421,7 +3422,8 @@ GE_PPU_COMPACT void ge_ppu_aff_submit(const ge_ppu_aff_vtx *v, int n,
 {
    ge_ppu_aff_vtx *d;
    int i;
-   ge_ppu_room(32 + n * 4);
+   /* 5 words a vertex (u, v, x, y, z), plus the draw call. */
+   ge_ppu_room(32 + n * 6);
    sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
    d = (ge_ppu_aff_vtx *)sceGuGetMemory((unsigned)n * sizeof(*d));
    for (i = 0; i < n; i++)

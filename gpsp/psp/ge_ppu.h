@@ -1093,7 +1093,7 @@ typedef struct ge_ppu_aff
 typedef struct ge_ppu_aff_vtx
 {
    float u, v;
-   float x, y;
+   float x, y, z;
 } ge_ppu_aff_vtx;
 
 /* Clip the convex polygon (xs, ys) against a*x + b*y + c >= 0. */
@@ -1168,13 +1168,13 @@ static inline int ge_ppu_aff_poly(const ge_ppu_aff *a, int y0, int y1,
       if (cnt + 3 > cap)
          return -1;
       out[cnt].u = tx[0]; out[cnt].v = ty[0];
-      out[cnt].x = vx[0]; out[cnt].y = vy[0];
+      out[cnt].x = vx[0]; out[cnt].y = vy[0]; out[cnt].z = 0.0f;
       cnt++;
       out[cnt].u = tx[i]; out[cnt].v = ty[i];
-      out[cnt].x = vx[i]; out[cnt].y = vy[i];
+      out[cnt].x = vx[i]; out[cnt].y = vy[i]; out[cnt].z = 0.0f;
       cnt++;
       out[cnt].u = tx[i + 1]; out[cnt].v = ty[i + 1];
-      out[cnt].x = vx[i + 1]; out[cnt].y = vy[i + 1];
+      out[cnt].x = vx[i + 1]; out[cnt].y = vy[i + 1]; out[cnt].z = 0.0f;
       cnt++;
    }
    return cnt;

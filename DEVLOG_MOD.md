@@ -2160,5 +2160,29 @@ core 0x08a36500, ro 0x08ae1cfe. `write` перезаписал 7 значени�
 | `EBOOT.PBP` | 3 432 449 | `0fc48dbf5285e86e77ea0f6fe52aef74cd7fa3c7061e09526142186c87fbc0b6` |
 | `gbadhoc_me.prx` | 144 802 | `9350665e6ee5229a55dff723531e095c3132ee83ce1d41f2a31860c97fd84949` |
 
+## Шаг 4.3b-hotfix - z-координата аффинных вершин и порядок ge_ppu_room в fade
+
+- `ge_ppu_aff_vtx` был 16 байт (`u,v,x,y`), но формат GE
+  `GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D` всегда читает
+  три координаты позиции `(x, y, z)` = 20 байт (5 слов) на вершину.
+  Добавлено поле `float z`, которое `ge_ppu_aff_poly` заполняет нулём;
+  резерв `ge_ppu_room` в `ge_ppu_aff_submit` поднят с `n * 4` до `n * 6`.
+- `ge_ppu_fade`: `ge_ppu_room(24)` перенесён в начало функции, до
+  `sceGuDisable`/`sceGuEnable(GU_BLEND)`/`sceGuBlendFunc`, чтобы перезапуск
+  display list не сбросил состояние смешивания перед `sceGuDrawArray`.
+
+`test_ge_ppu` и `ci_greps R6` - green. Чистая release-сборка:
+`release:ok` (77 записей, 0 отличий), 0 предупреждений C/C++.
+Пины после роста кода: `fe_common` 0x0897d290, `fe_tail` 0x089ee8dc,
+`core` 0x08a36500, `ro` 0x08ae1d2a (gap 0), без траты страницы;
+`layout_lock.py write` перезаписал roster_valid, fe_host_reset, hex_val и
+netpacket_iface. Аппаратный A/B нового размещения не проводился.
+Свободная куча PSP-1000: 10 892 252 B.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 449 | `57d6abac61fab34400cb61ef9f5ac92ad35b35a9c56c0ac31e49909e16ab7192` |
+| `gbadhoc_me.prx` | 144 802 | `9350665e6ee5229a55dff723531e095c3132ee83ce1d41f2a31860c97fd84949` |
+
 
 
