@@ -22,7 +22,7 @@
 static const unsigned char g_all_clean[VRAM_DIRTY_PAGES + 64]
    __attribute__((aligned(64))) = { [0 ... VRAM_DIRTY_PAGES - 1] = 1 };
 
-__attribute__((section(".text.fe_cold2"), noinline))
+__attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
 static int me_rend_redraw(unsigned mode, uint16_t *out, unsigned *sum)
 {
    unsigned st = (unsigned)g_mer_ready, t0;

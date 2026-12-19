@@ -91,6 +91,9 @@ int  me_host_render_refused(void);
 unsigned int me_host_cmd_seq(void);
 int  me_host_render_ok(unsigned int seq);
 unsigned int me_host_render_error(void);
+/* v4 (Stage 5.3): update the ME dispatcher's cached idle poll iteration count
+ * (written before lowering clock and after raising clock). */
+void me_host_set_idle_spin(unsigned int spin);
 /* v3: have the ME write back and drop its whole D-cache, and wait for it
  * (bounded by timeout_us).  Returns 0 when it is done, -1 if the engine is
  * down, busy or did not answer in time -- in which case the caller must NOT

@@ -509,6 +509,10 @@ static __attribute__((noinline)) void me_rend_present(void)
       return;
    if (g_ff_gate && g_mer_ready == g_mer_last_presented)
       return; /* No new render: keep the LCD frame and let emulation run. */
+   if (eco_skip_reblit(g_eco.active, g_eco.fresh_required,
+                       g_mer_ready == g_mer_last_presented))
+      return; /* Eco: no new image since last blit; keep LCD frame. */
+   g_eco.fresh_required = 0;
    if (g_mer_ready != g_mer_last_presented)
    {
       TEL(g_ffw_drawn++);
@@ -640,6 +644,9 @@ static void me_rend_frame(int emulated)
     *    because a drawn frame is a promise to the screen, not a best effort. */
    if (g_mer_pending >= 0)
    {
+      if (eco_skip_no_wait(g_eco.active, g_eco.skip_this, emulated) &&
+          !me_host_idle())
+         goto present;
       unsigned budget = g_ff_gate ? (emulated ? MER_INPUT_US : 0u) :
                         MER_RETIRE_US;
 #ifdef REWIND
@@ -970,6 +977,10 @@ static void plat_video_frame(const uint16_t *pix, unsigned w, unsigned h,
       return;
    if (g_ff_gate && !pix)
       return; /* Gated-out frame: nothing new, so no duplicate GE blit. */
+   if (eco_cpu_skip_blit(g_eco.active, g_eco.skip_this, pix != NULL,
+                         g_eco.fresh_required))
+      return;
+   g_eco.fresh_required = 0;
 
    /* ADR-0080c: session-gated activation.  Offload runs ONLY while a WLAN
     * session is live — which begins AFTER np_start, so the ME video path

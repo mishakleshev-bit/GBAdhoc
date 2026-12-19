@@ -5,7 +5,7 @@
 #include <string.h>
 
 #ifdef __PSP__
-#define PERF_STORE_SEC __attribute__((section(".text.fe_cold2"), noinline))
+#define PERF_STORE_SEC __attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
 #else
 #define PERF_STORE_SEC
 #endif

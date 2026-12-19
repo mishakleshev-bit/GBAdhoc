@@ -1059,7 +1059,8 @@ static __attribute__((noinline, section(".text.fe_cold.session_load"))) int sess
    perf_log_session(rom_path);
    perf_session_reset();
    g_perf_drawn = 0;
-   g_eco_skip = 0;
+   eco_reset(&g_eco);
+   g_eco.fresh_required = 1;
    return -1;
 }
 

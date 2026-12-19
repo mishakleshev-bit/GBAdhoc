@@ -265,6 +265,10 @@ typedef struct me_mbox
     * = ME_ERR_* on any refusal.  Appended preserving all v3 offsets. */
    volatile unsigned int render_ok_seq;
    volatile unsigned int render_error;
+   /* --- v4 (Stage 5.3): adaptive low-clock idle poll period --------------
+    * Host writes me_idle_spin_for_mhz(mhz) clamped to [384, 1184] before
+    * lowering clock and after raising clock.  0 = safe default (512). */
+   volatile unsigned int idle_spin;
 } me_mbox;
 
 #ifdef __cplusplus

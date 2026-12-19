@@ -2513,6 +2513,51 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 082 | `2d37a778ded20ce469fe8c525bae91d17382f5ee0b47377626396c26b479a7cc` |
 | `gpsp_adhoc.elf` | 7 749 936 | md5 `e21e3e4bfad35f04c3f91e9b2b9714e7` |
 
+### Шаг 5.3 — Поставка 3: Eco 1-of-2 pacing, предиктивный probe governor, фикс DFR 299 MHz и низкочастотный ME idle polling (`ASTRA_IMPLEMENTATION.md` §1.2, §4–7)
+
+- **Шаг 3A + 3B — Политика Eco 1-of-2 без поломки FF (`eco_policy.h`, `loop.inc.c`, `merend.d.inc.c`, `pacing.a.inc.c`, `misc.c.inc.c`, `session.inc.c`, `display.a.inc.c`)**:
+  - Добавлен чистый заголовок `gpsp/psp/eco_policy.h` (`eco_state_t`, `eco_reset()`, `eco_advance_after_frame()`, `eco_skip_no_wait()`, `eco_skip_reblit()`, `eco_cpu_skip_blit()`), подключённый и в production frontend, и в host-модели (`test_ff_pipeline.c`, `test_lowlat_policy.c` с `g_eco.active = 0` по умолчанию).
+  - `g_eco.active` включается только для одиночного GBA в `PCFG_CLOCK_ECO` вне FF/link/rewind.
+  - Переключение фазы `g_eco.phase ^= 1u` выполняется строго после подтверждённого завершения гостевого кадра (`fc_adv == 1`), никогда при `wake_service()`, `rfu_gate`, паузе или rewind. Сброс в `DRAW` с `fresh_required = 1` на загрузке ROM, смене режима, выходе из FF, входе в меню, `state_load`, `reset` и `resume`.
+  - В `me_rend_frame()`: при `eco_skip_no_wait()` и занятом ME — немедленный `goto present` без 9-мс ожидания и без ложных `g_mer_miss` / `merend_tel.drops` (если ME уже свободен — штатный retirement).
+  - В `me_rend_present()` и CPU fallback `plat_video_frame()`: пропуск повторного блита при отсутствии нового кадра (`!g_eco.fresh_required`), при сохранении FF 3x `blits == 2`.
+  - В `mer_lowlat_active()`: подавлено динамическое переключение tier 1 при `g_eco.active` для ровного ритма 1-of-2.
+- **Шаг 3C — Предиктивный probe governor и фикс `299 < 300` DFR (`clock_gov.h`, `display.a.inc.c`, `pacing.d.inc.c`, `loop.inc.c`)**:
+  - Полностью переработан `gpsp/psp/clock_gov.h`: реальные бюджеты `GOV_VB_US = 16683`, `GOV_PAIR_US = 33366`, `GOV_DOWN_PCT = 84%`, `GOV_HIGH_PCT = 94%`, `GOV_TARGET_PCT = 88%`, `GOV_DOWN_WINDOWS = 3` (~0.75 с), `GOV_PROBE_US = 1000000` (1.0 с probe), `GOV_ME_GAP_MAX_US = 750`.
+  - Удалены старые шумные правила (`drawn < frames`, `pace_slow < 57`, `max(busy, 16500)`, `COOL_N = 12`).
+  - Понижение на 1 ступень после 3 хороших окон с учётом прогноза Main (чистый 32-битный `gov_predict_us()`), ME (с защитой от окна неопределённости `me_hi - me_lo > 750 us`) и `audio_safe`, с переходом в 1-секундный `PROBE`; при успехе фиксируется `safe_idx = idx; failed_probes = 0;`, при промахе — мгновенный откат к `safe_idx` и экспоненциальный backoff (1/2/4/8 с; сброс после 12 очень лёгких окон).
+  - Повышение: пропорциональный прыжок по `ceil(cur * obs / (0.88 * budget))`, аварийные `333 МГц` при `audio_underruns` / повторных пропусках и при `ff_active || link_active`.
+  - Исправлен баг `299 < 300` в `pacing.d.inc.c`: добавлен `psp_dfr_refresh_clock()` на базе `psp_clock_is_low_for_dfr(actual)` (`actual > 0 && actual < 300 && !psp_clock_near(actual, 300)`), вызываемый сразу после `psp_clock_apply()`, `psp_clock_auto_apply()` и каждые 64 кадра.
+  - В `psp_clock_auto_apply()`: проверка кода возврата `scePowerSetClockFrequency`, чтение `actual` CPU и `bus`, синхронизация `g_gov.idx` только по подтверждённой частоте и `g_gov.held = 1` только при устойчивом отказе CFW.
+- **Шаг 3D — Адаптивный низкочастотный ME idle polling (`me_mbox.h`, `me/main.c`, `me_host.h`, `me_host.c`, `display.a.inc.c`)**:
+  - В `me_mbox` добавлено поле `volatile unsigned int idle_spin;` (всего 96 B `<= 128 B`, static assert).
+  - `me_idle_spin_for_mhz(mhz) = clamp((mhz * 100) / 14, 384, 1184)` (512 по умолчанию при `0`), пишется хостом **до** снижения частоты и **после** повышения; ME кэширует значение в локальной переменной (обновляя на командах и раз в `ME_HB_EVERY`), удерживая задержку пробуждения `<= 100 us` даже на 75–133 МГц.
+- **Укладка в `layout.lock` без сдвига пинов**: 32-битный быстрый путь в `gov_predict_us()`, `optimize("Os")` для холодных функций и перенос `clock_gov_step_cold` / `psp_clock_apply` / `me_rend_redraw` в `.text.fe_cold2` с балансировкой `psp_clock_auto_apply` / `perf_log_session` / `perf_session_reset` в `.text.sorted.fe_perf`.
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: обновлён до `stage5.3-$(git rev-parse --short HEAD ...)` (в ELF: `stage5.3-6a9ea26`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov` (обновлён): `PASS` (3-window scale-down, 1000 ms probe commit, rollback + 1/2/4/8s backoff, Eco pair, ME uncertainty gap, proportional jump up, emergency 333 MHz, FF/link overrides, `psp_clock_is_low_for_dfr(299)`, `me_idle_spin_for_mhz`, `eco_policy.h`).
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+- ME module twin (`mtm_v4_checks()`): `PASS` (все 13 кейсов).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся, страница не потрачена; slack: `fe_head=100`, `fe_common=68`, `fe_tail=0`, `core=0`, `ro=182`; `layout_lock.py write release` обновил 3 не-пин записи: `size frame_loop` `22596 -> 23160`, `at pace_frame` `0x08a4 -> 0x08cc`, `at exit_cb` `0x12d0 -> 0x1374`).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ в EBOOT и ME PRX, `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 712 476 B (образ 13 384 076 B, floor 4 194 304 B).
+- В ELF проверена строка `stage5.3-6a9ea26`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `383cd224e2eca9473e80940e9326bbab696cd66853e3a0c9a09ed6108d134734` |
+| `gbadhoc_me.prx` | 157 226 | `876723f27e71700e2d36ff72b2bfcca9bf26fe1396909ce4b5a179550fd47fa0` |
+| `gpsp_adhoc.elf` | 7 760 148 | md5 `22b4dbb45ffc1e7dfeb549b8af0f8c47` |
+
+
 
 
 

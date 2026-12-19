@@ -224,6 +224,9 @@ static unsigned fe_host_frame_count(void) { return 0; }
 /* ...and the multiplier ceiling's draw rule (1.5x / 2x) to these */
 #include "../psp/ff_gate.h"
 #include "../psp/mer_commit.h"
+#include "../psp/eco_policy.h"
+#include "../psp/clock_gov.h"
+static eco_state_t g_eco;
 static mer_pending_info_t g_mer_pend_info;
 static unsigned g_mer_work_gen = 1;
 static int g_mer_stage_1x_valid[2], g_mer_stage_2x_valid[2];

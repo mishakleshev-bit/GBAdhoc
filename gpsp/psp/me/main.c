@@ -155,9 +155,20 @@ extern void me_render_boot(void);
 #endif
 typedef char me_hb_every_pow2[(ME_HB_EVERY & (ME_HB_EVERY - 1u)) ? -1 : 1];
 
+static unsigned int me_clamp_idle_spin(unsigned int v)
+{
+   if (!v)
+      return 512u;
+   if (v < 384u)
+      return 384u;
+   if (v > 1184u)
+      return 1184u;
+   return v;
+}
+
 static void me_dispatch(volatile me_mbox *mb)
 {
-   unsigned int seen, beat;
+   unsigned int seen, beat, idle_spin;
 
    /* $gp first.  me_stub.S never loads it, and video.cc's small data
     * (common.h CORE_SBSS: video_color_mode, video_color_lut) is addressed
@@ -178,6 +189,9 @@ static void me_dispatch(volatile me_mbox *mb)
 
    mb->render_ok_seq = 0;
    mb->render_error  = ME_ERR_NONE;
+   if (!mb->idle_spin)
+      mb->idle_spin = 512u;
+   idle_spin = me_clamp_idle_spin(mb->idle_spin);
    mb->version = ME_MBOX_VERSION;
    asm volatile("sync" ::: "memory");
    mb->magic   = ME_MBOX_MAGIC;
@@ -190,13 +204,17 @@ static void me_dispatch(volatile me_mbox *mb)
       unsigned int seq = mb->cmd_seq;
       if (seq == seen)
       {
-         volatile unsigned int d = ME_IDLE_SPIN;
+         volatile unsigned int d = idle_spin;
          while (d)
             d--;
          if ((++beat & (ME_HB_EVERY - 1u)) == 0)
+         {
             mb->heartbeat = beat;             /* liveness, throttled */
+            idle_spin = me_clamp_idle_spin(mb->idle_spin);
+         }
          continue;
       }
+      idle_spin = me_clamp_idle_spin(mb->idle_spin);
       seen = seq;
       mb->heartbeat = ++beat;
 

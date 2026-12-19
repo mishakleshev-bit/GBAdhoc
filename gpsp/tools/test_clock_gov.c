@@ -1,10 +1,28 @@
-/* test_clock_gov.c — host unit tests for psp/clock_gov.h and pcfg_clock_*. */
+/* test_clock_gov.c — host unit tests for predictive probe governor (Stage 5.3),
+ * pcfg_clock_*, DFR 299 MHz fix, me_idle_spin_for_mhz, and eco_policy.h. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "clock_gov.h"
 #include "config_psp.h"
+#include "eco_policy.h"
+
+static clock_gov_input_t make_in(unsigned now_us, unsigned main_us,
+                                 unsigned me_lo, unsigned me_hi)
+{
+   clock_gov_input_t in;
+   memset(&in, 0, sizeof(in));
+   in.now_us = now_us;
+   in.elapsed_us = GOV_WINDOW_US;
+   in.frames = 15u;
+   in.drawn = 15u;
+   in.main_us = main_us;
+   in.me_lo_us = me_lo;
+   in.me_hi_us = me_hi;
+   in.audio_safe = 1;
+   return in;
+}
 
 static void test_ladder_safety(void)
 {
@@ -25,7 +43,6 @@ static void test_ladder_safety(void)
 
 static void test_config_modes(void)
 {
-   /* Clamp / snap */
    assert(pcfg_clock_clamp(PCFG_CLOCK_SYSTEM) == PCFG_CLOCK_SYSTEM);
    assert(pcfg_clock_clamp(PCFG_CLOCK_AUTO)   == PCFG_CLOCK_AUTO);
    assert(pcfg_clock_clamp(PCFG_CLOCK_ECO)    == PCFG_CLOCK_ECO);
@@ -36,7 +53,6 @@ static void test_config_modes(void)
    assert(pcfg_clock_clamp(166)               == PCFG_CLOCK_333);
    assert(PCFG_CLOCK_DEFAULT                  == PCFG_CLOCK_333);
 
-   /* Display names */
    assert(strcmp(pcfg_clock_name(PCFG_CLOCK_SYSTEM), "System") == 0);
    assert(strcmp(pcfg_clock_name(PCFG_CLOCK_AUTO),   "Performance") == 0);
    assert(strcmp(pcfg_clock_name(PCFG_CLOCK_ECO),    "Eco") == 0);
@@ -44,14 +60,12 @@ static void test_config_modes(void)
    assert(strcmp(pcfg_clock_name(PCFG_CLOCK_333),    "333 MHz") == 0);
    assert(strcmp(pcfg_clock_name(12345),             "333 MHz") == 0);
 
-   /* Forward cycle: System -> Performance -> Eco -> 222 -> 333 -> System */
    assert(pcfg_clock_step(PCFG_CLOCK_SYSTEM, 1) == PCFG_CLOCK_AUTO);
    assert(pcfg_clock_step(PCFG_CLOCK_AUTO,   1) == PCFG_CLOCK_ECO);
    assert(pcfg_clock_step(PCFG_CLOCK_ECO,    1) == PCFG_CLOCK_222);
    assert(pcfg_clock_step(PCFG_CLOCK_222,    1) == PCFG_CLOCK_333);
    assert(pcfg_clock_step(PCFG_CLOCK_333,    1) == PCFG_CLOCK_SYSTEM);
 
-   /* Reverse cycle */
    assert(pcfg_clock_step(PCFG_CLOCK_SYSTEM, -1) == PCFG_CLOCK_333);
    assert(pcfg_clock_step(PCFG_CLOCK_333,    -1) == PCFG_CLOCK_222);
    assert(pcfg_clock_step(PCFG_CLOCK_222,    -1) == PCFG_CLOCK_ECO);
@@ -59,167 +73,212 @@ static void test_config_modes(void)
    assert(pcfg_clock_step(PCFG_CLOCK_AUTO,   -1) == PCFG_CLOCK_SYSTEM);
 }
 
-static void test_perf_scale_down_and_jump_up(void)
+static void test_dfr_and_idle_spin(void)
 {
-   clock_gov_t g;
-   int i, mhz;
+   assert(psp_clock_near(299, 300));
+   assert(psp_clock_near(300, 299));
+   assert(psp_clock_near(303, 300));
+   assert(!psp_clock_near(296, 300));
 
-   clock_gov_reset(&g);
-   assert(g.idx == 4);
-   assert(g.cool_windows == 0);
-   assert(g.held == 0);
+   assert(!psp_clock_is_low_for_dfr(333));
+   assert(!psp_clock_is_low_for_dfr(300));
+   assert(!psp_clock_is_low_for_dfr(299));
+   assert(!psp_clock_is_low_for_dfr(297));
+   assert(psp_clock_is_low_for_dfr(296));
+   assert(psp_clock_is_low_for_dfr(266));
+   assert(psp_clock_is_low_for_dfr(222));
+   assert(!psp_clock_is_low_for_dfr(0));
 
-   /* Steady light load (3000 us): must take exactly 12 windows per step down. */
-   for (i = 0; i < 11; i++)
-   {
-      mhz = clock_gov_decide(&g, 0, 3000u, 15u, 15u, 250000u, 0, 0);
-      assert(mhz == 222);
-      assert(g.cool_windows == i + 1);
-   }
-   mhz = clock_gov_decide(&g, 0, 3000u, 15u, 15u, 250000u, 0, 0);
-   assert(mhz == 166);
-   assert(g.idx == 3);
-   assert(g.cool_windows == 0);
-
-   /* Continue dropping cleanly all the way down to 75 MHz floor. */
-   while (g.idx > 0)
-   {
-      int prev_idx = g.idx;
-      for (i = 0; i < 12; i++)
-         mhz = clock_gov_decide(&g, 0, 2000u, 15u, 15u, 250000u, 0, 0);
-      assert(g.idx == prev_idx - 1);
-   }
-   assert(mhz == 75);
-   assert(g.idx == 0);
-
-   /* Stay clamped at 75 MHz even under more idle windows. */
-   for (i = 0; i < 20; i++)
-      assert(clock_gov_decide(&g, 0, 1000u, 15u, 15u, 250000u, 0, 0) == 75);
-
-   /* Heavy spike waking from 75 MHz must jump proportionally in one window. */
-   /* need = 75 * 30000 / 13000 = 173 MHz -> step 222 MHz (idx 4). */
-   mhz = clock_gov_decide(&g, 0, 30000u, 15u, 12u, 250000u, 0, 0);
-   assert(mhz == 222);
-   assert(g.idx == 4);
-   assert(g.cool_windows == 0);
-
-   /* Huge spike from 75 MHz jumps straight to 333 MHz. */
-   g.idx = 0;
-   mhz = clock_gov_decide(&g, 0, 60000u, 15u, 8u, 250000u, 0, 0);
-   assert(mhz == 333);
-   assert(g.idx == 7);
+   assert(me_idle_spin_for_mhz(333) == 1184u);
+   assert(me_idle_spin_for_mhz(222) == 1184u);
+   assert(me_idle_spin_for_mhz(166) == 1184u);
+   assert(me_idle_spin_for_mhz(133) == 950u);
+   assert(me_idle_spin_for_mhz(100) == 714u);
+   assert(me_idle_spin_for_mhz(75)  == 535u);
+   assert(me_idle_spin_for_mhz(0)   == 512u);
+   assert(me_idle_spin_for_mhz(10)  == 384u);
 }
 
-static void test_perf_hysteresis_and_miss_jump(void)
+static void test_probe_scale_down_commit(void)
 {
    clock_gov_t g;
-   int i, mhz;
+   clock_gov_input_t in;
+   unsigned t = 1000000u;
 
-   /* Boundary load: at 222 MHz, busy = 11000 us.
-    * pred_us at 166 MHz = 11000 * 222 / 166 = 14710 us >= 13000 us.
-    * Must NOT scale down and must NOT oscillate. */
    clock_gov_reset(&g);
-   for (i = 0; i < 50; i++)
-   {
-      mhz = clock_gov_decide(&g, 0, 11000u, 15u, 15u, 250000u, 0, 0);
-      assert(mhz == 222);
-      assert(g.cool_windows == 0);
-   }
+   assert(g.idx == 4 && g.safe_idx == 4);
 
-   /* Busy slightly above 14200 us scales up by at least +1. */
-   mhz = clock_gov_decide(&g, 0, 14500u, 15u, 15u, 250000u, 0, 0);
-   assert(mhz == 300); /* need = 222 * 16500 / 13000 = 281 -> 300 */
+   /* 3 good windows -> step down to 166 MHz and enter 1000 ms PROBE. */
+   in = make_in(t, 4000u, 3000u, 3200u);
+   assert(clock_gov_decide(&g, &in) == 222);
+   t += GOV_WINDOW_US; in.now_us = t;
+   assert(clock_gov_decide(&g, &in) == 222);
+   t += GOV_WINDOW_US; in.now_us = t;
+   assert(clock_gov_decide(&g, &in) == 166);
+   assert(g.idx == 3 && g.safe_idx == 4 && g.probe_until_us != 0u);
 
-   /* Missing >= 2 frames with low busy_us jumps at least +2 steps. */
-   g.idx = 2; /* 133 MHz */
-   g.cool_windows = 5;
-   mhz = clock_gov_decide(&g, 0, 10000u, 15u, 13u, 250000u, 0, 0);
-   assert(g.idx >= 4);
-   assert(mhz >= 222);
-   assert(g.cool_windows == 0);
+   /* During probe, no further drop even under light load. */
+   t += GOV_WINDOW_US; in.now_us = t;
+   assert(clock_gov_decide(&g, &in) == 166);
+   t += GOV_WINDOW_US; in.now_us = t;
+   assert(clock_gov_decide(&g, &in) == 166);
+   t += GOV_WINDOW_US; in.now_us = t;
+   assert(clock_gov_decide(&g, &in) == 166);
+
+   /* At +1000 ms, probe commits: safe_idx = 3, failed_probes = 0. */
+   t += GOV_WINDOW_US; in.now_us = t;
+   assert(clock_gov_decide(&g, &in) == 166);
+   assert(g.safe_idx == 3 && g.failed_probes == 0 && g.probe_until_us == 0u);
 }
 
-static void test_eco_mode(void)
+static void test_probe_rollback_and_backoff(void)
 {
    clock_gov_t g;
-   int i, mhz;
+   clock_gov_input_t in;
+   unsigned t = 2000000u;
+   unsigned expected_ms[4] = { 1000u, 2000u, 4000u, 8000u };
+   int p, i;
 
    clock_gov_reset(&g);
 
-   /* 1-of-2 drawn frames (15 emulated, 7 drawn) at 60 FPS with light load:
-    * must NOT trigger false scale-up, and must drop down to 75 MHz. */
-   for (i = 0; i < 12 * 4; i++)
-      mhz = clock_gov_decide(&g, 1, 2500u, 15u, 7u, 250000u, 0, 0);
-   assert(mhz == 75);
-   assert(g.idx == 0);
+   for (p = 0; p < 4; p++)
+   {
+      /* 3 good windows -> probe down 222 -> 166. */
+      in = make_in(t, 5000u, 4000u, 4200u);
+      for (i = 0; i < 3; i++)
+      {
+         t += GOV_WINDOW_US;
+         in.now_us = t;
+         clock_gov_decide(&g, &in);
+      }
+      assert(g.idx == 3 && g.safe_idx == 4 && g.probe_until_us != 0u);
 
-   /* 1-frame jitter below frames/2 (15 emulated, 6 drawn: 6 + 1 == 7) is OK. */
-   mhz = clock_gov_decide(&g, 1, 2500u, 15u, 6u, 250000u, 0, 0);
-   assert(mhz == 75);
+      /* Real miss during probe -> instant rollback to safe_idx=4 + backoff. */
+      t += GOV_WINDOW_US;
+      in.now_us = t;
+      in.deadline_misses = 1u;
+      assert(clock_gov_decide(&g, &in) == 222);
+      assert(g.idx == 4 && g.probe_until_us == 0u);
+      assert(g.failed_probes == (unsigned)(p + 1));
+      assert(g.retry_after_us == t + expected_ms[p] * 1000u);
 
-   /* Dropped draw count beyond jitter (15 emulated, 5 drawn: 5 + 1 < 7) scales up >= +2. */
-   mhz = clock_gov_decide(&g, 1, 10000u, 15u, 5u, 250000u, 0, 0);
-   assert(g.idx >= 2);
-   assert(mhz >= 133);
-
-   /* Dropped emulation pace (< 57 FPS: 14 frames in 250 ms = 56 FPS) scales up even if drawn == frames/2. */
-   g.idx = 4; /* 222 MHz */
-   g.cool_windows = 8;
-   mhz = clock_gov_decide(&g, 1, 10000u, 14u, 7u, 250000u, 0, 0);
-   assert(g.idx >= 5);
-   assert(mhz >= 266);
-   assert(g.cool_windows == 0);
-
-   /* High busy_us > 14200 scales up in Eco even when pace and drawn look good. */
-   g.idx = 1; /* 100 MHz */
-   mhz = clock_gov_decide(&g, 1, 15000u, 15u, 8u, 250000u, 0, 0);
-   assert(g.idx >= 2);
-   assert(mhz >= 133);
-
-   /* Eco can also scale up all the way to 333 MHz on heavy load. */
-   g.idx = 0;
-   mhz = clock_gov_decide(&g, 1, 60000u, 15u, 7u, 250000u, 0, 0);
-   assert(mhz == 333);
-   assert(g.idx == 7);
+      /* Stay blocked until backoff expires. */
+      in.deadline_misses = 0u;
+      t = g.retry_after_us - 1000u;
+      in.now_us = t;
+      assert(clock_gov_decide(&g, &in) == 222);
+      t = g.retry_after_us;
+   }
 }
 
-static void test_overrides_and_guards(void)
+static void test_me_uncertainty_and_eco_pair(void)
 {
    clock_gov_t g;
+   clock_gov_input_t in;
+   unsigned t = 5000000u;
+   int i;
 
-   /* ff_active -> instant 333 MHz. */
+   /* ME uncertainty gap > 750 us (e.g. long Main run): inflated me_hi must
+    * NOT block downscaling or trigger overload when Main has headroom. */
+   clock_gov_reset(&g);
+   in = make_in(t, 4000u, 3000u, 15000u); /* gap = 12,000 us > 750 us */
+   for (i = 0; i < 3; i++)
+   {
+      t += GOV_WINDOW_US;
+      in.now_us = t;
+      clock_gov_decide(&g, &in);
+   }
+   assert(g.idx == 3); /* scaled down to 166 MHz */
+
+   /* Eco pair budget (33,366 us): 15 ms avg = 30 ms pair (~90% of budget).
+    * Must NOT scale up on a single window and must NOT drop below 222. */
+   clock_gov_reset(&g);
+   in = make_in(t, 15000u, 10000u, 10500u);
+   in.eco_mode = 1;
+   in.drawn = 7u; /* 1-of-2 Eco draw count is expected, never a miss! */
+   assert(clock_gov_decide(&g, &in) == 222);
+   assert(g.idx == 4 && g.good_windows == 0);
+}
+
+static void test_scale_up_and_overrides(void)
+{
+   clock_gov_t g;
+   clock_gov_input_t in;
+
+   /* Proportional jump up from 75 MHz on single miss with obs_main=22,000 us. */
+   clock_gov_reset(&g);
+   g.idx = 0; g.safe_idx = 0;
+   in = make_in(1000000u, 22000u, 0u, 0u);
+   in.deadline_misses = 1u;
+   assert(clock_gov_decide(&g, &in) >= 133);
+
+   /* Emergency jump straight to 333 MHz on audio underrun. */
+   g.idx = 1; g.safe_idx = 1;
+   in.deadline_misses = 0u;
+   in.audio_underruns = 1u;
+   assert(clock_gov_decide(&g, &in) == 333);
+
+   /* Emergency jump straight to 333 MHz on repeated misses. */
+   g.idx = 2; g.safe_idx = 2;
+   in.audio_underruns = 0u;
+   in.deadline_misses = 2u;
+   assert(clock_gov_decide(&g, &in) == 333);
+
+   /* FF / link override always returns 333 MHz. */
    g.idx = 0;
-   g.cool_windows = 9;
-   g.held = 0;
-   assert(clock_gov_decide(&g, 0, 1000u, 15u, 15u, 250000u, 1, 0) == 333);
-   assert(g.idx == 7 && g.cool_windows == 0);
+   in.deadline_misses = 0u;
+   in.ff_active = 1;
+   assert(clock_gov_decide(&g, &in) == 333);
+   g.idx = 0;
+   in.ff_active = 0;
+   in.link_active = 1;
+   assert(clock_gov_decide(&g, &in) == 333);
+}
 
-   /* link_active -> instant 333 MHz (also in Eco mode). */
-   g.idx = 1;
-   g.cool_windows = 5;
-   assert(clock_gov_decide(&g, 1, 1000u, 15u, 7u, 250000u, 0, 1) == 333);
-   assert(g.idx == 7 && g.cool_windows == 0);
+static void test_eco_policy_helpers(void)
+{
+   eco_state_t e;
+   memset(&e, 0, sizeof(e));
+   e.active = 1;
 
-   /* Zero frames / zero elapsed_us -> no crash, no clock change. */
-   g.idx = 3;
-   assert(clock_gov_decide(&g, 0, 5000u, 0u, 0u, 250000u, 0, 0) == 166);
-   assert(clock_gov_decide(&g, 1, 5000u, 15u, 7u, 0u, 0, 0) == 166);
+   /* Phase toggles ONLY when advanced == 1. */
+   assert(e.phase == 0 && e.pair_seq == 0);
+   eco_advance_after_frame(&e, 0u);
+   assert(e.phase == 0 && e.pair_seq == 0);
+   eco_advance_after_frame(&e, 2u);
+   assert(e.phase == 0 && e.pair_seq == 0);
+   eco_advance_after_frame(&e, 1u);
+   assert(e.phase == 1 && e.pair_seq == 0);
+   eco_advance_after_frame(&e, 1u);
+   assert(e.phase == 0 && e.pair_seq == 1);
 
-   /* Out-of-bounds idx clamped safely. */
-   g.idx = -3;
-   assert(clock_gov_decide(&g, 0, 1000u, 0u, 0u, 250000u, 0, 0) == 75);
-   g.idx = 99;
-   assert(clock_gov_decide(&g, 0, 1000u, 0u, 0u, 250000u, 0, 0) == 333);
+   /* Skip no-wait & re-blit guards. */
+   assert(eco_skip_no_wait(1, 1, 0) == 1);
+   assert(eco_skip_no_wait(1, 1, 1) == 0);
+   assert(eco_skip_no_wait(1, 0, 0) == 0);
+   assert(eco_skip_no_wait(0, 1, 0) == 0);
+
+   assert(eco_skip_reblit(1, 0, 1) == 1);
+   assert(eco_skip_reblit(1, 1, 1) == 0);
+   assert(eco_skip_reblit(1, 0, 0) == 0);
+   assert(eco_skip_reblit(0, 0, 1) == 0);
+
+   assert(eco_cpu_skip_blit(1, 1, 0, 0) == 1);
+   assert(eco_cpu_skip_blit(1, 1, 1, 0) == 0);
+   assert(eco_cpu_skip_blit(1, 1, 0, 1) == 0);
+   assert(eco_cpu_skip_blit(0, 1, 0, 0) == 0);
 }
 
 int main(void)
 {
    test_ladder_safety();
    test_config_modes();
-   test_perf_scale_down_and_jump_up();
-   test_perf_hysteresis_and_miss_jump();
-   test_eco_mode();
-   test_overrides_and_guards();
-   puts("PASS: test_clock_gov");
+   test_dfr_and_idle_spin();
+   test_probe_scale_down_commit();
+   test_probe_rollback_and_backoff();
+   test_me_uncertainty_and_eco_pair();
+   test_scale_up_and_overrides();
+   test_eco_policy_helpers();
+   printf("PASS: test_clock_gov (probe governor, backoff, Eco pair, ME gap, DFR 299 MHz, ME idle spin, eco_policy)\n");
    return 0;
 }

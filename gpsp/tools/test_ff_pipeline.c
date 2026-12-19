@@ -9,6 +9,8 @@
 #include "../psp/config_psp.h"
 #include "../psp/ff_gate.h"
 #include "../psp/mer_commit.h"
+#include "../psp/eco_policy.h"
+static eco_state_t g_eco;
 
 #define MER_INPUT_US 50000u
 #define MER_RETIRE_US 9000u

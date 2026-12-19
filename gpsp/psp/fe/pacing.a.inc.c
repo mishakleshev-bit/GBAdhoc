@@ -309,7 +309,7 @@ static void perf_mark_discont(void)
    g_perf_max_frame_us = 0;
 }
 
-__attribute__((section(".text.fe_cold2"), noinline))
+__attribute__((section(".text.sorted.fe_perf"), noinline, optimize("Os")))
 static void perf_session_reset(void)
 {
    memset(&g_perf_totals, 0, sizeof(g_perf_totals));
@@ -407,7 +407,7 @@ static void perf_me_idle(void)
 }
 
 /* Cold: store session metadata in RAM for perf_log_v2.csv (zero file I/O). */
-__attribute__((section(".text.fe_cold2"), noinline))
+__attribute__((section(".text.sorted.fe_perf"), noinline, optimize("Os")))
 static void perf_log_session(const char *rom_path)
 {
    char stamp[40];
@@ -440,7 +440,8 @@ static int mer_retire_early_active(void)
 static __attribute__((noinline)) int mer_lowlat_active(void)
 {
    return g_ll_cfg && g_me_rend && !g_ff_mult && !g_ff_uncapped &&
-          !g_ff_gate && !mer_rewind_busy() && !link_session_any();
+          !g_ff_gate && !g_eco.active && !mer_rewind_busy() &&
+          !link_session_any();
 }
 
 /* Microseconds to the next vblank start, extrapolated from the last one the

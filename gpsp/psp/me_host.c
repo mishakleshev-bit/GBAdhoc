@@ -421,6 +421,18 @@ unsigned int me_host_render_error(void)
    return g_mb ? g_mb->render_error : ME_ERR_NONE;
 }
 
+void me_host_set_idle_spin(unsigned int spin)
+{
+   if (!g_mb)
+      return;
+   if (spin < 384u)
+      spin = 384u;
+   else if (spin > 1184u)
+      spin = 1184u;
+   g_mb->idle_spin = spin;
+   __asm__ volatile("sync" ::: "memory");
+}
+
 int me_host_sync(unsigned timeout_us)
 {
    unsigned t0;

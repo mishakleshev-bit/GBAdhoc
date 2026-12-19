@@ -90,7 +90,11 @@ static int psp_state_load_io(const char *path, const char *why)
    ctl_turbo_stop(&g_turbo);
    rc = fe_host_state_load(path);
    if (rc == 0)
+   {
       perf_mark_discont();
+      eco_reset(&g_eco);
+      g_eco.fresh_required = 1;
+   }
    core_health_evt("load"); /* @lab */ LAB_HOOK(lab_event(LAB_EVT_STATE_LOAD, (unsigned)rc, why);)
    return rc;
 }
@@ -125,6 +129,8 @@ static int psp_game_reset(void)
    if (rc == 0)
    {
       perf_mark_discont();
+      eco_reset(&g_eco);
+      g_eco.fresh_required = 1;
       if (g_pcfg.console != FE_CONSOLE_GBA)
          g_last_pix = NULL;    /* the GB machine (and its frame buffer) is new */
    }

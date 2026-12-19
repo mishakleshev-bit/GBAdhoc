@@ -74,53 +74,86 @@ void perf_take_snapshot(perf_snapshot_t *out, unsigned now)
    out->totals.draw_done = g_perf_drawn;
 }
 
+static struct
+{
+   unsigned prev_au;
+   unsigned prev_miss;
+   unsigned ring_min;
+   int      audio_primed;
+} g_gov_aux;
+
+__attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
+static int clock_gov_step_cold(const clock_gov_input_t *in)
+{
+   return clock_gov_decide(&g_gov, in);
+}
+
 static __attribute__((noinline, section(".text.sorted.fe_perf")))
 void clock_gov_window_tick(int ff_active, int link_active)
 {
    unsigned now = (unsigned)sceKernelGetSystemTimeLow();
    perf_snapshot_t snap;
-   unsigned el = 0, frames = 0, drawn = 0, busy_us = 0;
-   int eco = 0;
+   clock_gov_input_t in;
+   unsigned el, cur_au, cur_miss;
 
    if (!now)
       return;
+   memset(&in, 0, sizeof(in));
+   in.now_us = now;
+   in.ff_active = ff_active;
+   in.link_active = link_active;
    if (ff_active || link_active)
    {
       clock_gov_win_reset();
-      goto decide;
+      g_gov_aux.ring_min = ~0u;
+      psp_clock_auto_apply(clock_gov_step_cold(&in));
+      return;
    }
    perf_take_snapshot(&snap, now);
+   cur_au = g_audio_underruns;
+   cur_miss = pacing_tel.ll_miss_me + pacing_tel.ll_miss_ge +
+              pacing_tel.dfr_late + merend_tel.drops;
    if (!g_gov_snap.valid)
    {
       g_gov_snap = snap;
+      g_gov_aux.prev_au = cur_au;
+      g_gov_aux.prev_miss = cur_miss;
+      g_gov_aux.ring_min = ~0u;
       return;
    }
    el = now - g_gov_snap.now_us;
-   if (el < 250000u)
+   if (el < GOV_WINDOW_US)
       return;
    /* Guard against menu/pause stalls or empty windows. */
    if (el > 1500000u || snap.totals.emu_done <= g_gov_snap.totals.emu_done)
    {
       g_gov_snap = snap;
+      g_gov_aux.prev_au = cur_au;
+      g_gov_aux.prev_miss = cur_miss;
+      g_gov_aux.ring_min = ~0u;
       return;
    }
-   frames = snap.totals.emu_done  - g_gov_snap.totals.emu_done;
-   drawn  = snap.totals.draw_done - g_gov_snap.totals.draw_done;
-   {
-      unsigned main_us = ((unsigned)(snap.totals.core_exclusive_us - g_gov_snap.totals.core_exclusive_us) +
-                          (unsigned)(snap.totals.gu_host_us        - g_gov_snap.totals.gu_host_us)) / frames;
-      unsigned me_us   = (((unsigned)(snap.totals.me_lower_us - g_gov_snap.totals.me_lower_us) +
-                           (unsigned)(snap.totals.me_upper_us - g_gov_snap.totals.me_upper_us)) >> 1) / frames;
-      busy_us = main_us > me_us ? main_us : me_us;
-   }
-   eco = (psp_clock_mode() == PCFG_CLOCK_ECO);
+   in.elapsed_us      = el;
+   in.frames          = snap.totals.emu_done  - g_gov_snap.totals.emu_done;
+   in.drawn           = snap.totals.draw_done - g_gov_snap.totals.draw_done;
+   in.main_us         = ((unsigned)(snap.totals.core_exclusive_us - g_gov_snap.totals.core_exclusive_us) +
+                         (unsigned)(snap.totals.gu_host_us        - g_gov_snap.totals.gu_host_us)) / in.frames;
+   in.me_lo_us        = (unsigned)(snap.totals.me_lower_us - g_gov_snap.totals.me_lower_us) / in.frames;
+   in.me_hi_us        = (unsigned)(snap.totals.me_upper_us - g_gov_snap.totals.me_upper_us) / in.frames;
+   in.deadline_misses = cur_miss - g_gov_aux.prev_miss;
+   in.audio_underruns = g_gov_aux.audio_primed ? (cur_au - g_gov_aux.prev_au) : 0u;
+   in.audio_safe      = !g_gov_aux.audio_primed ||
+                        (g_gov_aux.ring_min >= RING_HIGH_WATER / 2u);
+   in.eco_mode        = (psp_clock_mode() == PCFG_CLOCK_ECO);
+
    g_gov_snap = snap;
-decide:
-   psp_clock_auto_apply(clock_gov_decide(&g_gov, eco, busy_us, frames, drawn, el,
-                                         ff_active, link_active));
+   g_gov_aux.prev_au = cur_au;
+   g_gov_aux.prev_miss = cur_miss;
+   g_gov_aux.ring_min = ~0u;
+   psp_clock_auto_apply(clock_gov_step_cold(&in));
 }
 
-static __attribute__((noinline, section(".text.sorted.fe_perf")))
+static __attribute__((noinline, section(".text.sorted.fe_perf"), optimize("Os")))
 void perf_window_tick(void)
 {
    unsigned now = (unsigned)sceKernelGetSystemTimeLow();
@@ -197,7 +230,7 @@ void perf_window_tick(void)
    g_perf_csv_snap = snap;
 }
 
-static __attribute__((noinline, section(".text.sorted.fe_perf")))
+static __attribute__((noinline, section(".text.sorted.fe_perf"), optimize("Os")))
 void perf_osd_update(unsigned now)
 {
    perf_snapshot_t snap;
@@ -320,7 +353,10 @@ void frame_loop(loop_t *L, const session_ctx *S)
    long player_shot_n = L->player_shot_n, ui_ctl_demo = L->ui_ctl_demo;
    long ui_demo = L->ui_demo, wake_shot = L->wake_shot;
 
-   g_eco_skip = 0;
+   eco_reset(&g_eco);
+   g_eco.fresh_required = 1;
+   g_gov_aux.ring_min = ~0u;
+   g_gov_aux.audio_primed = 0;
    while (g_running)
    {
       unsigned frames;
@@ -343,7 +379,8 @@ void frame_loop(loop_t *L, const session_ctx *S)
       g_frame_start_us = frame_t0 ? frame_t0 : net_now_us();
       if (ui_active())
       {
-         g_eco_skip = 0;
+         eco_reset(&g_eco);
+         g_eco.fresh_required = 1;
          perf_mark_discont();
       }
       if (g_perf_rig && rig_expired(g_frame_start_us))
@@ -1255,6 +1292,8 @@ void frame_loop(loop_t *L, const session_ctx *S)
                 * came up while FF was held (ADR-0019), else off.  The
                 * policy defaults to leaving it disabled. */
                skip_policy_reapply();
+               eco_reset(&g_eco);
+               g_eco.fresh_required = 1;
                osd_chip_ff(NULL);
                fe_evt("ff_user off");
             }
@@ -1307,16 +1346,24 @@ void frame_loop(loop_t *L, const session_ctx *S)
                   TEL(g_ffw_gated++);
             }
             int skip_ovr = -1;
+            g_eco.active = (psp_clock_mode() == PCFG_CLOCK_ECO &&
+                            g_pcfg.console == FE_CONSOLE_GBA &&
+                            !ff_engaged && !g_ff_gate && !g_ff_mult &&
+                            !g_ff_uncapped && !session &&
+                            !link_session_any() && !mer_rewind_busy());
             if (period)
-               skip_ovr = !draw;
-            else if (!ff_engaged && !g_ff_uncapped &&
-                     psp_clock_mode() == PCFG_CLOCK_ECO)
             {
-               skip_ovr = g_eco_skip;
-               g_eco_skip ^= 1;
+               skip_ovr = !draw;
+               g_eco.active = 0;
+               g_eco.skip_this = 0;
+            }
+            else if (g_eco.active)
+            {
+               g_eco.skip_this = g_eco.phase;
+               skip_ovr = g_eco.skip_this;
             }
             else
-               g_eco_skip = 0;
+               eco_reset(&g_eco);
             fe_host_skip_override(skip_ovr);
          }
       }
@@ -1503,9 +1550,12 @@ void frame_loop(loop_t *L, const session_ctx *S)
             uint64_t gu0 = g_perf_totals.gu_host_us;
             uint64_t wait0 = g_perf_totals.me_wait_us;
             unsigned pf_t0 = (unsigned)sceKernelGetSystemTimeLow();
+            unsigned fc_adv;
             fe_host_run_frame();
+            fc_adv = fe_host_frame_count() - fc0;
             perf_core_finish((unsigned)sceKernelGetSystemTimeLow() - pf_t0,
-                             gu0, wait0, fe_host_frame_count() - fc0);
+                             gu0, wait0, fc_adv);
+            eco_advance_after_frame(&g_eco, fc_adv);
          }
          DRPROF_PHASE(15);           /* DRPH_OUTSIDE */
 #ifdef GPSP_PERF_RIG
@@ -1950,8 +2000,15 @@ void frame_loop(loop_t *L, const session_ctx *S)
          rig_note(fe_host_frame_count(), (unsigned)(net_now_us()-g_frame_start_us), rig_work_us);
       ff_win_note(); /* @lab */ LAB_FFP(lab_ffpace_loop(g_ff_user, g_ff_gate, g_ff_mult, g_ff_uncapped, g_me_rend);)
       if (psp_clock_is_adaptive(psp_clock_mode()))
+      {
+         unsigned rl = ring_w - ring_r;
+         if (rl >= RING_HIGH_WATER)
+            g_gov_aux.audio_primed = 1;
+         if (rl < g_gov_aux.ring_min)
+            g_gov_aux.ring_min = rl;
          clock_gov_window_tick(g_ff_user || g_ff_uncapped,
                                session || link_session_any());
+      }
       perf_window_tick();
       FE_LP_SET(FELP_LOOP);
    }

@@ -1,9 +1,9 @@
-/* clock_gov.h — pure-C adaptive PSP clock governor (host-testable).
+/* clock_gov.h — pure-C predictive probe PSP clock governor (Stage 5.3).
  *
- * Shared by Performance (PCFG_CLOCK_AUTO, 60 FPS) and Eco (PCFG_CLOCK_ECO,
- * steady 30 FPS 1-of-2 draw gate).  Both modes scale across the full safe
- * discrete PSP ladder (CPU/ME/bus = mhz/mhz/mhz/2, satisfying pll in [19..333],
- * cpu <= pll, bus*2 <= pll). */
+ * Shared by Performance (PCFG_CLOCK_AUTO, 60 FPS / 16,683 us LCD budget) and
+ * Eco (PCFG_CLOCK_ECO, steady 1-of-2 30 FPS / 33,366 us pair budget).
+ * Scales across the full safe discrete PSP ladder (CPU/ME/bus = mhz/mhz/mhz/2,
+ * pll in [19..333], cpu <= pll, bus*2 <= pll). */
 #ifndef CLOCK_GOV_H
 #define CLOCK_GOV_H
 
@@ -11,12 +11,23 @@
 extern "C" {
 #endif
 
-#define CLOCK_GOV_STEPS    8
-#define CLOCK_GOV_INIT_IDX 4    /* 222 MHz */
-#define CLOCK_GOV_MAX_IDX  7    /* 333 MHz */
-#define CLOCK_GOV_HIGH_US  14200u   /* >85% of 16,667 us frame budget */
-#define CLOCK_GOV_PRED_US  13000u   /* <78% of 16,667 us at lower clock */
-#define CLOCK_GOV_COOL_N   12       /* ~3.0 s continuous headroom at 250 ms/win */
+#define CLOCK_GOV_STEPS      8
+#define CLOCK_GOV_INIT_IDX   4         /* 222 MHz */
+#define CLOCK_GOV_MAX_IDX    7         /* 333 MHz */
+
+#define GOV_VB_US            16683u    /* Performance LCD deadline */
+#define GOV_PAIR_US          33366u    /* Eco 1-of-2 pair deadline */
+#define GOV_WINDOW_US        250000u   /* 250 ms governor window */
+#define GOV_DOWN_PCT         84u       /* 14,014 us / 28,027 us */
+#define GOV_HIGH_PCT         94u       /* overload threshold */
+#define GOV_TARGET_PCT       88u       /* proportional scale-up target */
+#define GOV_DOWN_WINDOWS     3u        /* 3 * 250 ms = 750 ms */
+#define GOV_PROBE_US         1000000u  /* 1000 ms probe window */
+#define GOV_ME_GAP_MAX_US    750u      /* ME uncertainty gap threshold */
+
+#define ME_IDLE_SPIN_MIN     384u
+#define ME_IDLE_SPIN_MAX     1184u
+#define ME_IDLE_SPIN_DEF     512u
 
 static const int clock_gov_steps[CLOCK_GOV_STEPS] = {
    75, 100, 133, 166, 222, 266, 300, 333
@@ -24,34 +35,111 @@ static const int clock_gov_steps[CLOCK_GOV_STEPS] = {
 
 typedef struct clock_gov_t
 {
-   int idx;            /* index into clock_gov_steps [0..7], init 4 = 222 MHz */
-   int cool_windows;   /* consecutive windows eligible to step down */
-   int held;           /* 1 if CFW refused a clock change */
+   int      idx;
+   int      safe_idx;
+   int      held;
+   unsigned refuse_count;
+   unsigned good_windows;
+   unsigned overload_windows;
+   unsigned probe_until_us;
+   unsigned retry_after_us;
+   unsigned failed_probes;
+   unsigned light_windows;
 } clock_gov_t;
+
+typedef struct clock_gov_input_t
+{
+   unsigned now_us;
+   unsigned elapsed_us;
+   unsigned frames;
+   unsigned drawn;
+   unsigned main_us;         /* avg per-frame core_exclusive + gu_host */
+   unsigned me_lo_us;        /* avg per-frame me_lower_us */
+   unsigned me_hi_us;        /* avg per-frame me_upper_us */
+   unsigned deadline_misses; /* real missed deadlines in window */
+   unsigned audio_underruns; /* new audio underruns in window */
+   int      audio_safe;      /* 1 = ring healthy or startup grace */
+   int      eco_mode;
+   int      ff_active;
+   int      link_active;
+} clock_gov_input_t;
+
+static inline int psp_clock_near(int a, int b)
+{
+   int d = a - b;
+   return d >= -3 && d <= 3;
+}
+
+static inline int psp_clock_is_low_for_dfr(int actual)
+{
+   return actual > 0 && actual < 300 && !psp_clock_near(actual, 300);
+}
+
+static inline unsigned me_idle_spin_for_mhz(unsigned mhz)
+{
+   unsigned n;
+   if (!mhz)
+      return ME_IDLE_SPIN_DEF;
+   n = (mhz * 100u) / 14u;
+   if (n > ME_IDLE_SPIN_MAX)
+      n = ME_IDLE_SPIN_MAX;
+   if (n < ME_IDLE_SPIN_MIN)
+      n = ME_IDLE_SPIN_MIN;
+   return n;
+}
+
+static inline int clock_gov_idx_for_mhz(int mhz)
+{
+   int i;
+   for (i = 0; i < CLOCK_GOV_STEPS; i++)
+      if (psp_clock_near(mhz, clock_gov_steps[i]))
+         return i;
+   return -1;
+}
+
+static inline int gov_time_reached(unsigned now, unsigned target)
+{
+   return (int)(now - target) >= 0;
+}
+
+static inline unsigned gov_predict_us(unsigned us, unsigned cur, unsigned next)
+{
+   if (!next)
+      return us;
+   if (us > 10000000u)
+      return (unsigned)(((unsigned long long)us * cur + next - 1u) / next);
+   return (us * cur + next - 1u) / next;
+}
 
 static inline void clock_gov_reset(clock_gov_t *g)
 {
    g->idx = CLOCK_GOV_INIT_IDX;
-   g->cool_windows = 0;
+   g->safe_idx = CLOCK_GOV_INIT_IDX;
    g->held = 0;
+   g->refuse_count = 0;
+   g->good_windows = 0;
+   g->overload_windows = 0;
+   g->probe_until_us = 0;
+   g->retry_after_us = 0;
+   g->failed_probes = 0;
+   g->light_windows = 0;
 }
 
 static inline int clock_gov_decide(clock_gov_t *g,
-                                   int eco_mode,
-                                   unsigned busy_us,
-                                   unsigned frames,
-                                   unsigned drawn,
-                                   unsigned elapsed_us,
-                                   int ff_active,
-                                   int link_active)
+                                   const clock_gov_input_t *in)
 {
-   int missed, target;
-   unsigned miss_gap = 0u;
+   unsigned budget, obs_main, me_gap, obs_me, obs_crit;
+   unsigned down_limit, high_limit, target_limit;
+   int in_probe, me_reliable, real_miss, high_load;
 
-   if (ff_active || link_active)
+   if (in->ff_active || in->link_active)
    {
       g->idx = CLOCK_GOV_MAX_IDX;
-      g->cool_windows = 0;
+      g->safe_idx = CLOCK_GOV_MAX_IDX;
+      g->good_windows = 0;
+      g->overload_windows = 0;
+      g->probe_until_us = 0;
+      g->light_windows = 0;
       return clock_gov_steps[CLOCK_GOV_MAX_IDX];
    }
 
@@ -59,70 +147,133 @@ static inline int clock_gov_decide(clock_gov_t *g,
       g->idx = 0;
    else if (g->idx > CLOCK_GOV_MAX_IDX)
       g->idx = CLOCK_GOV_MAX_IDX;
+   if (g->safe_idx < g->idx)
+      g->safe_idx = g->idx;
+   else if (g->safe_idx > CLOCK_GOV_MAX_IDX)
+      g->safe_idx = CLOCK_GOV_MAX_IDX;
 
-   if (!frames || !elapsed_us)
+   if (!in->frames || !in->elapsed_us)
       return clock_gov_steps[g->idx];
 
-   if (eco_mode)
-   {
-      unsigned exp_drawn = frames / 2u;
-      int drawn_short = (drawn + 1u < exp_drawn);
-      int pace_slow = ((unsigned long long)frames * 1000000ULL /
-                       (unsigned long long)elapsed_us) < 57ULL;
-      missed = drawn_short || pace_slow;
-      if (drawn_short)
-         miss_gap = exp_drawn - drawn;
-   }
+   budget       = in->eco_mode ? GOV_PAIR_US : GOV_VB_US;
+   obs_main     = in->eco_mode ? (in->main_us * 2u) : in->main_us;
+   me_gap       = in->me_hi_us > in->me_lo_us ? (in->me_hi_us - in->me_lo_us) : 0u;
+   me_reliable  = (me_gap <= GOV_ME_GAP_MAX_US);
+   obs_me       = me_reliable ? in->me_hi_us : in->me_lo_us;
+   obs_crit     = obs_main > obs_me ? obs_main : obs_me;
+   down_limit   = (budget * GOV_DOWN_PCT) / 100u;
+   high_limit   = (budget * GOV_HIGH_PCT) / 100u;
+   target_limit = (budget * GOV_TARGET_PCT) / 100u;
+
+   in_probe = (g->probe_until_us != 0u);
+   real_miss = (in->deadline_misses > 0u) || (in->audio_underruns > 0u);
+   high_load = (obs_main > high_limit) || (me_reliable && in->me_hi_us > high_limit);
+
+   if (high_load)
+      g->overload_windows++;
    else
+      g->overload_windows = 0;
+
+   if (in_probe && gov_time_reached(in->now_us, g->probe_until_us) &&
+       !real_miss && !high_load)
    {
-      missed = (drawn < frames);
-      if (missed)
-         miss_gap = frames - drawn;
+      g->safe_idx = g->idx;
+      g->failed_probes = 0;
+      g->probe_until_us = 0;
+      in_probe = 0;
    }
 
-   if (missed || busy_us > CLOCK_GOV_HIGH_US)
+   if (real_miss || g->overload_windows >= 2u)
    {
-      unsigned eff_us = busy_us > 16500u ? busy_us : 16500u;
-      unsigned need_mhz = (unsigned)((unsigned long long)clock_gov_steps[g->idx] *
-                                     (unsigned long long)eff_us / 13000ULL);
-      g->cool_windows = 0;
-      target = g->idx + (miss_gap >= 2u ? 2 : 1);
-      while (target < CLOCK_GOV_MAX_IDX &&
-             (unsigned)clock_gov_steps[target] < need_mhz)
-         target++;
-      if (target > CLOCK_GOV_MAX_IDX)
-         target = CLOCK_GOV_MAX_IDX;
-      g->idx = target;
-   }
-   else if (g->idx > 0)
-   {
-      int cur_mhz = clock_gov_steps[g->idx];
-      int next_mhz = clock_gov_steps[g->idx - 1];
-      unsigned pred_us = (unsigned)((unsigned long long)busy_us *
-                                    (unsigned long long)(unsigned)cur_mhz /
-                                    (unsigned long long)(unsigned)next_mhz);
-      if (pred_us < CLOCK_GOV_PRED_US)
+      g->good_windows = 0;
+      g->light_windows = 0;
+      g->overload_windows = 0;
+      if (in_probe)
       {
-         if (++g->cool_windows >= CLOCK_GOV_COOL_N)
+         unsigned shift;
+         g->probe_until_us = 0;
+         g->failed_probes++;
+         shift = g->failed_probes > 4u ? 3u : (g->failed_probes - 1u);
+         g->retry_after_us = in->now_us + (GOV_PROBE_US << shift);
+         if (!g->retry_after_us)
+            g->retry_after_us = 1u;
+         if (in->audio_underruns > 0u || in->deadline_misses >= 2u)
+            g->idx = CLOCK_GOV_MAX_IDX;
+         else if (g->safe_idx > g->idx)
+            g->idx = g->safe_idx;
+         else if (g->idx < CLOCK_GOV_MAX_IDX)
+            g->idx++;
+      }
+      else if (in->audio_underruns > 0u || in->deadline_misses >= 2u)
+      {
+         g->idx = CLOCK_GOV_MAX_IDX;
+         g->safe_idx = CLOCK_GOV_MAX_IDX;
+      }
+      else
+      {
+         unsigned cur_mhz = (unsigned)clock_gov_steps[g->idx];
+         unsigned req = gov_predict_us(obs_crit, cur_mhz, target_limit);
+         int next = g->idx + 1;
+         while (next < CLOCK_GOV_MAX_IDX &&
+                (unsigned)clock_gov_steps[next] < req)
+            next++;
+         g->idx = next > CLOCK_GOV_MAX_IDX ? CLOCK_GOV_MAX_IDX : next;
+         g->safe_idx = g->idx;
+      }
+      return clock_gov_steps[g->idx];
+   }
+
+   if (!in_probe && g->idx > 0)
+   {
+      unsigned cur_mhz  = (unsigned)clock_gov_steps[g->idx];
+      unsigned cand_mhz = (unsigned)clock_gov_steps[g->idx - 1];
+      unsigned pred_main = gov_predict_us(obs_main, cur_mhz, cand_mhz);
+      unsigned pred_me   = gov_predict_us(obs_me,   cur_mhz, cand_mhz);
+      unsigned light_lim = (budget * 60u) / 100u;
+      int me_ok = !me_reliable || (pred_me <= down_limit);
+      int main_ok = (pred_main <= down_limit);
+      int very_light = (pred_main <= light_lim) &&
+                       (!me_reliable || pred_me <= light_lim);
+      int cooldown_ok;
+
+      if (very_light)
+      {
+         if (++g->light_windows >= 12u)
          {
-            g->idx--;
-            g->cool_windows = 0;
+            g->retry_after_us = 0;
+            g->light_windows = 0;
          }
       }
       else
       {
-         g->cool_windows = 0;
+         g->light_windows = 0;
+      }
+      cooldown_ok = (g->retry_after_us == 0u) ||
+                    gov_time_reached(in->now_us, g->retry_after_us);
+      if (cooldown_ok && g->retry_after_us != 0u)
+         g->retry_after_us = 0;
+
+      if (main_ok && me_ok && in->audio_safe && cooldown_ok)
+      {
+         if (++g->good_windows >= GOV_DOWN_WINDOWS)
+         {
+            g->safe_idx = g->idx;
+            g->idx--;
+            g->good_windows = 0;
+            g->probe_until_us = in->now_us + GOV_PROBE_US;
+            if (!g->probe_until_us)
+               g->probe_until_us = 1u;
+         }
+      }
+      else
+      {
+         g->good_windows = 0;
       }
    }
    else
    {
-      g->cool_windows = 0;
+      g->good_windows = 0;
    }
-
-   if (g->idx < 0)
-      g->idx = 0;
-   else if (g->idx > CLOCK_GOV_MAX_IDX)
-      g->idx = CLOCK_GOV_MAX_IDX;
 
    return clock_gov_steps[g->idx];
 }

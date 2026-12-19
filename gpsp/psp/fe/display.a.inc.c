@@ -186,14 +186,9 @@ static int psp_rewind_land(const char *why, unsigned budget_us);
 static int g_clk_sys_cpu, g_clk_sys_bus;   /* the clock the EBOOT found */
 static int g_clk_set;                      /* 1 = ours is in force        */
 static int g_clk_harness = -1;             /* harness cpu_clock; -1 none  */
-static clock_gov_t g_gov = { CLOCK_GOV_INIT_IDX, 0, 0 };
-static int g_eco_skip;                     /* Eco 30 FPS 1-of-2 parity bit */
-
-static inline int psp_clock_near(int a, int b)
-{
-   int d = a - b;
-   return d >= -3 && d <= 3;
-}
+static clock_gov_t g_gov = { CLOCK_GOV_INIT_IDX, CLOCK_GOV_INIT_IDX, 0, 0, 0, 0, 0, 0, 0, 0 };
+static eco_state_t g_eco;                  /* Eco 1-of-2 pacing state */
+static void psp_dfr_refresh_clock(void);   /* defined in pacing.d.inc.c */
 
 static inline int psp_clock_is_adaptive(int mode)
 {
@@ -264,6 +259,7 @@ void psp_display_apply(const char *why)
    FE_EVT_ONLY(why); FE_EVT_ONLY(scale);
 }
 
+__attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
 void psp_clock_apply(const char *why)
 {
    int mode = psp_clock_mode();
@@ -272,20 +268,36 @@ void psp_clock_apply(const char *why)
    int rc = 0, call = 0;
    int want_mhz = psp_clock_is_adaptive(mode) ? clock_gov_steps[CLOCK_GOV_INIT_IDX] : mode;
 
-   g_eco_skip = 0;
+   eco_reset(&g_eco);
+   g_eco.fresh_required = 1;
    if (mode != PCFG_CLOCK_SYSTEM)
    {
       if (psp_clock_is_adaptive(mode))
       {
+         int actual;
          clock_gov_reset(&g_gov);
-         rc = scePowerSetClockFrequency(222, 222, 111);
-         g_gov.held = !psp_clock_near(scePowerGetCpuClockFrequency(), 222);
+         if (cpu0 > 222)
+            rc = scePowerSetClockFrequency(222, 222, 111);
+         else
+         {
+            me_host_set_idle_spin(me_idle_spin_for_mhz(222u));
+            rc = scePowerSetClockFrequency(222, 222, 111);
+         }
+         actual = scePowerGetCpuClockFrequency();
+         me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)(actual > 0 ? actual : 222)));
+         g_gov.held = (rc < 0) || !psp_clock_near(actual, 222);
       }
       else
       {
+         int actual;
          g_gov.held = 0;
+         if (mode < cpu0)
+            me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)mode));
          /* pll = cpu = bus * 2, as 333/333/166 always was. */
          rc = scePowerSetClockFrequency(mode, mode, mode / 2);
+         actual = scePowerGetCpuClockFrequency();
+         if (mode >= cpu0)
+            me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)(actual > 0 ? actual : mode)));
       }
       call = 1;
       g_clk_set = 1;
@@ -300,14 +312,20 @@ void psp_clock_apply(const char *why)
       if (pll > 333)
          pll = 333;
       g_gov.held = 0;
+      if (g_clk_sys_cpu < cpu0)
+         me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)g_clk_sys_cpu));
       rc = scePowerSetClockFrequency(pll, g_clk_sys_cpu, g_clk_sys_bus);
+      if (g_clk_sys_cpu >= cpu0)
+         me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)g_clk_sys_cpu));
       call = 1;
       g_clk_set = 0;
    }
    else
    {
       g_gov.held = 0;
+      me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)(cpu0 > 0 ? cpu0 : 0)));
    }
+   psp_dfr_refresh_clock();
    /* held=1: the call was made and the clock did not move (a CFW's). */
    fe_evt("clock why=%s mode=%s src=%s was=%d/%d now=%d/%d entry=%d/%d "
           "call=%d rc=%d held=%d", why, pcfg_clock_name(mode),
@@ -320,17 +338,40 @@ void psp_clock_apply(const char *why)
    FE_EVT_ONLY(call); FE_EVT_ONLY(want_mhz);
 }
 
-static __attribute__((noinline, section(".text.sorted.fe_perf")))
-void psp_clock_auto_apply(int target_mhz)
+__attribute__((section(".text.sorted.fe_perf"), noinline, optimize("Os")))
+static void psp_clock_auto_apply(int target_mhz)
 {
-   int cur;
+   int cur, actual, bus, rc, act_idx;
    if (g_gov.held)
       return;
    cur = scePowerGetCpuClockFrequency();
    if (psp_clock_near(cur, target_mhz))
+   {
+      g_gov.refuse_count = 0;
       return;
-   (void)scePowerSetClockFrequency(target_mhz, target_mhz, target_mhz / 2);
-   if (!psp_clock_near(scePowerGetCpuClockFrequency(), target_mhz))
+   }
+   if (target_mhz < cur)
+      me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)target_mhz));
+   rc = scePowerSetClockFrequency(target_mhz, target_mhz, target_mhz / 2);
+   actual = scePowerGetCpuClockFrequency();
+   bus = scePowerGetBusClockFrequency();
+   (void)bus;
+   if (rc >= 0 && psp_clock_near(actual, target_mhz))
+   {
+      g_gov.refuse_count = 0;
+      if (target_mhz >= cur)
+         me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)actual));
+      psp_dfr_refresh_clock();
+      return;
+   }
+   /* Clock did not match requested step: sync idx to confirmed actual clock
+    * and latch held only after persistent CFW refusal. */
+   act_idx = clock_gov_idx_for_mhz(actual);
+   if (act_idx >= 0)
+      g_gov.idx = act_idx;
+   me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)(actual > 0 ? actual : cur)));
+   if (++g_gov.refuse_count >= 2u)
       g_gov.held = 1;
+   psp_dfr_refresh_clock();
 }
 

@@ -82,6 +82,7 @@ static const char *online_build_id(void)
 #include "mer_commit.h"
 #include "config_psp.h"
 #include "clock_gov.h"
+#include "eco_policy.h"
 #include "perf_store.h"
 #include "video_prof.h"   /* ADR-0034 renderer path profile (core-side) */
 #include "video.h"        /* me_capture_frame + capture-mode globals (the

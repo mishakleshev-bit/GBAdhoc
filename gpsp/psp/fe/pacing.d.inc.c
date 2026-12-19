@@ -29,10 +29,17 @@
  * own), re-read every 64 loops (~1 s) so a change in the menu applies. */
 static unsigned g_dfr_clk_n __attribute__((section(".sbss")));
 static int      g_dfr_slow __attribute__((section(".sbss")));
+static void psp_dfr_refresh_clock(void)
+{
+   int actual = scePowerGetCpuClockFrequency();
+   if (actual > 0)
+      g_dfr_slow = psp_clock_is_low_for_dfr(actual);
+}
+
 static int dfr_clock_low(void)
 {
    if ((g_dfr_clk_n++ & 63u) == 0u)
-      g_dfr_slow = scePowerGetCpuClockFrequency() < 300;
+      psp_dfr_refresh_clock();
    return g_dfr_slow;
 }
 
