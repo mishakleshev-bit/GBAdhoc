@@ -226,6 +226,10 @@ static void test_reg_refusals(void)
    CHECK(check(0, 0) == GE_WHY_MODE, "page change accepted");
    setup();
    ioregs[50][GE_REG_BG2CNT] |= 0x40;
+   CHECK(check(0, 0) == 0, "Mode 4 BG2 mosaic bit with size 0 refused");
+   ioregs[50][GE_REG_MOSAIC] = 0x0100;
+   CHECK(check(0, 0) == 0, "Mode 4 BG2 mosaic bit with OBJ-only mosaic refused");
+   ioregs[50][GE_REG_MOSAIC] = 0x0001;
    CHECK(check(0, 0) == GE_WHY_MOSAIC, "BG2 mosaic accepted");
    setup();
    ioregs[50][GE_REG_BLDCNT] = 0x41;
@@ -328,6 +332,8 @@ static void test_mode3(void)
    CHECK(check(0, 0) == GE_WHY_BG2, "Mode 3 BG2 off accepted");
    setup_mode(3, 0);
    ioregs[50][GE_REG_BG2CNT] |= 0x40;
+   CHECK(check(0, 0) == 0, "Mode 3 BG2 mosaic bit with size 0 refused");
+   ioregs[50][GE_REG_MOSAIC] = 0x0010;
    CHECK(check(0, 0) == GE_WHY_MOSAIC, "Mode 3 BG2 mosaic accepted");
    setup_mode(3, 0);
    ioregs[50][GE_REG_DISPCNT] |= 0x2000;
@@ -402,6 +408,8 @@ static void test_mode5(void)
    CHECK(check(0, 0) == GE_WHY_BG2, "Mode 5 BG2 off accepted");
    setup_mode(5, 0);
    ioregs[50][GE_REG_BG2CNT] |= 0x40;
+   CHECK(check(0, 0) == 0, "Mode 5 BG2 mosaic bit with size 0 refused");
+   ioregs[50][GE_REG_MOSAIC] = 0x0002;
    CHECK(check(0, 0) == GE_WHY_MOSAIC, "Mode 5 BG2 mosaic accepted");
 }
 
@@ -746,7 +754,13 @@ static void test_mode0_plan(void)
    ioregs[50][GE_REG_BG0CNT] = 0x0002;
    CHECK(check(0, 0) == GE_WHY_BG_CNT, "mid-frame BGxCNT accepted");
    mode0_setup(0x40, 0, 0);
+   CHECK(check(0, 0) == 0, "Mode 0 BG mosaic bit with size 0 refused");
+   ioregs[50][GE_REG_MOSAIC] = 0x0F00;
+   CHECK(check(0, 0) == 0, "Mode 0 BG mosaic bit with OBJ-only mosaic refused");
+   ioregs[50][GE_REG_MOSAIC] = 0x0001;
    CHECK(check(0, 0) == GE_WHY_MOSAIC, "BG mosaic accepted");
+   ioregs[50][GE_REG_MOSAIC] = 0x0010;
+   CHECK(check(0, 0) == GE_WHY_MOSAIC, "BG V-mosaic accepted");
    mode0_setup(0, 0, 0);
    ioregs[50][GE_REG_DISPCNT] |= 0x2000;
    CHECK(check(0, 0) == GE_WHY_WIN, "Mode 0 window accepted");
@@ -911,6 +925,43 @@ static void test_mode0_tile_copy(void)
                   CHECK(atlas[(tv + 8) * stride] == 0xEE,
                         "tile copy wrote past the tile");
             }
+   /* Verify aligned 32-bit word copy and unaligned fallback match per-pixel
+    * GBA tile layout identically for both 4bpp (2 pixels/byte) and 8bpp. */
+   {
+      static uint8_t aligned_atlas[64 * 1024] __attribute__((aligned(4)));
+      static uint8_t unaligned_atlas[64 * 1024 + 4] __attribute__((aligned(4)));
+      uint8_t *ua = unaligned_atlas + 1;
+      for (is8 = 0; is8 < 2; is8++)
+         for (cb = 0; cb < 4; cb++)
+            for (tile = 0; tile < 1024; tile += 73)
+               for (slot = 0; slot < 1024; slot += 113)
+               {
+                  unsigned stride = is8 ? 256u : 128u;
+                  unsigned tu = (slot & 31u) * 8u, tv = (slot >> 5) * 8u;
+                  unsigned r, px;
+                  memset(aligned_atlas, 0xCC, sizeof(aligned_atlas));
+                  memset(ua, 0xCC, 64 * 1024);
+                  ge_ppu_tile_copy(g_vram, cb * 0x4000, tile, is8, slot, aligned_atlas);
+                  ge_ppu_tile_copy(g_vram, cb * 0x4000, tile, is8, slot, ua);
+                  for (r = 0; r < 8; r++)
+                     for (px = 0; px < 8; px++)
+                     {
+                        uint32_t voff = (cb * 0x4000u + tile * (is8 ? 64u : 32u) +
+                                         r * (is8 ? 8u : 4u) +
+                                         (is8 ? px : (px >> 1))) & 0xFFFFu;
+                        unsigned ref_idx = is8 ? g_vram[voff]
+                                               : ((g_vram[voff] >> ((px & 1) * 4)) & 0xFu);
+                        unsigned a_off = (tv + r) * stride +
+                                         (is8 ? (tu + px) : ((tu + px) >> 1));
+                        unsigned got_fast = is8 ? aligned_atlas[a_off]
+                                                : ((aligned_atlas[a_off] >> ((px & 1) * 4)) & 0xFu);
+                        unsigned got_fb = is8 ? ua[a_off]
+                                              : ((ua[a_off] >> ((px & 1) * 4)) & 0xFu);
+                        CHECK(got_fast == ref_idx, "32-bit tile copy pixel mismatch");
+                        CHECK(got_fb == ref_idx, "unaligned tile copy pixel mismatch");
+                     }
+               }
+   }
 }
 
 static void test_mode0_order(void)

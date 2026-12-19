@@ -2184,5 +2184,54 @@ netpacket_iface. Аппаратный A/B нового размещения не
 | `EBOOT.PBP` | 3 432 449 | `57d6abac61fab34400cb61ef9f5ac92ad35b35a9c56c0ac31e49909e16ab7192` |
 | `gbadhoc_me.prx` | 144 802 | `9350665e6ee5229a55dff723531e095c3132ee83ce1d41f2a31860c97fd84949` |
 
+## Шаг 4.4a - фикс краша `ge_ppu_room()`, буфер 24K, ускорение Mode 0/1/2 и фикс ложного BG `MOSAIC`
+
+- **Краш-фикс `ge_ppu_room()` и устранение `syncs=2`**:
+  - В `ge_ppu_room(int words)` после перезапуска display list исправлено
+    `g_ge_words = 128;` на `g_ge_words = 128 + words;` (ранее резерв, вызвавший
+    перезапуск, не учитывался в новом списке и переполнял `gu_list`).
+  - `gu_list[2][8192]` расширен до `gu_list[2][24576]` (96 КБ на список, +128 КБ BSS);
+    порог `ge_ppu_room()` поднят с `7200` до `22500` слов.
+  - `ge_ppu_tile_batch()` разбивает вывод на чанки не более `400` тайлов
+    (`GE_PPU_TILE_CHUNK`, максимум `32 + 400 * 6 = 2432` слова на вызов).
+  - В `ge_ppu_obj_range()` после `ge_ppu_room()` повторно выставляется `sceGuScissor`,
+    так как `ge_ppu_target_begin()` сбрасывает scissor на полный экран.
+- **Ускорение Mode 0/1/2 (`ge_ppu.h`, `video_psp.c`)**:
+  - `GE_PPU_HOT` (`-O2`, `noinline`, секция `.text.fe_cold2.geppu`) применён к
+    `ge_ppu_tile_copy`, `ge_ppu_bg_band` (`ge_ppu.h`) и `ge_ppu_tile_emit`,
+    `ge_ppu_tile_batch`, `ge_ppu_atlas_build`, `ge_ppu_aff_map_build` (`video_psp.c`).
+  - В `ge_ppu_tile_copy` добавлен выровненный путь копирования строками по `uint32_t`
+    (1 слово на строку 4bpp, 2 слова на строку 8bpp) через `__builtin_memcpy` и
+    `GE_PPU_ROW_ALIGNED` с побайтовым fallback для невыровненных указателей.
+  - В `ge_ppu_aff_map_build` добавлен выровненный путь с копированием по 2 `uint32_t`
+    на 8-пиксельную строку и проверкой выравнивания один раз вне циклов.
+  - В `ge_ppu_bg_layer` добавлена маска `uint16_t bank_mask`, чтобы вызывать
+    `ge_ppu_tile_batch` только для реально используемых 4bpp-банков; пропуск
+    повторной сборки `ge_ppu_t4_palette`, если `g_ge_clut_cur == GE_CLUT_BG_T4`.
+  - В `ge_ppu_atlas_build` сброс `g_ge_slot4`/`g_ge_slot8` заменён на `memset`
+    только для нужной таблицы неаффинных активных BG.
+- **Фикс ложного BG `MOSAIC` (`ge_ppu.h`)**:
+  - В `ge_ppu_check()` флаг `GE_WHY_MOSAIC` для BG (в режимах 0/1/2 и 3/4/5) теперь
+    ставится только при установленном бите `BGxCNT & 0x40u` **и** ненулевом размере
+    BG-мозаики `(r[GE_REG_MOSAIC] & 0x00FFu) != 0`.
+
+Тесты: `test_ge_ppu` расширен проверками BG-мозаики с размером 0 (включая случай с
+ненулевым OBJ-mosaic) и ненулевым H/V-размером для Mode 0/3/4/5, а также попиксельной
+сверкой выровненного 32-битного и невыровненного путей `ge_ppu_tile_copy` (4bpp/8bpp).
+Docker `gcc:13`: `test_ge_ppu` ok (`-std=c99 -O2 -Wall -Wextra -Werror`),
+`run_ff_tests.py` PASS (12/12 мутантов), `ci_greps R6` green (`0` нарушений).
+
+Чистая release-сборка (закреплённый образ): `release:ok` (77 записей, 0 отличий),
+`abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++. Ни один пин не сдвинулся;
+`layout_lock.py write release` обновил 3 значения `at` (`me_replay_lines` `0x0940 -> 0x1d00`,
+`_ZL10pipe_latchv#1` `0x1400 -> 0x07c0`, `_end` `0x1b4c -> 0x198c`).
+Свободная куча PSP-1000: 10 761 628 B (образ 13 334 924 B, floor 4 194 304 B).
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `2a2453d5d2beb9918391c2fc4b791004599be331ce1a9ec3319a12a60f44e60f` |
+| `gbadhoc_me.prx` | 144 802 | `9350665e6ee5229a55dff723531e095c3132ee83ce1d41f2a31860c97fd84949` |
+
+
 
 

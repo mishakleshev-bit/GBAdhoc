@@ -559,7 +559,6 @@ GE_PPU_TILES(ge_ppu_tiles4_flip, 0, 1)
 GE_PPU_TILES(ge_ppu_tiles8, 1, 0)
 GE_PPU_TILES(ge_ppu_tiles8_flip, 1, 1)
 #undef GE_PPU_TILES
-#undef GE_PPU_ROW_ALIGNED
 
 /* Decode the visible regular rectangle or the full affine base into T8. */
 static GE_PPU_HOT int ge_ppu_decode_objs(ge_ppu_plan *p, const uint8_t *vram,
@@ -706,31 +705,69 @@ typedef struct ge_ppu_tile
  * 32 bytes at 4 bpp (128-byte rows), 64 at 8 (256-byte rows).  The BG area
  * is 64 KiB and the PPU's fetch wraps inside it, so the copy does too (the
  * same wrap the map walk assumes). */
-static inline void ge_ppu_tile_copy(const uint8_t *vram, uint32_t char_base,
-                                   unsigned tile, int is8bpp, unsigned slot,
-                                   uint8_t *atlas)
+static GE_PPU_HOT void ge_ppu_tile_copy(const uint8_t *vram, uint32_t char_base,
+                                        unsigned tile, int is8bpp, unsigned slot,
+                                        uint8_t *atlas)
 {
-   uint32_t off = char_base + (uint32_t)tile * (is8bpp ? 64u : 32u);
-   unsigned row_bytes = is8bpp ? 8u : 4u;
+   uint32_t tile_bytes = is8bpp ? 64u : 32u;
+   uint32_t off = (char_base + (uint32_t)tile * tile_bytes) & 0xFFFFu;
    unsigned stride = is8bpp ? 256u : 128u;
-   unsigned tu = (slot & 31u) * 8u, tv = (slot >> 5) * 8u;
-   int r, i;
-   for (r = 0; r < 8; r++)
+   unsigned col_off = (slot & 31u) * (is8bpp ? 8u : 4u);
+   unsigned tv = (slot >> 5) * 8u;
+   uint8_t *d = atlas + tv * stride + col_off;
+   const uint8_t *s = vram + off;
+   int r;
+
+   /* Fast word-copy path: aligned 4bpp/8bpp rows never wrap inside 64 KiB. */
+   if (!((off & (tile_bytes - 1u)) || (((uintptr_t)s | (uintptr_t)d) & 3u)))
    {
-      uint8_t *d = atlas + (tv + (unsigned)r) * stride + tu / (is8bpp ? 1u : 2u);
-      for (i = 0; i < (int)row_bytes; i++)
-         d[i] = vram[(off + (uint32_t)r * row_bytes + (uint32_t)i) & 0xFFFFu];
+      if (is8bpp)
+      {
+         for (r = 0; r < 8; r++, d += 256, s += 8)
+         {
+            const uint8_t *sr = (const uint8_t *)GE_PPU_ROW_ALIGNED(s);
+            uint8_t *dr = (uint8_t *)GE_PPU_ROW_ALIGNED(d);
+            uint32_t w0, w1;
+            __builtin_memcpy(&w0, sr, 4);
+            __builtin_memcpy(&w1, sr + 4, 4);
+            __builtin_memcpy(dr, &w0, 4);
+            __builtin_memcpy(dr + 4, &w1, 4);
+         }
+      }
+      else
+      {
+         for (r = 0; r < 8; r++, d += 128, s += 4)
+         {
+            const uint8_t *sr = (const uint8_t *)GE_PPU_ROW_ALIGNED(s);
+            uint8_t *dr = (uint8_t *)GE_PPU_ROW_ALIGNED(d);
+            uint32_t w0;
+            __builtin_memcpy(&w0, sr, 4);
+            __builtin_memcpy(dr, &w0, 4);
+         }
+      }
+      return;
+   }
+   {
+      unsigned row_bytes = is8bpp ? 8u : 4u;
+      int i;
+      for (r = 0; r < 8; r++)
+      {
+         uint8_t *dr = atlas + (tv + (unsigned)r) * stride + col_off;
+         for (i = 0; i < (int)row_bytes; i++)
+            dr[i] = vram[(off + (uint32_t)r * row_bytes + (uint32_t)i) & 0xFFFFu];
+      }
    }
 }
+#undef GE_PPU_ROW_ALIGNED
 
 /* Every tile of BG `bg` that can cover the band [y0, y1), top to bottom and
  * left to right: the GBA's 32x32 screenblock layout for all four map sizes,
  * the band's HOFS/VOFS, wrapping modulo the map, both bpp.  Returns the
  * count, -1 when `cap` is too small. */
-static inline int ge_ppu_bg_band(const ge_ppu_plan *p,
-                                const uint16_t (*ir)[GE_PPU_IOREGS],
-                                const uint8_t *vram, int bg, int y0, int y1,
-                                ge_ppu_tile *out, int cap)
+static GE_PPU_HOT int ge_ppu_bg_band(const ge_ppu_plan *p,
+                                     const uint16_t (*ir)[GE_PPU_IOREGS],
+                                     const uint8_t *vram, int bg, int y0, int y1,
+                                     ge_ppu_tile *out, int cap)
 {
    uint16_t cnt = ir[y0][GE_REG_BG0CNT + bg];
    int size = (cnt >> 14) & 3;
@@ -1257,9 +1294,10 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
             if ((d0 & (0x0100u << b)) && r[GE_REG_BG0CNT + b] !=
                                            in->ioregs[0][GE_REG_BG0CNT + b])
                why |= GE_WHY_BG_CNT;
-         for (b = 0; b < 4; b++)
-            if ((d0 & (0x0100u << b)) && (r[GE_REG_BG0CNT + b] & 0x40u))
-               why |= GE_WHY_MOSAIC;
+         if (r[GE_REG_MOSAIC] & 0x00FFu)
+            for (b = 0; b < 4; b++)
+               if ((d0 & (0x0100u << b)) && (r[GE_REG_BG0CNT + b] & 0x40u))
+                  why |= GE_WHY_MOSAIC;
          for (b = 2; b < 4; b++)
             if (plan->aff_mask & (1u << b))
             {
@@ -1280,7 +1318,7 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
             why |= GE_WHY_BG2;
          if (mode != 3u && ((d ^ d0) & 0x0010u))
             why |= GE_WHY_MODE;            /* the bitmap page changed */
-         if (r[GE_REG_BG2CNT] & 0x40u)
+         if ((r[GE_REG_BG2CNT] & 0x40u) && (r[GE_REG_MOSAIC] & 0x00FFu))
             why |= GE_WHY_MOSAIC;
          if (r[GE_REG_BG2PA] != in->ioregs[0][GE_REG_BG2PA] ||
              r[GE_REG_BG2PB] != in->ioregs[0][GE_REG_BG2PB] ||

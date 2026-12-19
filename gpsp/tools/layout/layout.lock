@@ -182,8 +182,8 @@ at   update_scanline                    0x0200
 at   me_capture_line                    0x0260
 at   _ZL12ml_line_bodym                 0x01c0
 # A cold text, tables, data, the guard block, bss
-at   me_replay_lines                    0x0940
-at   _ZL10pipe_latchv#1                 0x1400
+at   me_replay_lines                    0x1d00
+at   _ZL10pipe_latchv#1                 0x07c0
 at   netpacket_iface                    0x0d08
 at   gbahot_start                       0x0000
 at   reg                                0x1b00
@@ -201,7 +201,7 @@ at   gbab_bregion_lend                  0x0000
 at   rom_branch_hash                    0x10e8
 at   rom_translation_cache_static       0x1500
 at   ram_translation_cache_static       0x1500
-at   _end                               0x1b4c
+at   _end                               0x198c
 # row pins (code-health C3-5): the hot block's holds, in address order; each
 # is where the row after it starts (recorded from 772c0d43's maps).  A row
 # that grows past its pin's gap fails a strict link; `regen` decides.
