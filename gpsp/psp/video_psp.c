@@ -4144,7 +4144,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
       mask = GE_WHY_LOG;
    /* The scratch is about to be overwritten: in 1x/Nearest the previous GE
     * list may still be reading it, so finish that list first. */
-   if (!mask && plan->nobj > 0)
+   if (!mask && (plan->nobj > 0 || plan->mode == 3u || plan->mode == 5u))
       vid_gu_flush();
    if (!mask &&
        ge_ppu_decode_objs(plan, vram, g_ge_ppu_scratch,

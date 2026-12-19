@@ -116,6 +116,26 @@ static int psp_rw_pix_end(void)
    return posted;
 }
 
+/* Is `slot` complete?  Cold: a rewind waits only once per window, and a
+ * timeout does not mean the ME stopped writing, so it must not be shown. */
+static __attribute__((noinline, section(".text.unlikely")))
+int rw_wait_stage(const uint16_t *slot)
+{
+   unsigned t0;
+   if (!(g_mer_pending >= 0 && g_mer_stage[g_mer_pending] == slot))
+      return 1;
+   t0 = (unsigned)sceKernelGetSystemTimeLow();
+   while (!me_host_idle() &&
+          (unsigned)sceKernelGetSystemTimeLow() - t0 < 12000u)
+      ;
+   g_rwm.show_waits++;
+   g_rwm.show_us += (unsigned)sceKernelGetSystemTimeLow() - t0;
+   return me_host_idle() &&
+          mer_commit_check(&g_mer_pend_info, g_mer_pending, g_mer_work_gen,
+                            me_host_render_ok(g_mer_pend_info.command_seq),
+                            me_host_render_refused());
+}
+
 /* While rewinding: this slot is the picture (NULL: the frame has none, keep
  * what is up).  It is drawn at the top of the next loop, where the engine's
  * frame would be (psp_rewind_present). */
@@ -125,17 +145,8 @@ static void psp_rw_show(const uint16_t *slot)
       return;
    if (g_me_rend)
    {
-      /* Still being drawn?  Then wait for it: a few milliseconds at most,
-       * once per window, instead of showing half a frame. */
-      if (g_mer_pending >= 0 && g_mer_stage[g_mer_pending] == slot)
-      {
-         unsigned t0 = (unsigned)sceKernelGetSystemTimeLow();
-         while (!me_host_idle() &&
-                (unsigned)sceKernelGetSystemTimeLow() - t0 < 12000u)
-            ;
-         g_rwm.show_waits++;
-         g_rwm.show_us += (unsigned)sceKernelGetSystemTimeLow() - t0;
-      }
+      if (!rw_wait_stage(slot))
+         return;
    }
    else
       /* this CPU filled it: the GE reads memory, not our cache */

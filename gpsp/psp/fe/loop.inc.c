@@ -107,7 +107,7 @@ static void gov_reanchor(void)
    g_gov_aux.prev_miss = g_gov_miss.total;
    g_gov_aux.prev_au = g_audio_underruns;
    g_gov_aux.ring_min = ~0u;
-   g_gov_aux.last_draw_done = g_perf_totals.draw_done;
+   g_gov_aux.last_draw_done = g_perf_drawn;
    g_gov_snap.valid = 0;
 }
 

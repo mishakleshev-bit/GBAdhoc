@@ -1354,11 +1354,32 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
    }
    plan->bm_affine = 0;
    for (y = 0; y < GE_PPU_LINES && mode >= 3u; y++)
+   {
+      /* A plain quad is exact only for an identity MATRIX and an identity
+       * REFERENCE (the reference may move every line, so check each one). */
       if (in->ioregs[y][GE_REG_BG2PA] != 0x0100u ||
           in->ioregs[y][GE_REG_BG2PB] != 0u ||
           in->ioregs[y][GE_REG_BG2PC] != 0u ||
           in->ioregs[y][GE_REG_BG2PD] != 0x0100u)
+      {
          plan->bm_affine = 1;
+         break;
+      }
+      if (in->affine_line)
+      {
+         if (in->affine_line[y][0] != 0 ||
+             in->affine_line[y][2] != (int32_t)((unsigned)y << 8))
+         {
+            plan->bm_affine = 1;
+            break;
+         }
+      }
+      else if (in->affine_seed[0] != 0 || in->affine_seed[2] != 0)
+      {
+         plan->bm_affine = 1;
+         break;
+      }
+   }
    for (y = 0; y < GE_PPU_LINES; y++)
    {
       const uint16_t *r = in->ioregs[y];
@@ -1422,6 +1443,11 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
             why |= GE_WHY_MODE;            /* the bitmap page changed */
          if ((r[GE_REG_BG2CNT] & 0x40u) && (r[GE_REG_MOSAIC] & 0x00FFu))
             why |= GE_WHY_MOSAIC;
+         /* OBJs are sorted by priority against BG2: a mid-frame priority
+          * change would put them on the wrong side of the bitmap. */
+         if (((r[GE_REG_BG2CNT] ^ in->ioregs[0][GE_REG_BG2CNT]) & 3u) &&
+             (d0 & 0x1000u))
+            why |= GE_WHY_BG_CNT;
          if (r[GE_REG_BG2PA] != in->ioregs[0][GE_REG_BG2PA] ||
              r[GE_REG_BG2PB] != in->ioregs[0][GE_REG_BG2PB] ||
              r[GE_REG_BG2PC] != in->ioregs[0][GE_REG_BG2PC] ||

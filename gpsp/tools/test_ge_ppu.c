@@ -45,18 +45,24 @@ static void setup(void)
       pal_end[y] = (uint16_t)(0x100 + y);
 }
 
-static uint32_t check(uint32_t log_n, uint32_t log_flags)
+static uint32_t check_ex(uint32_t log_n, uint32_t log_flags,
+                         const int32_t (*line)[4], const int32_t *seed)
 {
    ge_ppu_input in;
    in.ioregs      = ioregs;
-   in.affine_seed = affine_seed;
-   in.affine_line = affine_line;
+   in.affine_seed = seed;
+   in.affine_line = line;
    in.log         = logbuf;
    in.log_n       = log_n;
    in.log_flags   = log_flags;
    in.palette     = pal_end;
    in.oam         = oam;
    return ge_ppu_check_mode4(&in, &plan);
+}
+
+static uint32_t check(uint32_t log_n, uint32_t log_flags)
+{
+   return check_ex(log_n, log_flags, affine_line, affine_seed);
 }
 
 static void entry(uint32_t line, uint32_t region, uint32_t idx,
@@ -1891,6 +1897,62 @@ static void test_st_obj_fade_refused(void)
    CHECK(check(0, 0) == 0, "plain OBJ under a fade refused");
 }
 
+static void test_bitmap_affine_identity(void)
+{
+   int y, m;
+
+   for (m = 3; m <= 4; m++)
+   {
+      setup_mode((unsigned)m, 0);
+      CHECK(check(0, 0) == 0 && plan.bm_affine == 0,
+            "identity bitmap marked affine");
+      for (y = 0; y < GE_PPU_LINES; y++)
+         affine_line[y][0] = 8 << 8;              /* BG2X = +8 px */
+      CHECK(check(0, 0) == 0 && plan.bm_affine == 1,
+            "BG2X shift drawn as a plain quad");
+      for (y = 0; y < GE_PPU_LINES; y++)
+         affine_line[y][0] = 0;
+      for (y = 0; y < GE_PPU_LINES; y++)
+         affine_line[y][2] = (y << 8) - (4 << 8);  /* BG2Y = -4 px */
+      CHECK(check(0, 0) == 0 && plan.bm_affine == 1,
+            "BG2Y shift drawn as a plain quad");
+      for (y = 0; y < GE_PPU_LINES; y++)
+         affine_line[y][2] = y << 8;
+      affine_line[80][2] += 0x100;                /* mid-frame shift */
+      CHECK(check(0, 0) == 0 && plan.bm_affine == 1,
+            "mid-frame reference shift drawn as a plain quad");
+      for (y = 0; y < GE_PPU_LINES; y++)
+         affine_line[y][2] = y << 8;
+   }
+
+   /* No per-line reference array: the seed decides. */
+   setup_mode(4, 0);
+   affine_seed[0] = 0;
+   affine_seed[2] = -(4 << 8);
+   CHECK(check_ex(0, 0, NULL, affine_seed) == 0 && plan.bm_affine == 1,
+         "non-zero seed drawn as a plain quad");
+   affine_seed[2] = 0;
+   CHECK(check_ex(0, 0, NULL, affine_seed) == 0 && plan.bm_affine == 0,
+         "identity seed marked affine");
+}
+
+static void test_bitmap_bg2_prio_midframe(void)
+{
+   setup_mode(4, 0);
+   ioregs[80][GE_REG_BG2CNT] ^= 1;              /* priority change */
+   CHECK((check(0, 0) & GE_WHY_BG_CNT) == 0,
+         "BG2 priority change without OBJs refused");
+   setup_mode(4, 0);
+   {
+      int y;
+      for (y = 0; y < GE_PPU_LINES; y++)
+         ioregs[y][GE_REG_DISPCNT] |= 0x1000;
+   }
+   ioregs[80][GE_REG_BG2CNT] ^= 1;
+   CHECK((check(0, 0) & GE_WHY_BG_CNT) != 0,
+         "BG2 priority change under OBJs accepted");
+}
+
 int main(void)
 {
    test_clean();
@@ -1901,6 +1963,8 @@ int main(void)
    test_obj_refusals();
    test_obj_dispcnt();
    test_mode3();
+   test_bitmap_affine_identity();
+   test_bitmap_bg2_prio_midframe();
    test_mode5();
    test_bm565();
    test_mode0_plan();

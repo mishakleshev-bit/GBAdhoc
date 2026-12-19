@@ -2880,6 +2880,24 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 774 252 | md5 `04d446e8aba78c9c019aa8b162c5f489` |
 
+### Шаг 6.4a — Корректность: gov_reanchor, bitmap PPU, rewind, порядок bm16
+
+- **`gov_reanchor()` (`loop.inc.c`)**: `last_draw_done` берётся из `g_perf_drawn` (тот же счётчик, что публикует snapshot), а не из возможно устаревшего `g_perf_totals.draw_done`.
+- **Bitmap BG2 identity (`ge_ppu.h`)**: `bm_affine = 0` только если матрица identity на каждой строке И reference identity: при `affine_line` — `line[y][0] == 0 && line[y][2] == (y << 8)`, иначе `affine_seed[0] == 0 && affine_seed[2] == 0`. Иначе кадр идёт через существующий affine-путь (`ge_ppu_aff_emit`). Tile-режимы не затронуты.
+- **Приоритет BG2 в bitmap-режимах (`ge_ppu.h`)**: посрочное изменение `BG2CNT & 3` при включённых OBJ даёт `GE_WHY_BG_CNT` (сортировка OBJ идёт относительно BG2).
+- **bm16 ownership (`video_psp.c`)**: ранний `vid_gu_flush()` теперь и при `mode == 3/5` без OBJ, чтобы конверсия `bm16` не гонялась с читающим её списком GE.
+- **Rewind ME slot (`rewind.inc.c`)**: ожидание и проверка вынесены в холодную `rw_wait_stage()` (`.text.unlikely`). Слот публикуется только если ME idle И `mer_commit_check()` подтверждает `done_seq`/`render_ok_seq` без отказа; по таймауту сохраняется прежний валидный `g_rw_show`, private stage ownership не меняется.
+- **`test_ge_ppu.c`**: добавлены Mode 3/4 кейсы для identity matrix + `BG2X=+8`, `BG2Y=-4`, mid-frame reference shift, чистого identity, NULL `affine_line` с ненулевым seed, и mid-frame `BG2CNT & 3` при OBJ.
+- **`PERF_TAG`**: `stage6.4a-...`.
+
+Тесты (Docker `gcc:13`): `test_ge_ppu` ok; `test_clock_gov` PASS; `test_batt_osd` ok; `test_me_alpha_noop` ok; `test_scale2x` PASS; FF 12/12; lowlat 8/8; `test_session_reset` PASS; `ci_greps R6` green; extraction anchors 73 regions, 0 errors.
+
+Release-сборка (pinned `pspdev/pspdev@sha256:b228…52c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся; `fe_common=180`, `ro=514`; перезаписан только не-пиновый `pace_frame` `0x08e0 -> 0x0840`).
+- `abi_asserts weaknm [release]: ok`; 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S`).
+- PSP-1000 heap 10 704 284 B; `gbadhoc_me.prx` побайтно идентичен (`26433c36…b0f946`).
+- `EBOOT.PBP` SHA256 `ea9c2d229aadbda3bb9f90c7cabf5f50945295e9b354f53b4c0f95ba821c7b7f`; ELF md5 `888d90f1129938753e590852e48acd66`.
+
 
 
 
