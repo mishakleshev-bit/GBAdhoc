@@ -436,6 +436,8 @@ static void me_rend_fill_desc(int out, int ge_from_out)
  * emulated rate so a frameskipped or ME-outrun measurement can never read as
  * if every frame were being produced. */
 static unsigned g_fps_drawn;
+/* Monotonic drawn-frames counter for perf_log.csv (never reset by the FPS chip). */
+static unsigned g_perf_drawn;
 
 /* The 2x kernel this frame's look asks for (ME_SCALE2X_*), or OFF: the
  * smoothing is one of the Scale2x family and the scale is not 1x.  The host
@@ -553,6 +555,7 @@ static __attribute__((noinline)) void me_rend_retire_if_idle(void)
    g_mer_pending = -1;
    g_mer_miss    = 0;
    g_fps_drawn++;
+   g_perf_drawn++;
 }
 
 /* @extract:end ff:me_rend_present */
@@ -654,6 +657,7 @@ static void me_rend_frame(int emulated)
          g_mer_pending = -1;
          g_mer_miss    = 0;
          g_fps_drawn++;             /* a complete rendered frame landed */
+         g_perf_drawn++;
       }
       else
       {
@@ -967,6 +971,7 @@ static void plat_video_frame(const uint16_t *pix, unsigned w, unsigned h,
       if (pix)
       {
          g_fps_drawn++;      /* a new image, not a re-present of the old one */
+         g_perf_drawn++;
          TEL(g_ffw_drawn++);
          if (g_bb_new)
             TEL(pacing_tel.lat_over++);

@@ -3667,19 +3667,22 @@ GE_PPU_COMPACT void ge_ppu_tex_t8(void)
    sceGuEnable(GU_ALPHA_TEST);
 }
 
-/* One tile as two sprite vertices: the quad is the full 8x8 and the caller's
- * scissor clips it, so the texel mapping stays exactly 1:1.  A flip swaps the
- * texture coordinates (the GE interpolates them in either direction). */
+/* One tile as two sprite vertices: clipped to [0, 240] x [0, 160] with
+ * flip-aware UV adjustment so GE 16-bit 2D sprites never receive negative
+ * coordinates, and the caller's band/window scissor clips within the screen. */
 static GE_PPU_HOT void ge_ppu_tile_emit(ge_tile_vtx *v, const ge_ppu_tile *t)
 {
-   int u0 = (t->tile & 31) * 8, v0 = (t->tile >> 5) * 8;
-   int u1 = u0 + 8, v1 = v0 + 8, s;
-   if (t->flip & 1) { s = u0; u0 = u1; u1 = s; }
-   if (t->flip & 2) { s = v0; v0 = v1; v1 = s; }
-   v[0].u = (uint16_t)u0; v[0].v = (uint16_t)v0;
-   v[0].x = t->x; v[0].y = t->y; v[0].z = 0;
-   v[1].u = (uint16_t)u1; v[1].v = (uint16_t)v1;
-   v[1].x = (int16_t)(t->x + 8); v[1].y = (int16_t)(t->y + 8); v[1].z = 0;
+   ge_ppu_tile_quad q;
+   if (!ge_ppu_tile_clip(t, &q))
+   {
+      v[0].u = 0; v[0].v = 0; v[0].x = 0; v[0].y = 0; v[0].z = 0;
+      v[1].u = 0; v[1].v = 0; v[1].x = 0; v[1].y = 0; v[1].z = 0;
+      return;
+   }
+   v[0].u = q.u0; v[0].v = q.v0;
+   v[0].x = q.x0; v[0].y = q.y0; v[0].z = 0;
+   v[1].u = q.u1; v[1].v = q.v1;
+   v[1].x = q.x1; v[1].y = q.y1; v[1].z = 0;
 }
 
 /* Draw the tiles of one bank (-1 = all, for 8 bpp) as chunked GU_SPRITES

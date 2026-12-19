@@ -19,7 +19,7 @@ psp_config g_pcfg;
 static int g_me_rend, g_ff_gate, g_ff_uncapped, g_ff_mult;
 static int g_mer_pending, g_mer_ready, g_mer_cur, g_mer_last_presented, g_drew;
 static int g_mer_dirty_cfg, g_mer_full_copy;
-static unsigned g_mer_miss, g_fps_drawn;
+static unsigned g_mer_miss, g_fps_drawn, g_perf_drawn;
 static unsigned g_mer_post_us, g_mer_rend_seen;
 static unsigned g_mer_watch_us;
 static unsigned g_vis_n, g_vis_us, g_vis_max;   /* reset by me_rend_frame's census block */

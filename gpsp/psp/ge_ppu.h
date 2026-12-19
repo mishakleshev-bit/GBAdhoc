@@ -682,7 +682,7 @@ static inline int ge_ppu_vram_range(uint32_t b, uint32_t base, uint32_t bytes)
  * into.  video_psp.c turns those tiles into GE sprites; test_ge_ppu.c
  * rasterizes them and compares against video.cc's own rules.
  */
-#define GE_PPU_MODE0_MAX_BANDS 16
+#define GE_PPU_MODE0_MAX_BANDS 4
 #define GE_PPU_TILE_MAX 704      /* a 160-line band: 32 columns x 21 rows + 1 */
 #define GE_PPU_OBJ_LAYER 0x10    /* layer order marker: OBJ of priority n   */
 
@@ -700,6 +700,36 @@ typedef struct ge_ppu_tile
    uint8_t  bank;   /* 4 bpp palette bank */
    uint8_t  flip;   /* 1 = hflip, 2 = vflip */
 } ge_ppu_tile;
+
+/* Clipped 8x8 tile sprite coordinates (screen-space [0, 240] x [0, 160]) with
+ * UVs adjusted for H/V flips so GE 16-bit 2D sprites never see negative x/y. */
+typedef struct ge_ppu_tile_quad
+{
+   uint16_t u0, v0, u1, v1;
+   int16_t  x0, y0, x1, y1;
+} ge_ppu_tile_quad;
+
+static inline int ge_ppu_tile_clip(const ge_ppu_tile *t, ge_ppu_tile_quad *q)
+{
+   int x0 = t->x, y0 = t->y, x1 = x0 + 8, y1 = y0 + 8;
+   int u0 = (t->tile & 31) * 8, v0 = (t->tile >> 5) * 8;
+   int u1 = u0 + 8, v1 = v0 + 8;
+   int du = (t->flip & 1) ? -1 : 1;
+   int dv = (t->flip & 2) ? -1 : 1;
+   if (du < 0) { int s = u0; u0 = u1; u1 = s; }
+   if (dv < 0) { int s = v0; v0 = v1; v1 = s; }
+   if (x0 < 0) { u0 += (-x0) * du; x0 = 0; }
+   if (x1 > GE_PPU_PITCH) { u1 -= (x1 - GE_PPU_PITCH) * du; x1 = GE_PPU_PITCH; }
+   if (y0 < 0) { v0 += (-y0) * dv; y0 = 0; }
+   if (y1 > GE_PPU_LINES) { v1 -= (y1 - GE_PPU_LINES) * dv; y1 = GE_PPU_LINES; }
+   if (x1 <= x0 || y1 <= y0)
+      return 0;
+   q->u0 = (uint16_t)u0; q->v0 = (uint16_t)v0;
+   q->u1 = (uint16_t)u1; q->v1 = (uint16_t)v1;
+   q->x0 = (int16_t)x0; q->y0 = (int16_t)y0;
+   q->x1 = (int16_t)x1; q->y1 = (int16_t)y1;
+   return 1;
+}
 
 /* Copy one 8x8 GBA tile into atlas slot `slot` of a 256-texel-wide atlas:
  * 32 bytes at 4 bpp (128-byte rows), 64 at 8 (256-byte rows).  The BG area
@@ -1405,8 +1435,12 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
          why |= GE_WHY_BANDS;
    }
    else
+   {
       ge_ppu_pal_plan(in->log, in->log_n, in->palette, &plan->bands,
                       plan->pal0);
+      if (mode == 2u && plan->bands.n > GE_PPU_MODE0_MAX_BANDS)
+         why |= GE_WHY_BANDS;
+   }
    /* A 512x512 or 1024x1024 affine map does not fit the GE pool (Step
     * 4.3b supports 128x128 and 256x256): fall back cleanly. */
    if (mode == 1u || mode == 2u)
@@ -1439,7 +1473,7 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
    }
    /* Colour effect (Step 4.3a): no-op, exactly drawable, or refused. */
    {
-      unsigned layers = (mode == 0u ? (unsigned)plan->bg_mask : 0x04u) |
+      unsigned layers = (mode <= 2u ? (unsigned)plan->bg_mask : 0x04u) |
                         ((plan->obj_on && plan->nobj) ? 0x10u : 0u);
       if (ge_ppu_bld_plan(in, plan, layers))
          bld_line = bld_line < GE_PPU_LINES ? bld_line : 0;

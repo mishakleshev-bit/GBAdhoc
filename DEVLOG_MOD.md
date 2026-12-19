@@ -2232,6 +2232,52 @@ Docker `gcc:13`: `test_ge_ppu` ok (`-std=c99 -O2 -Wall -Wextra -Werror`),
 | `EBOOT.PBP` | 3 432 445 | `2a2453d5d2beb9918391c2fc4b791004599be331ce1a9ec3319a12a60f44e60f` |
 | `gbadhoc_me.prx` | 144 802 | `9350665e6ee5229a55dff723531e095c3132ee83ce1d41f2a31860c97fd84949` |
 
+## Шаг 4.4b - фиксы `perf_log.csv`, Mode 1/2 clipping/`BLDCNT`/band cap и буст 333 МГц на загрузке ROM
+
+- **Фиксы `perf_log.csv` (`merend.d.inc.c`, `loop.inc.c`, `tools/build.sh`)**:
+  - Добавлен монотонный счётчик `static unsigned g_perf_drawn;` в `merend.d.inc.c`,
+    инкрементируемый в тех же 3 местах, что и `g_fps_drawn++` (никогда не сбрасывается
+    экранным FPS-чипом). В `loop.inc.c` `g_perf.drw0` и `drw` теперь считаются по
+    `g_perf_drawn`, поэтому `drw_fps` показывает реальную частоту отрисованных кадров.
+  - В `tools/test_ff_pipeline.c` добавлен стаб `g_perf_drawn` рядом с `g_fps_drawn`.
+  - В `tools/build.sh` `PERF_TAG` вычисляется на хосте до запуска Docker как
+    `step4.4b-$(git rev-parse --short HEAD 2>/dev/null || echo "$BUILD_VERSION")`
+    (проверено в ELF: `step4.4b-0111576`).
+- **Фиксы визуальных багов Golden Sun Mode 1 (`ge_ppu.h`, `video_psp.c`)**:
+  - Добавлен pure-C хелпер `ge_ppu_tile_clip()` в `ge_ppu.h`, вызываемый из
+    `ge_ppu_tile_emit()` в `video_psp.c`: тайл отсекается по `[0, 240] x [0, 160]`
+    с пропорциональной коррекцией `u0/u1`, `v0/v1` и учётом `H-flip` / `V-flip`,
+    чтобы PSP GE 16-bit 2D sprites никогда не получали отрицательные `x`/`y`.
+  - В `ge_ppu_check()` маска слоёв для `BLDCNT` изменена с `mode == 0u` на
+    `mode <= 2u`, чтобы Mode 1 и Mode 2 проверяли все включённые BG (а не только BG2).
+- **Защита от анти-оптимизации GE на тяжёлых multi-band кадрах (`ge_ppu.h`)**:
+  - `GE_PPU_MODE0_MAX_BANDS` снижен с `16` до `4`; в Mode 2 также проверяется
+    `plan->bands.n > GE_PPU_MODE0_MAX_BANDS` → `GE_WHY_BANDS`. Простые сплиты 1–4
+    полосы остаются на GE, тяжёлые 12-полосные эффекты уходят на более быстрый ME.
+- **Временный буст 333 МГц на загрузке ROM (`session.inc.c`)**:
+  - В `session_load()` перед `fe_host_boot(cfg)`: если `psp_clock_mode()` не
+    `PCFG_CLOCK_SYSTEM` и ниже `333`, а текущий клок `< 333`, временно вызывается
+    `scePowerSetClockFrequency(333, 333, 166)`; сразу после `fe_host_boot(cfg)`
+    (на успехе и на ошибке) вызывается `psp_clock_apply("rom_loaded")`.
+
+Тесты: `test_ge_ppu` расширен `test_tile_clip()` (отрицательные/краевые оффсеты,
+все комбинации flip, полный попиксельный перебор краёв, fully offscreen) и
+`test_mode1_bld_and_bands()` (Mode 1 `BLDCNT` для BG0/BG1/BG2, alpha и fade,
+лимит 4 полос в Mode 0/1/2).
+Docker `gcc:13`: `test_ge_ppu` ok (`-std=c99 -O2 -Wall -Wextra -Werror`),
+`run_ff_tests.py` PASS (12/12 мутантов), `ci_greps R6` green (`0` нарушений).
+
+Чистая release-сборка (закреплённый образ): `release:ok` (77 записей, 0 отличий),
+`abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++. Ни один пин не сдвинулся,
+страница не потрачена; `layout_lock.py write release` обновил 1 значение `at`
+(`pace_frame` `0x07f8 -> 0x07f4`).
+Свободная куча PSP-1000: 10 761 628 B (образ 13 334 924 B, floor 4 194 304 B).
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `4c6885ecfee5307427e958f42190d6040e171ccc8f00bb8dd86afbd9f711a4e3` |
+| `gbadhoc_me.prx` | 144 802 | `9350665e6ee5229a55dff723531e095c3132ee83ce1d41f2a31860c97fd84949` |
+
 
 
 

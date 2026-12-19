@@ -1554,6 +1554,164 @@ static void test_affine_bitmap(void)
 }
 
 
+static void test_tile_clip(void)
+{
+   ge_ppu_tile t;
+   ge_ppu_tile_quad q;
+   int flip, tx, ty;
+
+   /* Negative top-left offset: (-3, -2), tile 33 (u=8, v=8) */
+   t.x = -3; t.y = -2; t.tile = 33; t.bank = 0;
+   t.flip = 0;
+   CHECK(ge_ppu_tile_clip(&t, &q) == 1, "clipped tile normal returned 0");
+   CHECK(q.x0 == 0 && q.y0 == 0 && q.x1 == 5 && q.y1 == 6, "clipped neg xy");
+   CHECK(q.u0 == 11 && q.v0 == 10 && q.u1 == 16 && q.v1 == 16, "clipped neg uv normal");
+
+   t.flip = 1;
+   CHECK(ge_ppu_tile_clip(&t, &q) == 1 && q.x0 == 0 && q.y0 == 0, "clipped neg hflip");
+   CHECK(q.u0 == 13 && q.u1 == 8 && q.v0 == 10 && q.v1 == 16, "clipped neg uv hflip");
+
+   t.flip = 2;
+   CHECK(ge_ppu_tile_clip(&t, &q) == 1 && q.x0 == 0 && q.y0 == 0, "clipped neg vflip");
+   CHECK(q.u0 == 11 && q.u1 == 16 && q.v0 == 14 && q.v1 == 8, "clipped neg uv vflip");
+
+   t.flip = 3;
+   CHECK(ge_ppu_tile_clip(&t, &q) == 1 && q.x0 == 0 && q.y0 == 0, "clipped neg hvflip");
+   CHECK(q.u0 == 13 && q.u1 == 8 && q.v0 == 14 && q.v1 == 8, "clipped neg uv hvflip");
+
+   /* Right/bottom edge clipping */
+   t.x = 236; t.y = 155; t.flip = 0;
+   CHECK(ge_ppu_tile_clip(&t, &q) == 1, "clipped rb normal");
+   CHECK(q.x0 == 236 && q.y0 == 155 && q.x1 == 240 && q.y1 == 160, "clipped rb xy");
+   CHECK(q.u0 == 8 && q.u1 == 12 && q.v0 == 8 && q.v1 == 13, "clipped rb uv normal");
+
+   t.flip = 3;
+   CHECK(ge_ppu_tile_clip(&t, &q) == 1, "clipped rb hvflip");
+   CHECK(q.u0 == 16 && q.u1 == 12 && q.v0 == 16 && q.v1 == 11, "clipped rb uv hvflip");
+
+   /* Exhaustive per-pixel check over edge positions and all flips */
+   for (flip = 0; flip < 4; flip++)
+      for (tx = -7; tx <= 239; tx += (tx == 0 ? 232 : 1))
+         for (ty = -7; ty <= 159; ty += (ty == 0 ? 152 : 1))
+         {
+            int sx, sy;
+            int du = (flip & 1) ? -1 : 1;
+            int dv = (flip & 2) ? -1 : 1;
+            t.x = (int16_t)tx; t.y = (int16_t)ty;
+            t.tile = 33; t.flip = (uint8_t)flip;
+            CHECK(ge_ppu_tile_clip(&t, &q) == 1, "edge tile clipped away");
+            CHECK(q.x0 >= 0 && q.y0 >= 0 && q.x1 <= 240 && q.y1 <= 160,
+                  "clipped tile out of screen bounds");
+            for (sy = q.y0; sy < q.y1; sy++)
+               for (sx = q.x0; sx < q.x1; sx++)
+               {
+                  int got_u = (int)q.u0 + (sx - q.x0) * du - (du < 0 ? 1 : 0);
+                  int got_v = (int)q.v0 + (sy - q.y0) * dv - (dv < 0 ? 1 : 0);
+                  int want_u = 8 + ((flip & 1) ? (7 - (sx - tx)) : (sx - tx));
+                  int want_v = 8 + ((flip & 2) ? (7 - (sy - ty)) : (sy - ty));
+                  CHECK(got_u == want_u && got_v == want_v, "clipped pixel UV mismatch");
+               }
+         }
+
+   /* Completely offscreen tiles return 0 */
+   t.flip = 0; t.tile = 0;
+   t.x = -8; t.y = 0;  CHECK(ge_ppu_tile_clip(&t, &q) == 0, "left offscreen tile kept");
+   t.x = 0;  t.y = -8; CHECK(ge_ppu_tile_clip(&t, &q) == 0, "top offscreen tile kept");
+   t.x = 240; t.y = 0; CHECK(ge_ppu_tile_clip(&t, &q) == 0, "right offscreen tile kept");
+   t.x = 0; t.y = 160; CHECK(ge_ppu_tile_clip(&t, &q) == 0, "bottom offscreen tile kept");
+}
+
+static void test_mode1_bld_and_bands(void)
+{
+   int y, i;
+
+   /* Mode 1 BLDCNT checks BG0/BG1 as well as BG2 */
+   setup();
+   for (i = 0; i < 128; i++)
+      oam[i * 4] = 0x0200;
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x0701;      /* Mode 1: BG0 + BG1 + BG2 */
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x4000 | (1 << 8));
+      ioregs[y][GE_REG_BG2PA] = 0x0100;
+      ioregs[y][GE_REG_BG2PD] = 0x0100;
+      ioregs[y][GE_REG_BLDALPHA] = (uint16_t)((8 << 8) | 8);
+   }
+   /* BG0 1st target; only BG2 + BD are 2nd target (BG1 missing) -> refuse */
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDCNT] = 0x2441;
+   CHECK(check(0, 0) == GE_WHY_BLD, "Mode 1 BLDCNT ignored missing BG1 2nd target");
+   /* BG0 1st target; BG1 + BG2 + BD are 2nd target -> accept */
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDCNT] = 0x2641;
+   CHECK(check(0, 0) == 0 && plan.bld.apply == 1, "Mode 1 valid alpha refused");
+   /* Two 1st targets (BG0 + BG1) -> refuse */
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDCNT] = 0x2443;
+   CHECK(check(0, 0) == GE_WHY_BLD, "Mode 1 two 1st targets accepted");
+   /* White fade missing BG0 -> refuse */
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_BLDCNT] = 0x00BE;
+      ioregs[y][GE_REG_BLDY] = 8;
+   }
+   CHECK(check(0, 0) == GE_WHY_BLD, "Mode 1 partial fade missing BG0 accepted");
+   /* White fade covering BG0 + BG1 + BG2 + BD -> accept */
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BLDCNT] = 0x00A7;
+   CHECK(check(0, 0) == 0 && plan.bld.fade == 1, "Mode 1 full white fade refused");
+
+   /* Band cap: <= 4 accepted, > 4 refused with GE_WHY_BANDS in Modes 0/1/2 */
+   /* Mode 0: 4 bands ok, 5 bands refused */
+   mode0_setup(0, 0, 0);
+   for (y = 40; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 40);
+   CHECK(check(0, 0) == 0 && plan.bands.n == 4, "Mode 0 4-band frame refused");
+   for (y = 30; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 30);
+   CHECK((check(0, 0) & GE_WHY_BANDS) != 0, "Mode 0 5-band frame accepted");
+
+   /* Mode 1: 4 bands ok, 5 bands refused */
+   setup();
+   for (i = 0; i < 128; i++)
+      oam[i * 4] = 0x0200;
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x0501;
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x4000 | (1 << 8));
+      ioregs[y][GE_REG_BG2PA] = 0x0100;
+      ioregs[y][GE_REG_BG2PD] = 0x0100;
+      if (y >= 40)
+         ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 40);
+   }
+   CHECK(check(0, 0) == 0 && plan.bands.n == 4, "Mode 1 4-band frame refused");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 30);
+   CHECK((check(0, 0) & GE_WHY_BANDS) != 0, "Mode 1 5-band frame accepted");
+
+   /* Mode 2: 4 palette bands ok, 5 palette bands refused */
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x0C02;
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)((2 << 8) | 1);
+      ioregs[y][GE_REG_BG3CNT] = (uint16_t)(0x4000 | (4 << 8) | 2);
+      ioregs[y][GE_REG_BG2PA] = 0x0100;
+      ioregs[y][GE_REG_BG2PD] = 0x0100;
+      ioregs[y][GE_REG_BG3PA] = 0x0100;
+      ioregs[y][GE_REG_BG3PD] = 0x0100;
+   }
+   for (i = 0; i < 3; i++)
+   {
+      logbuf[i].tag = (uint32_t)((i + 1) * 40) | (GE_LOG_PAL << 8);
+      logbuf[i].old_v = 0x100; logbuf[i].new_v = 0x200 + (uint32_t)i;
+   }
+   CHECK(check(3, 0) == 0 && plan.bands.n == 4, "Mode 2 4-band frame refused");
+   logbuf[3].tag = 150 | (GE_LOG_PAL << 8);
+   logbuf[3].old_v = 0x202; logbuf[3].new_v = 0x203;
+   CHECK((check(4, 0) & GE_WHY_BANDS) != 0, "Mode 2 5-band frame accepted");
+}
+
 int main(void)
 {
    test_clean();
@@ -1573,6 +1731,8 @@ int main(void)
    test_mode0_tile_copy();
    test_mode0_order();
    test_mode0_compose();
+   test_tile_clip();
+   test_mode1_bld_and_bands();
    test_windows();
    test_bld();
    test_affine_poly();

@@ -826,8 +826,22 @@ static __attribute__((noinline, section(".text.fe_cold.session_load"))) int sess
       fe_host_rewind_prepare(NULL);     /* off: the store paths carry no marks */
    psp_rom_pool_offer();
 #endif
+   /* Temporarily boost to 333/166 MHz for faster ROM reads from Memory Stick
+    * when configured below 333 MHz (leave System/CFW-managed clocks alone). */
+   int clk_boost = 0;
+   {
+      int clk_mode = psp_clock_mode();
+      if (clk_mode != PCFG_CLOCK_SYSTEM && clk_mode < PCFG_CLOCK_333 &&
+          psp_clock_actual() < PCFG_CLOCK_333)
+      {
+         if (scePowerSetClockFrequency(333, 333, 166) == 0)
+            clk_boost = 1;
+      }
+   }
    int boot_rc = fe_host_boot(cfg);
    gpsp_rom_load_progress = NULL;
+   if (clk_boost)
+      psp_clock_apply("rom_loaded");
 #ifdef REWIND
    if (boot_rc == 0 && g_rw_want && g_pcfg.console == FE_CONSOLE_GBA)
       g_rw_on = fe_host_rewind_enable(&g_rw_opts) == 0;

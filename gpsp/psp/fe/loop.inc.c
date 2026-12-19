@@ -62,7 +62,7 @@ static __attribute__((noinline, section(".text.sorted.fe_perf"))) void perf_wind
    if (!g_perf.start_us)
    {
       g_perf.start_us = now;
-      g_perf.drw0 = g_fps_drawn;
+      g_perf.drw0 = g_perf_drawn;
       g_perf.smc0 = flush_ram_smc;
       g_perf.dma0 = flush_ram_dma;
       return;
@@ -76,10 +76,8 @@ static __attribute__((noinline, section(".text.sorted.fe_perf"))) void perf_wind
       perf_window_reset();
       return;
    }
-   /* The FPS chip resets g_fps_drawn on its own window when it is on: a
-    * smaller reading is a fresh window, not a wrap. */
-   drw = g_fps_drawn;
-   drw = drw >= g_perf.drw0 ? drw - g_perf.drw0 : drw;
+   /* g_perf_drawn is monotonic (never reset by the on-screen FPS chip). */
+   drw = g_perf_drawn - g_perf.drw0;
    {
       vid_ge_ppu_prof gp;
       vid_ge_ppu_get_prof(&gp);
