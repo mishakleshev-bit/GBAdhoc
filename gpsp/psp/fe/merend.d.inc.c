@@ -747,7 +747,7 @@ static void me_rend_frame(int emulated)
        * put the 1x picture in the stage and the ME runs only the 2x kernel
        * (ME_SCALE2X_FROM_OUT).  g_mer_full_copy keeps the next ME render from
        * patching a VRAM mirror this path never fed. */
-      if (g_pcfg.console == FE_CONSOLE_GBA && g_mer_in_vis
+      if (g_pcfg.console == FE_CONSOLE_GBA && g_mer_in_vis && g_pcfg.ge_ppu
 #ifdef REWIND
           && !g_rw_slot && !fe_host_rewind_replaying()
 #endif

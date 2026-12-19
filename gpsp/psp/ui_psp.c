@@ -2069,7 +2069,7 @@ enum {
        SET_NIGHT_TINT,
        /* System: exactly eight rows. */
        SET_VOLUME, SET_BRIGHTNESS, SET_CPUCLK, SET_FPS, SET_BATT_DISP,
-       SET_BATT_OSD, SET_THEME, SET_SHELL,
+       SET_BATT_OSD, SET_THEME, SET_SHELL, SET_RENDERER,
 #ifdef REWIND
        SET_REWIND, SET_REWIND_MB,
 #endif
@@ -2133,12 +2133,21 @@ static char s_ol_setting[] = "Online play";
 static char s_ol_hint[] = "Then Wireless > Online.";
 static char s_ol_row[] = "Online";
 #endif
+/* The Renderer row's texts live in .text.ui_tables, not .rodata: a string
+ * in .rodata moves layout.lock's netpacket_iface anchor. */
+static const char ui_renderer_label[]
+   __attribute__((section(".text.ui_tables"))) = "Renderer";
+static const char ui_renderer_value[3][8]
+   __attribute__((section(".text.ui_tables"))) = { "Auto", "ME only", "CPU" };
+static const char ui_renderer_info[]
+   __attribute__((section(".text.ui_tables"))) =
+   "GBA graphics: Auto, ME only or CPU. ME/CPU changes need a restart.";
 static const char *const set_label[SET_COUNT]
    __attribute__((section(".text.ui_tables"))) = {
    "Video scale", "Smoothing", "Screen effect", "Colour", "Ambient bars",
    "Blue-light filter",
    "Volume", "Brightness", "CPU clock", "FPS counter", "Battery display",
-   "Side battery", "Theme", "Menu style",
+   "Side battery", "Theme", "Menu style", ui_renderer_label,
 #ifdef REWIND
    "Rewind", "Rewind length",
 #endif
@@ -2594,6 +2603,18 @@ static void settings_adjust(int id, int dir)
       return;
    }
 #endif
+   if (id == SET_RENDERER)
+   {
+      /* Auto -> ME only -> CPU -> Auto.  ge_ppu is live; me_mode is read at
+       * boot, so a change there applies on the next launch (SET_SHELL's
+       * rule). */
+      int v = !g_pcfg.me_mode ? 2 : (g_pcfg.ge_ppu ? 0 : 1);
+      v = (v + 3 + (dir < 0 ? -1 : 1)) % 3;
+      g_pcfg.me_mode = v == 2 ? 0 : 1;
+      g_pcfg.ge_ppu  = v == 0 ? 1 : 0;
+      g_settings_dirty = 1;
+      return;
+   }
    switch (id)
    {
    case SET_SCALE:
@@ -2891,6 +2912,9 @@ static const char *set_value(int id, char *v, size_t n)
    if (id == SET_NETWORK)
       return ui_network_value(v, (unsigned)n);
 #endif
+   if (id == SET_RENDERER)
+      return cap1(v, n, ui_renderer_value[
+         !g_pcfg.me_mode ? 2 : (g_pcfg.ge_ppu ? 0 : 1)]);
    switch (id)
    {
    case SET_SCALE:    s = vid_scale_name(g_pcfg.scale); break;
@@ -3023,6 +3047,8 @@ static const char *set_info(int id, char *f, size_t n)
    if (id == SET_NETWORK)
       return "For Open rooms and Online: saved Wi-Fi or USB (via PC).";
 #endif
+   if (id == SET_RENDERER)
+      return ui_renderer_info;
    switch (id)
    {
    case SET_SCALE:   return NULL;

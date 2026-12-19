@@ -288,6 +288,11 @@ typedef struct
     * it was harness-only, which meant a player could not turn it off and
     * a bug report could not separate it from same-frame. */
    int  me_dirty;
+   /* CONFIG.INI `ge_ppu` (0 or 1, default 1): let the GE draw GBA tile modes
+    * when it can.  0 keeps the picture on the ME/CPU renderer, for bisecting
+    * a graphics bug without editing the file by hand (Settings > System >
+    * Renderer). */
+   int  ge_ppu;
    /* CONFIG.INI `rom_resident` (read, never written): hold a 32 MiB cart
     * whole when the heap allows it (main_psp.c rom_cache_select).  Default
     * ON since 3.0.0 (the Go A/B rig, 21/21); `rom_resident = 0` pages. */

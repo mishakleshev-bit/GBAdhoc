@@ -13,6 +13,11 @@ psp_config g_pcfg;
 
 static char cfg_path[256];
 
+/* `ge_ppu`'s key, in the text segment: a literal in .rodata here would move
+ * layout.lock's netpacket_iface anchor by a 64-byte step. */
+static const char k_ge_ppu[]
+   __attribute__((section(".text.fe_cold_ro"))) = "ge_ppu";
+
 /* PER-CONSOLE DISPLAY PROFILES, at the end of this file. */
 static void pdisp_load(void);
 static int  pdisp_write(int console);
@@ -180,6 +185,7 @@ void pcfg_load_doc(const char *ini_path, fe_ini_doc *doc)
    g_pcfg.theme       = (int)fe_ini_get_int(cfg_path, "theme", 0) ? 1 : 0;
    g_pcfg.ui_shell    = (int)fe_ini_get_int(cfg_path, "ui_shell", 0) ? 1 : 0;
    g_pcfg.me_dirty    = (int)fe_ini_get_int(cfg_path, "me_dirty", 1) ? 1 : 0;
+   g_pcfg.ge_ppu      = (int)fe_ini_get_int(cfg_path, k_ge_ppu, 1) ? 1 : 0;
    g_pcfg.rom_resident = (int)fe_ini_get_int(cfg_path, "rom_resident", 1) ? 1 : 0;
    g_pcfg.show_fps    = (int)fe_ini_get_int(cfg_path, "show_fps", 0) ? 1 : 0;
    g_pcfg.cpu_clock   = pcfg_clock_snap(
@@ -604,6 +610,7 @@ void pcfg_save(void)
    fe_ini_set_int(cfg_path, "theme", g_pcfg.theme);
    fe_ini_set_int(cfg_path, "ui_shell", g_pcfg.ui_shell);
    fe_ini_set_int(cfg_path, "me_dirty", g_pcfg.me_dirty);
+   fe_ini_set_int(cfg_path, k_ge_ppu, g_pcfg.ge_ppu);
    fe_ini_set_int(cfg_path, "show_fps", g_pcfg.show_fps);
    fe_ini_set(cfg_path, "screenshot_format",
               g_pcfg.shot_format == PCFG_SHOT_BMP ? "bmp" : "png");

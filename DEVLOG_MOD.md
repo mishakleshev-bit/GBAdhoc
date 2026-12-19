@@ -2768,6 +2768,41 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 770 136 | md5 `9da03650572f2670a773f29a239f3ffc` |
 
+### Шаг 6.1a (откат) + Renderer: кэш атласа GE без выигрыша
+
+- **A/B на реальной PSP Street**: Stage 6.1 (`6e37a89`) не дал ускорения: `ge_bld` в Metroid Fusion остался 3.30 ms против 3.11 ms, в Pokémon Emerald 4.20 ms против 4.25 ms. Коммит откачен целиком (`git revert 6e37a89`): `gba_memory.c`, `video_me_log.h`, `merend.d.inc.c`, `merend.c.inc.c`, `video_psp.c`, `video_psp.h`, `run_host_tests.py`, `test_ff_pipeline.c`, `layout.lock`, `build.sh` вернулись к Stage 5.8 (`77f09d7`), `ge_atlas_cache.h` и `test_ge_atlas.c` удалены.
+- **Ключ `ge_ppu` (`config_psp.h`, `config_psp.c`)**: `int ge_ppu` (0/1, по умолчанию 1), читается и пишется рядом с `me_dirty`. Блок `vid_ge_ppu_render_mode4()` в `merend.d.inc.c` выполняется только при `g_pcfg.ge_ppu`, поэтому выключение действует со следующего кадра.
+- **Settings -> System -> Renderer (`ui_psp.c`)**: строка циклически переключает
+  - `Auto` (`me_mode=1, ge_ppu=1`),
+  - `ME only` (`me_mode=1, ge_ppu=0`),
+  - `CPU` (`me_mode=0, ge_ppu=0`).
+  `ge_ppu` применяется сразу; `me_mode` читается при запуске, поэтому его смена (ME <-> CPU) применяется при следующем запуске, как `Menu style`. Строка `Renderer` и её значения/подсказка лежат в `.text.ui_tables`, а не в `.rodata`; ключ `ge_ppu` — в `.text.fe_cold_ro`.
+- **Layout**: пины не сдвинулись, страница не потрачена. Переписаны только не-пиновые якоря `pace_frame` (`0x08d0 -> 0x08e0`, +16 B кода гейта) и `netpacket_iface` (`0x0d28 -> 0x0d38`): размеры `.rodata` изменённых объектов (`ui_psp.o`, `config_psp.o`, `main_psp.o`) не изменились; +16 B даёт слияние суффиксов строки `PERF_TAG` с другим хешем коммита, которое `LAYOUT-PINNING.md` описывает явно.
+- **`PERF_TAG`**: остаётся `stage5.8-...` (ELF: `stage5.8-6e37a89`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov`: `PASS`.
+- `test_batt_osd`: `ok`.
+- `test_me_alpha_noop`: `ok`.
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся, страница не потрачена).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S: .space repeat count is zero`), `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 704 284 B (образ 13 392 268 B, floor 4 194 304 B).
+- `gbadhoc_me.prx` **побайтно идентичен** (`26433c36…b0f946`).
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `9a78b8866263b0fc237d5cca2ff4fdb751bb397f4755bbfbc2630e088725c3a6` |
+| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
+| `gpsp_adhoc.elf` | 7 770 956 | md5 `8304f377c5bc37aff716b74c82d2415f` |
+
 
 
 
