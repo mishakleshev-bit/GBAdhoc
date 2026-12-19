@@ -105,31 +105,33 @@ static void test_probe_scale_down_commit(void)
    clock_gov_t g;
    clock_gov_input_t in;
    unsigned t = 1000000u;
+   unsigned i;
 
    clock_gov_reset(&g);
    assert(g.idx == 4 && g.safe_idx == 4);
 
-   /* 3 good windows -> step down to 166 MHz and enter 1000 ms PROBE. */
+   /* 20 good windows (5 s) -> ONE jump to the lowest safe step (133 MHz)
+    * and a 2 s PROBE. */
    in = make_in(t, 4000u, 3000u, 3200u);
-   assert(clock_gov_decide(&g, &in) == 222);
-   t += GOV_WINDOW_US; in.now_us = t;
-   assert(clock_gov_decide(&g, &in) == 222);
-   t += GOV_WINDOW_US; in.now_us = t;
-   assert(clock_gov_decide(&g, &in) == 166);
-   assert(g.idx == 3 && g.safe_idx == 4 && g.probe_until_us != 0u);
+   for (i = 0; i < GOV_DOWN_WINDOWS; i++)
+   {
+      t += GOV_WINDOW_US; in.now_us = t;
+      clock_gov_decide(&g, &in);
+   }
+   assert(g.idx == 2 && g.safe_idx == 4 && g.probe_until_us != 0u);
 
    /* During probe, no further drop even under light load. */
-   t += GOV_WINDOW_US; in.now_us = t;
-   assert(clock_gov_decide(&g, &in) == 166);
-   t += GOV_WINDOW_US; in.now_us = t;
-   assert(clock_gov_decide(&g, &in) == 166);
-   t += GOV_WINDOW_US; in.now_us = t;
-   assert(clock_gov_decide(&g, &in) == 166);
+   for (i = 0; i < 8; i++)
+   {
+      t += GOV_WINDOW_US; in.now_us = t;
+      assert(clock_gov_decide(&g, &in) == 133);
+   }
 
-   /* At +1000 ms, probe commits: safe_idx = 3, failed_probes = 0. */
-   t += GOV_WINDOW_US; in.now_us = t;
-   assert(clock_gov_decide(&g, &in) == 166);
-   assert(g.safe_idx == 3 && g.failed_probes == 0 && g.probe_until_us == 0u);
+   /* After the 2 s confirmation, probe commits: safe_idx = idx. */
+   t = g.probe_until_us;
+   in.now_us = t;
+   assert(clock_gov_decide(&g, &in) == 133);
+   assert(g.safe_idx == 2 && g.failed_probes == 0 && g.probe_until_us == 0u);
 }
 
 static void test_probe_rollback_and_backoff(void)
@@ -137,22 +139,25 @@ static void test_probe_rollback_and_backoff(void)
    clock_gov_t g;
    clock_gov_input_t in;
    unsigned t = 2000000u;
-   unsigned expected_ms[4] = { 1000u, 2000u, 4000u, 8000u };
+   /* Anti-chatter: 8 s, then 16 s, then 32 s (capped). */
+   unsigned expected_ms[4] = { 8000u, 16000u, 32000u, 32000u };
    int p, i;
 
    clock_gov_reset(&g);
 
    for (p = 0; p < 4; p++)
    {
-      /* 3 good windows -> probe down 222 -> 166. */
+      /* Wait out any backoff, then 20 good windows -> probe down. */
+      if (g.retry_after_us)
+         t = g.retry_after_us;
       in = make_in(t, 5000u, 4000u, 4200u);
-      for (i = 0; i < 3; i++)
+      for (i = 0; i < (int)GOV_DOWN_WINDOWS; i++)
       {
          t += GOV_WINDOW_US;
          in.now_us = t;
          clock_gov_decide(&g, &in);
       }
-      assert(g.idx == 3 && g.safe_idx == 4 && g.probe_until_us != 0u);
+      assert(g.idx < 4 && g.safe_idx == 4 && g.probe_until_us != 0u);
 
       /* Real miss during probe -> instant rollback to safe_idx=4 + backoff. */
       t += GOV_WINDOW_US;
@@ -183,13 +188,13 @@ static void test_me_uncertainty_and_eco_pair(void)
     * NOT block downscaling or trigger overload when Main has headroom. */
    clock_gov_reset(&g);
    in = make_in(t, 4000u, 3000u, 15000u); /* gap = 12,000 us > 750 us */
-   for (i = 0; i < 3; i++)
+   for (i = 0; i < (int)GOV_DOWN_WINDOWS; i++)
    {
       t += GOV_WINDOW_US;
       in.now_us = t;
       clock_gov_decide(&g, &in);
    }
-   assert(g.idx == 3); /* scaled down to 166 MHz */
+   assert(g.idx < 4); /* scaled down despite the ME gap */
 
    /* Eco pair budget (33,366 us): 15 ms avg = 30 ms pair (~90% of budget).
     * Must NOT scale up on a single window and must NOT drop below 222. */
@@ -276,26 +281,23 @@ static void test_eco_smooth_descent(void)
    clock_gov_t g;
    clock_gov_input_t in;
    unsigned t = 1000000u;
-   int guard, saw166 = 0, saw133 = 0;
+   int guard, saw133 = 0;
 
    clock_gov_reset(&g);
    in = make_in(t, 4000u, 3500u, 3700u);
    in.eco_mode = 1;
    in.drawn = 7u;             /* 1-of-2 presentation, not a miss */
 
-   /* Light load in Eco must walk down 222 -> 166 -> 133 MHz, never spike
-    * to 333 MHz (the old reset underflow did). */
-   for (guard = 0; guard < 40 && g.idx > 2; guard++)
+   /* Light load in Eco must walk down to 133 MHz, never spike to 333 MHz
+    * (the old reset underflow did).  One switch takes it straight there. */
+   for (guard = 0; guard < 60 && g.idx > 2; guard++)
    {
       t += GOV_WINDOW_US;
       in.now_us = t;
       assert(clock_gov_decide(&g, &in) != 333);
-      if (g.idx == 3)
-         saw166 = 1;
       if (g.idx == 2)
          saw133 = 1;
    }
-   assert(saw166);
    assert(saw133);
    assert(g.idx == 2);
 }
@@ -329,24 +331,24 @@ static void test_deep_low_entry_and_guard(void)
    clock_gov_t g;
    clock_gov_input_t in;
    unsigned t = 9000000u;
-   int guard, saw100 = 0;
+   int guard, saw_deep = 0;
 
    /* Ultra-light, calm Eco: the full ladder stays reachable down to 75 MHz,
-    * but only after six calm windows for each step below 133 MHz. */
+    * but only after 8 s of calm for each step below 133 MHz. */
    clock_gov_reset(&g);
    in = make_in(t, 2500u, 100u, 200u);
    in.eco_mode = 1;
    in.max_frame_us = 8000u;
    in.drawn = 30u;
-   for (guard = 0; guard < 80 && g.idx > 0; guard++)
+   for (guard = 0; guard < 220 && g.idx > 0; guard++)
    {
       t += GOV_WINDOW_US;
       in.now_us = t;
       assert(clock_gov_decide(&g, &in) != 333);
-      if (g.idx == 1)
-         saw100 = 1;
+      if (g.idx <= 1)
+         saw_deep = 1;
    }
-   assert(saw100);
+   assert(saw_deep);
    assert(g.idx == 0);            /* 75 MHz */
 
    /* Spiky Eco at 133 MHz (18 ms peak, or a 70%-of-budget average): it must
@@ -367,6 +369,55 @@ static void test_deep_low_entry_and_guard(void)
 
    /* The row budget still holds with the new fields. */
    assert(sizeof(perf_row_t) <= 128u);
+}
+
+static void run_calm_windows(clock_gov_t *g, clock_gov_input_t *in,
+                             unsigned *t, int n)
+{
+   int i;
+   for (i = 0; i < n; i++)
+   {
+      *t += GOV_WINDOW_US;
+      in->now_us = *t;
+      clock_gov_decide(g, in);
+   }
+}
+
+static void test_one_shot_scale_down(void)
+{
+   clock_gov_t g;
+   clock_gov_input_t in;
+   unsigned t = 10000000u;
+
+   /* Steady light Eco load at 333 MHz: after 5 s take the lowest step one
+    * switch can afford (166, not 300). */
+   clock_gov_reset(&g);
+   g.idx = g.safe_idx = CLOCK_GOV_MAX_IDX;
+   in = make_in(t, 6000u, 1000u, 1200u);
+   in.eco_mode = 1;
+   in.max_frame_us = 10000u;
+   in.drawn = 30u;
+   run_calm_windows(&g, &in, &t, (int)GOV_DOWN_WINDOWS - 1);
+   assert(g.idx == CLOCK_GOV_MAX_IDX);
+   run_calm_windows(&g, &in, &t, 1);
+   assert(g.idx == 3);           /* 166 MHz in ONE switch */
+   assert(g.last_reason == GOV_RSN_DOWN);
+   assert(g.probe_until_us != 0u);
+
+   /* The same average with one 14 ms peak in the calm streak only supports
+    * 222 MHz. */
+   clock_gov_reset(&g);
+   g.idx = g.safe_idx = CLOCK_GOV_MAX_IDX;
+   in = make_in(t, 6000u, 1000u, 1200u);
+   in.eco_mode = 1;
+   in.max_frame_us = 10000u;
+   in.drawn = 30u;
+   run_calm_windows(&g, &in, &t, 10);
+   in.max_frame_us = 14000u;
+   run_calm_windows(&g, &in, &t, 1);
+   in.max_frame_us = 10000u;
+   run_calm_windows(&g, &in, &t, (int)GOV_DOWN_WINDOWS - 11);
+   assert(g.idx == 4);           /* 222 MHz: the peak is remembered */
 }
 
 static void test_eco_policy_helpers(void)
@@ -416,6 +467,7 @@ int main(void)
    test_eco_smooth_descent();
    test_me_wait_and_fps_scale_up();
    test_deep_low_entry_and_guard();
+   test_one_shot_scale_down();
    test_eco_policy_helpers();
    printf("PASS: test_clock_gov (probe governor, backoff, Eco pair, ME gap, DFR 299 MHz, ME idle spin, eco_policy)\n");
    return 0;

@@ -449,7 +449,7 @@ for t in $CORE_FLAGS; do
   case "$FEATURE_NAMES" in *" ${t%%=*} "*) ;; *) CORE_FLAGS_OTHER="$CORE_FLAGS_OTHER $t" ;; esac
 done
 CORE_FLAGS_RESOLVED=$(echo $CORE_FLAGS_OTHER $RESOLVED)
-PERF_TAG="stage5.6-$(git rev-parse --short HEAD 2>/dev/null || echo "$BUILD_VERSION")"
+PERF_TAG="stage5.7-$(git rev-parse --short HEAD 2>/dev/null || echo "$BUILD_VERSION")"
 run eboot /build/psp  "make EXTRA_DEFS='$FE_DEFS' PSP_EBOOT_TITLE='$TITLE' $PSP_MAKE_FLAGS PERF_TAG='$PERF_TAG' LAYOUT_PIN=$LAYOUT_PIN LAYOUT_FLAVOUR=$LAYOUT_FLAVOUR LAYOUT_PIN_STRICT=$LAYOUT_PIN_STRICT CHEATS=$CHEATS"
 # frontendDefines is resolved the same way: the profile's defines plus what
 # psp/fe_features.h gave this make line.

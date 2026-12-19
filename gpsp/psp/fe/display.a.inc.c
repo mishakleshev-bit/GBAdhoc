@@ -186,7 +186,8 @@ static int psp_rewind_land(const char *why, unsigned budget_us);
 static int g_clk_sys_cpu, g_clk_sys_bus;   /* the clock the EBOOT found */
 static int g_clk_set;                      /* 1 = ours is in force        */
 static int g_clk_harness = -1;             /* harness cpu_clock; -1 none  */
-static clock_gov_t g_gov = { CLOCK_GOV_INIT_IDX, CLOCK_GOV_INIT_IDX, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static clock_gov_t g_gov = { .idx = CLOCK_GOV_INIT_IDX,
+                             .safe_idx = CLOCK_GOV_INIT_IDX };
 static eco_state_t g_eco;                  /* Eco 1-of-2 pacing state */
 static void psp_dfr_refresh_clock(void);   /* defined in pacing.d.inc.c */
 
@@ -339,11 +340,13 @@ void psp_clock_apply(const char *why)
 }
 
 __attribute__((section(".text.sorted.fe_perf"), noinline, optimize("Os")))
-static void psp_clock_auto_apply(int target_mhz)
+/* Returns 1 when scePowerSetClockFrequency() was actually called (the call
+ * can block the main CPU for 150-250 ms), 0 when no change was needed. */
+static int psp_clock_auto_apply(int target_mhz)
 {
    int cur, actual, bus, rc, act_idx;
    if (g_gov.held)
-      return;
+      return 0;
    cur = scePowerGetCpuClockFrequency();
    if (psp_clock_near(cur, target_mhz))
    {
@@ -351,7 +354,7 @@ static void psp_clock_auto_apply(int target_mhz)
       /* The clock may have moved outside this call (a CFW, the harness):
        * do not leave g_dfr_slow stale for up to 64 loops. */
       psp_dfr_refresh_clock();
-      return;
+      return 0;
    }
    if (target_mhz < cur)
       me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)target_mhz));
@@ -365,7 +368,7 @@ static void psp_clock_auto_apply(int target_mhz)
       if (target_mhz >= cur)
          me_host_set_idle_spin(me_idle_spin_for_mhz((unsigned)actual));
       psp_dfr_refresh_clock();
-      return;
+      return 1;
    }
    /* Clock did not match requested step: sync idx to confirmed actual clock
     * and latch held only after persistent CFW refusal. */
@@ -376,5 +379,6 @@ static void psp_clock_auto_apply(int target_mhz)
    if (++g_gov.refuse_count >= 2u)
       g_gov.held = 1;
    psp_dfr_refresh_clock();
+   return 1;
 }
 

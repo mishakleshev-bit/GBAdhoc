@@ -79,6 +79,7 @@ static struct
    unsigned prev_au;
    unsigned prev_miss;
    unsigned ring_min;
+   unsigned switch_grace_until_us;
    int      audio_primed;
 } g_gov_aux;
 static clock_gov_miss_t g_gov_miss __attribute__((section(".sbss")));
@@ -106,6 +107,21 @@ static void gov_reanchor(void)
    g_gov_aux.prev_au = g_audio_underruns;
    g_gov_aux.ring_min = ~0u;
    g_gov_snap.valid = 0;
+}
+
+/* scePowerSetClockFrequency() freezes the main CPU for 150-250 ms on the
+ * Street.  Everything that happened during the freeze (elapsed time, missed
+ * vblanks, drained audio) belongs to the switch, not to the governor's next
+ * decision: re-anchor now and give the audio ring 750 ms to refill. */
+static void gov_after_switch(int normal_play)
+{
+   unsigned now = (unsigned)sceKernelGetSystemTimeLow();
+   gov_reanchor();
+   g_gov_aux.switch_grace_until_us = now + 750000u;
+   if (!g_gov_aux.switch_grace_until_us)
+      g_gov_aux.switch_grace_until_us = 1u;
+   if (normal_play)
+      g_vc_target = sceDisplayGetVcount();
 }
 
 __attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
@@ -136,7 +152,8 @@ void clock_gov_window_tick(int ff_active, int link_active)
       clock_gov_win_reset();
       g_gov_aux.ring_min = ~0u;
       g_gov_max_frame_us = 0;
-      psp_clock_auto_apply(clock_gov_step_cold(&in));
+      if (psp_clock_auto_apply(clock_gov_step_cold(&in)))
+         gov_after_switch(0);
       return;
    }
    perf_take_snapshot(&snap, now);
@@ -180,7 +197,13 @@ void clock_gov_window_tick(int ff_active, int link_active)
    in.me_lo_us        = (unsigned)(snap.totals.me_lower_us - g_gov_snap.totals.me_lower_us) / me_div;
    in.me_hi_us        = (unsigned)(snap.totals.me_upper_us - g_gov_snap.totals.me_upper_us) / me_div;
    in.deadline_misses = cur_miss - g_gov_aux.prev_miss;
-   in.audio_underruns = g_gov_aux.audio_primed ? (cur_au - g_gov_aux.prev_au) : 0u;
+   /* A clock switch just drained the audio ring: its underruns are the
+    * switch's, not a reason to jump back to 333 MHz. */
+   if (g_gov_aux.switch_grace_until_us != 0u &&
+       !gov_time_reached(now, g_gov_aux.switch_grace_until_us))
+      in.audio_underruns = 0u;
+   else
+      in.audio_underruns = g_gov_aux.audio_primed ? (cur_au - g_gov_aux.prev_au) : 0u;
    in.audio_safe      = !g_gov_aux.audio_primed ||
                         (g_gov_aux.ring_min >= RING_HIGH_WATER / 2u);
    in.eco_mode        = eco;
@@ -189,7 +212,8 @@ void clock_gov_window_tick(int ff_active, int link_active)
    g_gov_aux.prev_au = cur_au;
    g_gov_aux.prev_miss = cur_miss;
    g_gov_aux.ring_min = ~0u;
-   psp_clock_auto_apply(clock_gov_step_cold(&in));
+   if (psp_clock_auto_apply(clock_gov_step_cold(&in)))
+      gov_after_switch(1);
 }
 
 static __attribute__((noinline, section(".text.sorted.fe_perf"), optimize("Os")))
@@ -402,6 +426,7 @@ void frame_loop(loop_t *L, const session_ctx *S)
    g_eco.fresh_required = 1;
    g_gov_aux.ring_min = ~0u;
    g_gov_aux.audio_primed = 0;
+   g_gov_aux.switch_grace_until_us = 0;
    while (g_running)
    {
       unsigned frames;

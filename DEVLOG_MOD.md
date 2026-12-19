@@ -2689,6 +2689,47 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 768 124 | md5 `22eca6dbcdc4f6087743d5368ad44e09` |
 
+### Шаг 5.7 — Поставка 7: разрыв цикла «переключение частоты -> стуттер -> возврат на 333 MHz»
+
+`perf_log_v2.csv` (schema=3, `stage5.6-2c76d23`) показал: в Performance статтеров уже нет (`stut_20=0`, `stut_34=0`), но на PSP Street каждый вызов `scePowerSetClockFrequency()` блокирует основной CPU на ~150–250 ms (9–15 кадров). В Eco после шага вниз (`rsn=1`, 266->222) терялось ~9 кадров, а следующее окно считало этот простой как перегрузку и с `rsn=6` (`UP_AUDIO`) возвращало 333 MHz, вызывая второе такое же замирание. Причина: `g_gov_snap` сохранялся до вызова `psp_clock_auto_apply()`, поэтому замирание PLL попадало в следующее решение, а осушённое аудио-кольцо выглядело как underrun.
+
+- **Возврат факта переключения (`display.a.inc.c`)**: `psp_clock_auto_apply()` теперь возвращает `int`: `1`, если `scePowerSetClockFrequency()` действительно вызывался, `0` при `g_gov.held` или совпадении частоты.
+- **Переякоривание после переключения и grace (`loop.inc.c`)**:
+  - При возврате `1` вызывается `gov_after_switch()`: `gov_reanchor()` уже после возврата PLL-вызова (то есть время замирания, пропущенные vblank и underrun не попадают в следующее решение), затем `switch_grace_until_us = now + 750 000` (сравнение через `gov_time_reached()`).
+  - В течение grace `in.audio_underruns` подавляется, `prev_au` остаётся равным текущему счётчику: аудио-кольцу дают время наполниться и не прыгают на 333 MHz из-за собственного переключения.
+  - Сразу после переключения `g_vc_target = sceDisplayGetVcount()` (обычная игра, не link/FF), чтобы цикл не догонял 10–15 потерянных vblank.
+- **Один шаг вниз вместо серии (`clock_gov.h`)**:
+  - `GOV_DOWN_WINDOWS` 3 -> **20** (5.0 s), `GOV_DEEP_DOWN_WINDOWS` 6 -> **32** (8.0 s), `GOV_DOWN_PCT` 84 -> **80**, probe-подтверждение 2.0 s (`GOV_CONFIRM_US`).
+  - В `clock_gov_t` добавлены `calm_crit_max_us` и `calm_peak_max_us` (максимумы за текущую спокойную серию, сбрасываются вместе с `good_windows` через `gov_calm_reset()`).
+  - Когда минимум одна ступень вниз безопасна (нет `me_wait >= 800`, `wall_frame_us <= 17 100`, `audio_safe`, cooldown, пороги ступени и пика выполнены), окно засчитывается и обновляются спокойные максимумы. Через 20 окон (32 для `< 133 MHz`) сканируются все ступени ниже `idx` и выбирается **самая низкая** безопасная: один вызов `scePowerSetClockFrequency()` вместо 333->300->266->222->166.
+  - Backoff после неудачного probe: база **8 s**, затем 16 s и 32 s (`GOV_BACKOFF_BASE_US`); сброс backoff по «очень лёгким» окнам удалён, иначе 3 s лёгкой сцены обходили 8-секундный cooldown.
+  - Быстрый пропорциональный подъём на реальные `fps_drop`, `me_wait >= 2500`, `obs_total > budget` или реальные `audio_underruns` вне grace сохранён.
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: `stage5.7-$(git rev-parse --short HEAD ...)` (в ELF: `stage5.7-176b6eb`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov` (обновлён): `PASS` (один шаг 333->166 при 6 ms/10 ms Eco; пик 14 ms даёт 222; глубокие 100/75 MHz после 8 s ультра-лёгкой сцены; шипастая сцена держит 133; Mario Kart Performance по-прежнему сразу 300/333; backoff 8/16/32 s; 2 s probe).
+- `test_batt_osd`: `ok`.
+- `test_me_alpha_noop`: `ok`.
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся; slack: `fe_head=744`, `fe_common=652`, `fe_tail=0`, `core=0`, `ro=1918`, `frame_loop=1704`). `layout_lock.py write release` перезаписал только не-пиновое `size frame_loop` `23188 -> 23192`.
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S: .space repeat count is zero`), `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 704 284 B (образ 13 392 268 B, floor 4 194 304 B), без новых страниц.
+- `gbadhoc_me.prx` **побайтно идентичен** сборке 5.6 (`26433c36…b0f946`): код ME не менялся.
+- В ELF проверена строка `stage5.7-176b6eb`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `a981eee9718358df1de688b5b810fed6161778577d714660257de743f2571687` |
+| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
+| `gpsp_adhoc.elf` | 7 769 440 | md5 `d0c830e27c5ad5ec1520a2486af6ae6a` |
+
 
 
 
