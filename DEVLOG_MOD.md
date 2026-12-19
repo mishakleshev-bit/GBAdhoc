@@ -2591,6 +2591,57 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 760 148 | md5 `8654dd6bf51b56fec486293cecd0227d` |
 
+### Шаг 5.5 — Поставка 5: ложные 333 MHz в Eco/Performance и вертикальная телеметрия в боковой панели
+
+`perf_log_v2.csv` с реальной PSP Street показал Eco на ~300–315 MHz против ~269–298 MHz в Performance. Обе причины ниже подтверждаются кодом.
+
+- **DFR выключен в Eco (`pacing.d.inc.c`, `display.a.inc.c`)**:
+  - `dfr_defer()` больше не взводится при `g_eco.active`: в Eco 1-of-2 каждый второй кадр намеренно показывает ту же картинку, и `dfr_present()` считал это `dfr_late`, после чего governor уходил на 333 MHz.
+  - `psp_clock_auto_apply()` вызывает `psp_dfr_refresh_clock()` и в ветке «частота уже равна цели», поэтому `g_dfr_slow` не может оставаться устаревшим до 64 циклов после смены частоты (успешная и неуспешная установка уже обновляли его).
+- **Монотонный счётчик промахов (`clock_gov.h`, `loop.inc.c`)**:
+  - `lat_census()` каждые 600 кадров обнуляет `ll_miss_me`, `ll_miss_ge`, `dfr_late`; вычитание `cur_miss - prev_miss` давало ~4 млрд и аварийный прыжок на 333 MHz и в Performance, и в Eco.
+  - Добавлены чистые `clock_gov_miss_t`, `clock_gov_count_delta()` (счётчик, ставший меньше, считается сброшенным: дельта = текущее значение) и `clock_gov_miss_sample()`. `in.deadline_misses` читается только из монотонного `g_gov_miss.total`; `prev_miss` переустанавливается на разрывах/`clock_gov_win_reset()`.
+  - Учитываются только реальные промахи: `ll_miss_me`, `ll_miss_ge`, `dfr_late` при `!g_eco.active`, `merend_tel.drops` при `!g_eco.active && !g_ff_uncapped && !g_ff_mult && !g_pcfg.bench_mode`.
+  - `g_gov_miss` размещён в `.sbss`, а выборка вынесена в холодную `gov_miss_sample()` в `.text.unlikely` (заполняет разрыв перед пином `frame_loop`, не двигая пины).
+- **ME на кадр в Eco (`loop.inc.c`, `clock_gov.h`)**:
+  - `clock_gov_me_divisor(frames, drawn, eco)` делит `me_lower_us`/`me_upper_us` на `drawn` в Eco и на `frames` в Performance, поэтому `obs_me` сравнивается с `GOV_PAIR_US` (33 366 us) как реальное время одного рендера ME.
+- **`frame_loop`**: `layout_lock.py write release` перезаписал только не-пиновое значение `size frame_loop` `23160 -> 23156`; ни один пин не сдвинулся, страница не потрачена.
+
+- **Мини-шрифт и парсер (`batt_osd.h`)**:
+  - Добавлены глифы `'C'`, `'M'`, `'G'` (5x7). Они лежат в `.text.fe_cold_ro`, а не в `.rodata`: иначе таблица сдвигала бы якорь `netpacket_iface` на 64-байтовый шаг.
+  - `batt_perf_lines()` разбирает `"%u.%u (%u.%u) %uMHz C%u%% M%u%% G%u%%"` в 5 строк: `"60F"`/`"60/30"` (округление), `"266M"`, `"C61%"`, `"M74%"`, `"G12%"`; 100% печатается как `C100`/`M100`/`G100`. Каждая строка проверяется на `<= 28 px`. Старый `batt_fps_compact()` для `"60(60) fps"` сохранён.
+- **Боковая панель (`osd_psp.c`)**:
+  - `osd_side_batt()` перенесена в `.text.unlikely.osdbatt` (разрыв перед `frame_loop`), поэтому рост панели не двигает пины.
+  - При `g_pcfg.batt_osd != 0`, `bar >= 32`, `!g_pcfg.bench_mode` и успешном разборе телеметрии рисуется вертикальная колонка: сверху батарея, затем FPS/MHz/C/M/G для верхних углов; для нижних углов телеметрия сверху, батарея прижата к нижнему краю. Ширина пластины — максимум по строкам, промежутки 3 px.
+  - `osd_draw_body()` больше не вызывает `osd_side_batt()` второй раз (раньше пластина и прямоугольники рисовались дважды за кадр). `osd_draw()` и `OSD_PAD_WORDS` не изменены.
+  - Без телеметрии (bench mode, stretch, `batt_osd == 0`) поведение прежнее.
+- **Новый host-тест `test_batt_osd.c`**: Performance/Eco/100%-строки, клампинг, проверка `batt_mini_w() <= 28` и `batt_osd_x(36, w)`, глифы C/M/G, совместимость `batt_fps_compact()`.
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: `stage5.5-$(git rev-parse --short HEAD ...)` (в ELF: `stage5.5-025825d`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov` (обновлён): `PASS` (Eco плавно 222 -> 166 -> 133 MHz без 333-спайков, сброс счётчиков `pacing_tel` не даёт underflow, дивизор ME на кадр).
+- `test_batt_osd` (новый): `ok`.
+- `test_me_alpha_noop`: `ok`.
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся, страница не потрачена; slack: `fe_head=104`, `fe_common=656`, `fe_tail=0`, `core=0`, `ro=2590`, `frame_loop=2784`).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S: .space repeat count is zero`), `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 712 476 B (образ 13 384 076 B, floor 4 194 304 B).
+- `gbadhoc_me.prx` **побайтно идентичен** сборке 5.4 (`26433c36…b0f946`): код ME не менялся.
+- В ELF проверена строка `stage5.5-025825d`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `7844038013ae119f50cc1cbc841981741c7566936123495fbb5da8b15a9d09ea` |
+| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
+| `gpsp_adhoc.elf` | 7 765 488 | md5 `d9cc006131d2afd7001f1cb2cc335cbb` |
+
 
 
 

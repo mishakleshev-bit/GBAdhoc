@@ -46,10 +46,13 @@ static int dfr_clock_low(void)
 static int dfr_defer(void)
 {
    g_dfr = 0;
+   /* Eco 1-of-2: every alternate frame intentionally shows the same picture,
+    * so a pending render is not a late one.  Arming here made dfr_present()
+    * count dfr_late on skipped frames and jump the governor to 333 MHz. */
    if (!g_dfr_cfg || !dfr_clock_low() || !g_me_rend || g_mer_pending < 0 ||
        g_mer_ready == -1 || g_mer_ready != g_mer_last_presented ||
        g_ff_mult || g_ff_uncapped || g_ff_gate ||
-       !mer_retire_early_active() || mer_rewind_busy())
+       !mer_retire_early_active() || mer_rewind_busy() || g_eco.active)
       return 0;
    g_dfr = 1;
    TEL(pacing_tel.dfr_n++);

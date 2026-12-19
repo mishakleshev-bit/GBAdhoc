@@ -81,6 +81,20 @@ static struct
    unsigned ring_min;
    int      audio_primed;
 } g_gov_aux;
+static clock_gov_miss_t g_gov_miss __attribute__((section(".sbss")));
+
+/* Cold: four reset-aware deltas, once per 250 ms governor window.  Kept out
+ * of the pinned frontend head (this section fills the gap before the
+ * frame_loop pin). */
+static __attribute__((noinline, section(".text.unlikely")))
+void gov_miss_sample(void)
+{
+   clock_gov_miss_sample(&g_gov_miss,
+                         pacing_tel.ll_miss_me, pacing_tel.ll_miss_ge,
+                         pacing_tel.dfr_late, merend_tel.drops,
+                         g_eco.active, g_ff_uncapped || g_ff_mult,
+                         g_pcfg.bench_mode);
+}
 
 __attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
 static int clock_gov_step_cold(const clock_gov_input_t *in)
@@ -94,7 +108,8 @@ void clock_gov_window_tick(int ff_active, int link_active)
    unsigned now = (unsigned)sceKernelGetSystemTimeLow();
    perf_snapshot_t snap;
    clock_gov_input_t in;
-   unsigned el, cur_au, cur_miss;
+   unsigned el, cur_au, cur_miss, me_div;
+   int eco;
 
    if (!now)
       return;
@@ -111,8 +126,10 @@ void clock_gov_window_tick(int ff_active, int link_active)
    }
    perf_take_snapshot(&snap, now);
    cur_au = g_audio_underruns;
-   cur_miss = pacing_tel.ll_miss_me + pacing_tel.ll_miss_ge +
-              pacing_tel.dfr_late + merend_tel.drops;
+   /* The pacing counters are zeroed every 600 frames, so accumulate their
+    * deltas into one monotonic total instead of subtracting the live sum. */
+   gov_miss_sample();
+   cur_miss = g_gov_miss.total;
    if (!g_gov_snap.valid)
    {
       g_gov_snap = snap;
@@ -138,13 +155,15 @@ void clock_gov_window_tick(int ff_active, int link_active)
    in.drawn           = snap.totals.draw_done - g_gov_snap.totals.draw_done;
    in.main_us         = ((unsigned)(snap.totals.core_exclusive_us - g_gov_snap.totals.core_exclusive_us) +
                          (unsigned)(snap.totals.gu_host_us        - g_gov_snap.totals.gu_host_us)) / in.frames;
-   in.me_lo_us        = (unsigned)(snap.totals.me_lower_us - g_gov_snap.totals.me_lower_us) / in.frames;
-   in.me_hi_us        = (unsigned)(snap.totals.me_upper_us - g_gov_snap.totals.me_upper_us) / in.frames;
+   eco = (psp_clock_mode() == PCFG_CLOCK_ECO);
+   me_div = clock_gov_me_divisor(in.frames, in.drawn, eco);
+   in.me_lo_us        = (unsigned)(snap.totals.me_lower_us - g_gov_snap.totals.me_lower_us) / me_div;
+   in.me_hi_us        = (unsigned)(snap.totals.me_upper_us - g_gov_snap.totals.me_upper_us) / me_div;
    in.deadline_misses = cur_miss - g_gov_aux.prev_miss;
    in.audio_underruns = g_gov_aux.audio_primed ? (cur_au - g_gov_aux.prev_au) : 0u;
    in.audio_safe      = !g_gov_aux.audio_primed ||
                         (g_gov_aux.ring_min >= RING_HIGH_WATER / 2u);
-   in.eco_mode        = (psp_clock_mode() == PCFG_CLOCK_ECO);
+   in.eco_mode        = eco;
 
    g_gov_snap = snap;
    g_gov_aux.prev_au = cur_au;

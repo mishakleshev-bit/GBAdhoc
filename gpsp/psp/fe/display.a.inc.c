@@ -348,6 +348,9 @@ static void psp_clock_auto_apply(int target_mhz)
    if (psp_clock_near(cur, target_mhz))
    {
       g_gov.refuse_count = 0;
+      /* The clock may have moved outside this call (a CFW, the harness):
+       * do not leave g_dfr_slow stale for up to 64 loops. */
+      psp_dfr_refresh_clock();
       return;
    }
    if (target_mhz < cur)

@@ -235,6 +235,70 @@ static void test_scale_up_and_overrides(void)
    assert(clock_gov_decide(&g, &in) == 333);
 }
 
+static void test_miss_counter_is_monotonic(void)
+{
+   clock_gov_miss_t m;
+
+   memset(&m, 0, sizeof(m));
+   clock_gov_miss_sample(&m, 5, 3, 2, 4, 0, 0, 0);
+   assert(m.total == 14u);
+
+   /* lat_census() zeroes ll_miss_me/ll_miss_ge/dfr_late every 600 frames:
+    * the accumulator must read that as a reset, never as an underflow. */
+   clock_gov_miss_sample(&m, 0, 0, 0, 4, 0, 0, 0);
+   assert(m.total == 14u);
+   clock_gov_miss_sample(&m, 1, 0, 1, 4, 0, 0, 0);
+   assert(m.total == 16u);
+
+   /* Eco: skipped-frame late presents and drops are not real misses, but
+    * their anchors still move so leaving Eco does not count them. */
+   clock_gov_miss_sample(&m, 1, 0, 9, 9, 1, 0, 0);
+   assert(m.total == 16u);
+   clock_gov_miss_sample(&m, 1, 0, 0, 0, 0, 0, 0);
+   assert(m.total == 16u);
+
+   /* FF and bench mode gate merend drops only. */
+   clock_gov_miss_sample(&m, 1, 0, 0, 5, 0, 1, 0);
+   assert(m.total == 16u);
+   clock_gov_miss_sample(&m, 1, 0, 0, 0, 0, 0, 1);
+   assert(m.total == 16u);
+
+   /* The ME average divides by presented frames in Eco, emulated otherwise. */
+   assert(clock_gov_me_divisor(60, 30, 1) == 30u);
+   assert(clock_gov_me_divisor(60, 60, 0) == 60u);
+   assert(clock_gov_me_divisor(60, 0, 1) == 1u);
+   assert(clock_gov_me_divisor(0, 0, 0) == 1u);
+}
+
+static void test_eco_smooth_descent(void)
+{
+   clock_gov_t g;
+   clock_gov_input_t in;
+   unsigned t = 1000000u;
+   int guard, saw166 = 0, saw133 = 0;
+
+   clock_gov_reset(&g);
+   in = make_in(t, 4000u, 3500u, 3700u);
+   in.eco_mode = 1;
+   in.drawn = 7u;             /* 1-of-2 presentation, not a miss */
+
+   /* Light load in Eco must walk down 222 -> 166 -> 133 MHz, never spike
+    * to 333 MHz (the old reset underflow did). */
+   for (guard = 0; guard < 40 && g.idx > 2; guard++)
+   {
+      t += GOV_WINDOW_US;
+      in.now_us = t;
+      assert(clock_gov_decide(&g, &in) != 333);
+      if (g.idx == 3)
+         saw166 = 1;
+      if (g.idx == 2)
+         saw133 = 1;
+   }
+   assert(saw166);
+   assert(saw133);
+   assert(g.idx == 2);
+}
+
 static void test_eco_policy_helpers(void)
 {
    eco_state_t e;
@@ -278,6 +342,8 @@ int main(void)
    test_probe_rollback_and_backoff();
    test_me_uncertainty_and_eco_pair();
    test_scale_up_and_overrides();
+   test_miss_counter_is_monotonic();
+   test_eco_smooth_descent();
    test_eco_policy_helpers();
    printf("PASS: test_clock_gov (probe governor, backoff, Eco pair, ME gap, DFR 299 MHz, ME idle spin, eco_policy)\n");
    return 0;

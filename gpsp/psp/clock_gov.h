@@ -88,6 +88,57 @@ static inline unsigned me_idle_spin_for_mhz(unsigned mhz)
    return n;
 }
 
+/* Monotonic deadline-miss accounting.  The pacing counters are reset by
+ * lat_census() every 600 frames; a plain subtraction across that reset
+ * underflows to ~4 billion and the governor reads it as an emergency.
+ * This keeps one running total and treats a counter that went backwards as
+ * reset (everything it now holds is new). */
+typedef struct clock_gov_miss_t
+{
+   unsigned prev_me;
+   unsigned prev_ge;
+   unsigned prev_dfr;
+   unsigned prev_drops;
+   unsigned total;
+} clock_gov_miss_t;
+
+static inline unsigned clock_gov_count_delta(unsigned cur, unsigned *prev)
+{
+   unsigned d;
+   if (cur >= *prev)
+      d = cur - *prev;
+   else
+      d = cur;            /* the source was reset, not wrapped */
+   *prev = cur;
+   return d;
+}
+
+static inline void clock_gov_miss_sample(clock_gov_miss_t *m,
+   unsigned me, unsigned ge, unsigned dfr, unsigned drops,
+   int eco, int ff, int bench)
+{
+   m->total += clock_gov_count_delta(me, &m->prev_me);
+   m->total += clock_gov_count_delta(ge, &m->prev_ge);
+   if (eco)
+      m->prev_dfr = dfr;      /* a skipped Eco frame is not a late present */
+   else
+      m->total += clock_gov_count_delta(dfr, &m->prev_dfr);
+   if (eco || ff || bench)
+      m->prev_drops = drops;  /* not a real drop in these modes */
+   else
+      m->total += clock_gov_count_delta(drops, &m->prev_drops);
+}
+
+/* ME renders once per presented frame in Eco (1-of-2) and once per emulated
+ * frame otherwise: the per-render average divides by the matching count. */
+static inline unsigned clock_gov_me_divisor(unsigned frames, unsigned drawn,
+                                            int eco)
+{
+   if (eco)
+      return drawn ? drawn : 1u;
+   return frames ? frames : 1u;
+}
+
 static inline int clock_gov_idx_for_mhz(int mhz)
 {
    int i;

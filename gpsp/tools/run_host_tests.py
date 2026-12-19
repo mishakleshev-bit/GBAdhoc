@@ -680,6 +680,13 @@ def suites(env: Env, baseline: Path | None):
         ("me_alpha_noop", True, lambda: None,
          "python3 tools/tests/test_me_alpha_noop.py"),
 
+        # The side plate's mini font and telemetry parser (psp/batt_osd.h):
+        # the 2 Hz chip into five vertical lines, 100% clamping, every line
+        # within the 36 px sidebar, and the legacy compact FPS path.
+        ("batt_osd", True, lambda: None,
+         "gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Ipsp "
+         "tools/test_batt_osd.c -o /tmp/t_batt_osd && /tmp/t_batt_osd"),
+
         ("sleep_power", True, lambda: None, (
           "python3 tools/tests/test_psp_runtime.py && "
           "python3 tools/tests/test_power_callback.py && "
