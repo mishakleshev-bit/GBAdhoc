@@ -789,6 +789,13 @@ static void me_rend_frame(int emulated)
 #if ME_MIDFRAME_LOG
                me_vram_map_consumed();   /* same clear, keeps the log honest */
 #else
+               {
+                  extern uint32_t g_vram_page_gen[VRAM_DIRTY_PAGES];
+                  int vp;
+                  for (vp = 0; vp < VRAM_DIRTY_PAGES; vp++)
+                     if (!vram_clean[vp])
+                        g_vram_page_gen[vp]++;
+               }
                memset(vram_clean, 1, VRAM_DIRTY_PAGES);
 #endif
                goto present;
@@ -828,6 +835,13 @@ static void me_rend_frame(int emulated)
 #if ME_MIDFRAME_LOG
                me_vram_map_consumed();   /* same clear, keeps the log's shadow honest */
 #else
+               {
+                  extern uint32_t g_vram_page_gen[VRAM_DIRTY_PAGES];
+                  int vp;
+                  for (vp = 0; vp < VRAM_DIRTY_PAGES; vp++)
+                     if (!vram_clean[vp])
+                        g_vram_page_gen[vp]++;
+               }
                memset(vram_clean, 1, VRAM_DIRTY_PAGES);
 #endif
                if (g_mer_dirty_cfg && !ge_from_out)

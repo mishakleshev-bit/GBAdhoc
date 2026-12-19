@@ -70,6 +70,7 @@ static void vid_draw_prestaged_2x(const void *a, unsigned b, unsigned c,
                                   const void *d)
 { (void)a; (void)b; (void)c; (void)d; assert(!"2x drawn with the look off"); }
 static unsigned char vram_clean[96];
+static uint32_t g_vram_page_gen[VRAM_DIRTY_PAGES];
 static unsigned now, done_at, latency, posts, watchdogs, blits;
 static int teardown;
 static int refused;           /* the ME's answer to the render in flight */

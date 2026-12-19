@@ -60,6 +60,7 @@ static void me_rend_teardown(const char *why)
    if (!g_me_rend)
       return;
    g_me_rend = 0;
+   vid_ge_ppu_atlas_reset();   /* no cached tile survives a renderer change */
 #ifdef REWIND
    /* The stages are the engine's own again: whoever frees or re-uses them
     * next must not find a rewind slot there. */

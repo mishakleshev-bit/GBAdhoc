@@ -652,6 +652,10 @@ u8  vram_clean[VRAM_CLEAN_ARRAY_BYTES] __attribute__((aligned(256)));
 #else
 u8  vram_clean[VRAM_CLEAN_ARRAY_BYTES] __attribute__((aligned(128)));
 #endif
+/* Per-page VRAM write generations (video_me_log.h's handoff, read by the GE
+ * atlas cache in video_psp.c).  Beside vram_clean so every build that has the
+ * map has the generations too, with or without ME_MIDFRAME_LOG. */
+uint32_t g_vram_page_gen[VRAM_DIRTY_PAGES];
 #ifdef REWIND
 u32 gba_rewind_skip_arrays;
 u32 gba_rewind_backup_ro;
