@@ -316,7 +316,8 @@ static void test_me_wait_and_fps_scale_up(void)
    in.me_wait_us = 4500u;
    in.elapsed_us = 20000u * in.frames;
    assert(clock_gov_decide(&g, &in) >= 300);
-   assert(g.last_reason == GOV_RSN_UP_FPS);
+   assert(g.last_reason == GOV_RSN_UP_FPS ||
+          g.last_reason == GOV_RSN_UP_WAIT);
 
    /* A ME stall alone (no FPS drop yet) is urgent too. */
    clock_gov_reset(&g);
@@ -420,6 +421,106 @@ static void test_one_shot_scale_down(void)
    assert(g.idx == 4);           /* 222 MHz: the peak is remembered */
 }
 
+static void set_wall(clock_gov_input_t *in, unsigned wall_us)
+{
+   in->elapsed_us = wall_us * in->frames;
+}
+
+static void test_fps_boundary_jitter(void)
+{
+   clock_gov_t g;
+   clock_gov_input_t in;
+   unsigned t = 12000000u;
+
+   /* 250,100 us / 14 frames (a window with one extra half pair) is not a
+    * real FPS drop: 17,857 us must not trigger UP_FPS or scale up. */
+   clock_gov_reset(&g);
+   in = make_in(t, 6000u, 1000u, 1200u);
+   set_wall(&in, 17857u);
+   assert(clock_gov_decide(&g, &in) == 222);
+   assert(g.last_reason != GOV_RSN_UP_FPS);
+   assert(g.idx == 4);
+
+   /* One mild window (18,500) holds; two consecutive ones go up. */
+   clock_gov_reset(&g);
+   in = make_in(t, 6000u, 1000u, 1200u);
+   set_wall(&in, 18500u);
+   assert(clock_gov_decide(&g, &in) == 222);
+   assert(g.last_reason != GOV_RSN_UP_FPS);
+   t += GOV_WINDOW_US; in.now_us = t;
+   assert(clock_gov_decide(&g, &in) > 222);
+   assert(g.last_reason == GOV_RSN_UP_FPS);
+
+   /* A severe single window (20,500, ~48.8 FPS) is immediate. */
+   clock_gov_reset(&g);
+   in = make_in(t, 6000u, 1000u, 1200u);
+   set_wall(&in, 20500u);
+   assert(clock_gov_decide(&g, &in) > 222);
+   assert(g.last_reason == GOV_RSN_UP_FPS);
+}
+
+static void test_up_hold_before_scale_down(void)
+{
+   clock_gov_t g;
+   clock_gov_input_t in;
+   unsigned t = 13000000u;
+   unsigned hold_end;
+   int up_idx, i;
+
+   clock_gov_reset(&g);
+   in = make_in(t, 6000u, 1000u, 1200u);
+   set_wall(&in, 20500u);
+   clock_gov_decide(&g, &in);          /* severe: one-window scale-up */
+   up_idx = g.idx;
+   hold_end = g.retry_after_us;
+   assert(up_idx > 4);
+   assert(hold_end != 0u);
+
+   /* 9.5 s of calm: the 10 s hold keeps good_windows at zero. */
+   set_wall(&in, 16683u);
+   for (i = 0; i < 38; i++)
+   {
+      t += GOV_WINDOW_US; in.now_us = t;
+      clock_gov_decide(&g, &in);
+   }
+   assert(g.idx == up_idx);
+   assert(g.good_windows == 0u);
+
+   /* Past the hold, calm counting resumes and it steps down again. */
+   for (i = 0; i < 30; i++)
+   {
+      t += GOV_WINDOW_US; in.now_us = t;
+      clock_gov_decide(&g, &in);
+   }
+   assert(g.idx < up_idx);
+}
+
+static void test_calm_eco_metroid(void)
+{
+   clock_gov_t g;
+   clock_gov_input_t in;
+   unsigned t = 14000000u;
+   int i;
+
+   /* Metroid Fusion Eco, under 50% load, ME bound honest: 5 s of calm
+    * takes 222 -> 166 in one switch (133 would need 26,707 us of ME). */
+   clock_gov_reset(&g);
+   g.idx = g.safe_idx = 4;
+   in = make_in(t, 7800u, 15500u, 16000u);
+   in.eco_mode = 1;
+   in.max_frame_us = 11000u;
+   in.drawn = 30u;
+   set_wall(&in, 17300u);
+   for (i = 0; i < (int)GOV_DOWN_WINDOWS; i++)
+   {
+      t += GOV_WINDOW_US; in.now_us = t;
+      clock_gov_decide(&g, &in);
+   }
+   assert(g.idx == 3);                /* 166 MHz */
+   assert(g.last_reason == GOV_RSN_DOWN);
+   assert(g.probe_until_us != 0u);
+}
+
 static void test_eco_policy_helpers(void)
 {
    eco_state_t e;
@@ -468,6 +569,9 @@ int main(void)
    test_me_wait_and_fps_scale_up();
    test_deep_low_entry_and_guard();
    test_one_shot_scale_down();
+   test_fps_boundary_jitter();
+   test_up_hold_before_scale_down();
+   test_calm_eco_metroid();
    test_eco_policy_helpers();
    printf("PASS: test_clock_gov (probe governor, backoff, Eco pair, ME gap, DFR 299 MHz, ME idle spin, eco_policy)\n");
    return 0;

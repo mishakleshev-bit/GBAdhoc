@@ -2730,6 +2730,44 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 769 440 | md5 `d0c830e27c5ad5ec1520a2486af6ae6a` |
 
+### Шаг 5.8 — Поставка 8: границы окон Eco, двухуровневый FPS-триггер и 10-секундный hold
+
+По `perf_log_v2.csv` (Stage 5.7): в Eco окно 250 ms могло начаться после skip-кадра и закончиться на draw-кадре, то есть содержать лишнюю половину пары. Тогда `250 100 us / 14 = 17 864 us` превышало старый `GOV_FPS_DROP_US = 17 800` и давало 12 ложных `GOV_RSN_UP_FPS` (`222 -> 300`) за 110 s гладкого Mario Kart (`max_frame = 15–16 ms`, 0 статтеров); `262 900 / 15 = 17 527 us` превышало `GOV_STEADY_US = 17 100` и постоянно сбрасывало `good_windows` в Metroid Fusion Eco (<47% нагрузки). После подъёма вне probe `retry_after_us` оставался `0`, поэтому через 5 s снова разрешалось снижение — и цикл повторялся.
+
+- **Порог и hold (`clock_gov.h`)**:
+  - `GOV_FPS_DROP_US` 17 800 -> **18 200** (~54.9 FPS), добавлен `GOV_FPS_SEVERE_US = 20 000` (~50.0 FPS), `GOV_STEADY_US` 17 100 -> **17 500** (~57.1 FPS), `GOV_UP_HOLD_US = 10 000 000`.
+  - В `clock_gov_t` добавлено `fps_drop_windows` (сбрасывается в `clock_gov_reset()`, при ff/link override и после подъёма).
+  - `fps_mild = wall_frame_us > 18 200`, `fps_severe = wall_frame_us > 20 000`; `fps_drop = fps_severe || (fps_drop_windows >= 2)`. Подтверждение probe блокируется уже при `fps_mild`.
+  - Любой подъём вне probe (включая audio/`deadline_misses >= 2`) ставит `retry_after_us = now + 10 s`; экспоненциальный backoff неудачного probe (`8/16/32 s`) не изменён.
+- **Выравнивание окон Eco по draw-кадрам (`loop.inc.c`, только `clock_gov_window_tick()`)**:
+  - В `g_gov_aux` добавлен `last_draw_done`; `is_draw` вычисляется до его обновления, `last_draw_done` синхронизируется и в `gov_reanchor()`.
+  - Первое окно не якорится на skip-кадре; окно, перешедшее 250 ms на skip-кадре, закрывается на следующем draw-кадре (если `el < 350 ms`), так что `in.frames` кратен паре, а `wall_frame_us` не имеет фазового смещения.
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: `stage5.8-$(git rev-parse --short HEAD ...)` (в ELF: `stage5.8-23de969`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov` (обновлён): `PASS` (граничный 17 857 us не даёт `UP_FPS`; один мягкий 18 500 us кадр держит, два подряд дают `UP_FPS`; одиночный 20 500 us — сразу `UP_FPS`; 10 s hold после подъёма не даёт снижения через 5 s; спокойный Eco-профиль Metroid (222 MHz, `main=7800`, `wall=17300`, `max=11000`, честный ME) уходит `222 -> 166` одним переключением за 5 s).
+- `test_batt_osd`: `ok`.
+- `test_me_alpha_noop`: `ok`.
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, **0 отличий без правок lock**; ни один пин не сдвинулся; slack: `fe_head=744`, `fe_common=652`, `fe_tail=0`, `core=0`, `ro=1790`, `frame_loop=1476`).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S: .space repeat count is zero`), `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 704 284 B (образ 13 392 268 B, floor 4 194 304 B), без новых страниц.
+- `gbadhoc_me.prx` **побайтно идентичен** сборке 5.7 (`26433c36…b0f946`): код ME не менялся.
+- В ELF проверена строка `stage5.8-23de969`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `316de879fa92c31e72b1f07b4befff1de161fbbadc4204f2e0a68e4bcf45c28f` |
+| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
+| `gpsp_adhoc.elf` | 7 770 136 | md5 `9da03650572f2670a773f29a239f3ffc` |
+
 
 
 

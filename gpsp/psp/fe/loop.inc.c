@@ -80,6 +80,7 @@ static struct
    unsigned prev_miss;
    unsigned ring_min;
    unsigned switch_grace_until_us;
+   unsigned last_draw_done;
    int      audio_primed;
 } g_gov_aux;
 static clock_gov_miss_t g_gov_miss __attribute__((section(".sbss")));
@@ -106,6 +107,7 @@ static void gov_reanchor(void)
    g_gov_aux.prev_miss = g_gov_miss.total;
    g_gov_aux.prev_au = g_audio_underruns;
    g_gov_aux.ring_min = ~0u;
+   g_gov_aux.last_draw_done = g_perf_totals.draw_done;
    g_gov_snap.valid = 0;
 }
 
@@ -139,7 +141,7 @@ void clock_gov_window_tick(int ff_active, int link_active)
    perf_snapshot_t snap;
    clock_gov_input_t in;
    unsigned el, cur_au, cur_miss, me_div;
-   int eco;
+   int eco, is_draw;
 
    if (!now)
       return;
@@ -157,6 +159,11 @@ void clock_gov_window_tick(int ff_active, int link_active)
       return;
    }
    perf_take_snapshot(&snap, now);
+   /* Eco windows must start and end on a presented (draw) frame: a window
+    * that straddles a skip half-pair reads as a false FPS drop. */
+   is_draw = (snap.totals.draw_done != g_gov_aux.last_draw_done);
+   g_gov_aux.last_draw_done = snap.totals.draw_done;
+   eco = (psp_clock_mode() == PCFG_CLOCK_ECO);
    cur_au = g_audio_underruns;
    /* The pacing counters are zeroed every 600 frames, so accumulate their
     * deltas into one monotonic total instead of subtracting the live sum. */
@@ -164,6 +171,8 @@ void clock_gov_window_tick(int ff_active, int link_active)
    cur_miss = g_gov_miss.total;
    if (!g_gov_snap.valid)
    {
+      if (eco && !is_draw)
+         return;                 /* anchor on the next draw frame */
       g_gov_snap = snap;
       g_gov_aux.prev_au = cur_au;
       g_gov_aux.prev_miss = cur_miss;
@@ -173,6 +182,9 @@ void clock_gov_window_tick(int ff_active, int link_active)
    }
    el = now - g_gov_snap.now_us;
    if (el < GOV_WINDOW_US)
+      return;
+   /* Half a pair of phase jitter: close on the next draw frame instead. */
+   if (eco && !is_draw && el < 350000u)
       return;
    /* Guard against menu/pause stalls or empty windows. */
    if (el > 1500000u || snap.totals.emu_done <= g_gov_snap.totals.emu_done)
@@ -192,7 +204,6 @@ void clock_gov_window_tick(int ff_active, int link_active)
    in.me_wait_us      = (unsigned)(snap.totals.me_wait_us - g_gov_snap.totals.me_wait_us) / in.frames;
    in.max_frame_us    = g_gov_max_frame_us;
    g_gov_max_frame_us = 0;
-   eco = (psp_clock_mode() == PCFG_CLOCK_ECO);
    me_div = clock_gov_me_divisor(in.frames, in.drawn, eco);
    in.me_lo_us        = (unsigned)(snap.totals.me_lower_us - g_gov_snap.totals.me_lower_us) / me_div;
    in.me_hi_us        = (unsigned)(snap.totals.me_upper_us - g_gov_snap.totals.me_upper_us) / me_div;

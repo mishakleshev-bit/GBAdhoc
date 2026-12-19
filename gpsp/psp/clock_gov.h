@@ -27,8 +27,10 @@ extern "C" {
 #define GOV_CONFIRM_US       2000000u  /* 2.0 s probe after a step down */
 #define GOV_BACKOFF_BASE_US  8000000u  /* failed probe: 8 s, 16 s, 32 s */
 #define GOV_ME_GAP_MAX_US    750u      /* ME uncertainty gap threshold */
-#define GOV_FPS_DROP_US      17800u    /* below ~56.2 emulated FPS */
-#define GOV_STEADY_US        17100u    /* solidly at 58.5+ FPS before any drop */
+#define GOV_FPS_DROP_US      18200u    /* ~54.9 FPS: above 250 ms/14 jitter */
+#define GOV_FPS_SEVERE_US    20000u    /* ~50.0 FPS: up in one window */
+#define GOV_STEADY_US        17500u    /* ~57.1 FPS: blocks scale-down */
+#define GOV_UP_HOLD_US       10000000u /* 10 s before calm counting resumes */
 
 /* Why the governor last moved (logged in perf_log_v2.csv). */
 enum
@@ -65,6 +67,7 @@ typedef struct clock_gov_t
    unsigned failed_probes;
    unsigned calm_crit_max_us;   /* worst obs_crit in the calm streak */
    unsigned calm_peak_max_us;   /* worst peak frame in the calm streak */
+   unsigned fps_drop_windows;   /* consecutive mildly-late windows */
    int      last_reason;
 } clock_gov_t;
 
@@ -202,6 +205,7 @@ static inline void clock_gov_reset(clock_gov_t *g)
    g->probe_until_us = 0;
    g->retry_after_us = 0;
    g->failed_probes = 0;
+   g->fps_drop_windows = 0;
    g->last_reason = GOV_RSN_HOLD;
    gov_calm_reset(g);
 }
@@ -211,7 +215,8 @@ int clock_gov_decide(clock_gov_t *g, const clock_gov_input_t *in)
 {
    unsigned budget, obs_main, me_gap, obs_me, obs_wait, obs_total, obs_crit;
    unsigned down_limit, high_limit, target_limit, wall_frame_us;
-   int in_probe, me_reliable, real_miss, high_load, me_stall, fps_drop;
+   int in_probe, me_reliable, real_miss, high_load, me_stall;
+   int fps_mild, fps_severe, fps_drop;
 
    if (in->ff_active || in->link_active)
    {
@@ -219,6 +224,7 @@ int clock_gov_decide(clock_gov_t *g, const clock_gov_input_t *in)
       g->safe_idx = CLOCK_GOV_MAX_IDX;
       g->overload_windows = 0;
       g->probe_until_us = 0;
+      g->fps_drop_windows = 0;
       g->last_reason = GOV_RSN_OVERRIDE;
       gov_calm_reset(g);
       return clock_gov_steps[CLOCK_GOV_MAX_IDX];
@@ -257,7 +263,15 @@ int clock_gov_decide(clock_gov_t *g, const clock_gov_input_t *in)
    real_miss = (in->deadline_misses > 0u) || (in->audio_underruns > 0u);
    me_stall = (!in->eco_mode && in->me_wait_us >= 1500u) ||
               (in->eco_mode && in->me_wait_us >= 2500u);
-   fps_drop = wall_frame_us > GOV_FPS_DROP_US;
+   /* A single 250 ms window can hold an extra half Eco pair: a mild dip
+    * needs two consecutive windows, a severe one is immediate. */
+   fps_mild = wall_frame_us > GOV_FPS_DROP_US;
+   fps_severe = wall_frame_us > GOV_FPS_SEVERE_US;
+   if (fps_mild)
+      g->fps_drop_windows++;
+   else
+      g->fps_drop_windows = 0;
+   fps_drop = fps_severe || (g->fps_drop_windows >= 2u);
    high_load = (obs_total > high_limit) ||
                (me_reliable && in->me_hi_us > high_limit) || me_stall;
 
@@ -267,7 +281,7 @@ int clock_gov_decide(clock_gov_t *g, const clock_gov_input_t *in)
       g->overload_windows = 0;
 
    if (in_probe && gov_time_reached(in->now_us, g->probe_until_us) &&
-       !real_miss && !high_load && !fps_drop)
+       !real_miss && !high_load && !fps_mild)
    {
       g->safe_idx = g->idx;
       g->failed_probes = 0;
@@ -337,6 +351,15 @@ int clock_gov_decide(clock_gov_t *g, const clock_gov_input_t *in)
          if (g->last_reason == GOV_RSN_UP_LOAD &&
              in->max_frame_us > (in->eco_mode ? 34000u : 19500u))
             g->last_reason = GOV_RSN_UP_SPIKE;
+      }
+      g->fps_drop_windows = 0;
+      if (!in_probe)
+      {
+         /* One switch costs 150-250 ms; do not let a calm window 5 s later
+          * pull it straight back down. */
+         g->retry_after_us = in->now_us + GOV_UP_HOLD_US;
+         if (!g->retry_after_us)
+            g->retry_after_us = 1u;
       }
       return clock_gov_steps[g->idx];
    }
