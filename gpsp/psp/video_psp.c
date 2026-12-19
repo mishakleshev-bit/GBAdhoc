@@ -3018,6 +3018,7 @@ static uint8_t    g_ge_ppu_scratch[GE_PPU_SCR_W * GE_PPU_SCR_H]
 static union
 {
    uint16_t bm16[GE_PPU_TEX_W * GE_PPU_TEX_H];
+   uint8_t  raw[GE_PPU_T4_BYTES + GE_PPU_T8_BYTES];
    struct
    {
       uint8_t t4[GE_PPU_T4_BYTES];
@@ -3032,6 +3033,13 @@ static uint16_t   g_ge_slot8[4][1024];
 static int        g_ge_n4, g_ge_n8;
 static ge_ppu_tile g_ge_tiles[GE_PPU_TILE_MAX];
 static uint32_t   g_ge_t4_abgr[256];
+/* This frame's slice of the pool: the two text atlases and the affine maps,
+ * laid out by ge_ppu_pool_layout (Step 4.3b). */
+static uint8_t   *g_ge_t4, *g_ge_t8;
+static int        g_ge_t4_slots, g_ge_t8_slots;
+static uint8_t   *g_ge_affmap[2];      /* BG2's and BG3's materialised map */
+static int        g_ge_affmap_on[2];
+static ge_ppu_aff_vtx g_ge_affv[512];  /* triangle fan vertices per chunk */
 static int        g_ge_words;    /* conservative words in the open list    */
 /* The CLUT the GE holds (GE_CLUT_*), -1 = unknown; see ge_ppu_clut_use. */
 enum { GE_CLUT_BG_T8 = 0, GE_CLUT_BG_T4 = 1, GE_CLUT_OBJ = 2 };
@@ -3170,6 +3178,16 @@ typedef struct ge_clip
    int x0, y0, x1, y1;
 } ge_clip;
 
+/* The affine layer's frame: source size, matrix, and the line reference. */
+typedef struct ge_ppu_afframe
+{
+   int      w, h, wrap;
+   int32_t  pa, pb, pc, pd;
+   int32_t  ref_x, ref_y;            /* at the clip's y0 */
+   const int32_t (*line_ref)[4];     /* the captured per-line reference */
+   int      lx, ly;                 /* its entries for this BG */
+} ge_ppu_afframe;
+
 /* Room in the list for `words` more commands: at the cap, finish and sync
  * this list and open the next one (GU state persists; only the target and
  * scissor have to be re-issued).  gu_list holds 8192 words; the cap leaves
@@ -3279,11 +3297,6 @@ GE_PPU_COMPACT int ge_ppu_apply_abgr(const ge_ppu_log_entry *log, uint32_t from,
 /* A clipped rectangle of the target: the band, cut by a window rect.  Every
  * pass draws inside one and re-issues its scissor after ge_ppu_room, which
  * may restart the list. */
-typedef struct ge_clip
-{
-   int x0, y0, x1, y1;
-} ge_clip;
-
 /* Draw the sprites of priorities [pmin, pmax] that reach `c`.
  * Higher-priority-number sprites (further back) first; inside one priority
  * OAM 127 -> 0, so OAM 0 ends up on top, as on the GBA.  The scissor is the
@@ -3402,6 +3415,99 @@ GE_PPU_COMPACT void ge_ppu_bm_convert(const uint8_t *vram, unsigned page,
    }
 }
 
+/* One fan chunk to the GE. */
+GE_PPU_COMPACT void ge_ppu_aff_submit(const ge_ppu_aff_vtx *v, int n,
+                                      const ge_clip *c)
+{
+   ge_ppu_aff_vtx *d;
+   int i;
+   ge_ppu_room(32 + n * 4);
+   sceGuScissor(c->x0, c->y0, c->x1 - c->x0, c->y1 - c->y0);
+   d = (ge_ppu_aff_vtx *)sceGuGetMemory((unsigned)n * sizeof(*d));
+   for (i = 0; i < n; i++)
+      d[i] = v[i];
+   sceGuDrawArray(GU_TRIANGLES,
+                  GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
+                  n, 0, d);
+}
+
+/* Emit the affine layer's polygons for the clip rect: one a band when the
+ * line reference is the linear step there, else one a line, in fan chunks. */
+GE_PPU_COMPACT void ge_ppu_aff_emit(const ge_ppu_afframe *f, const ge_clip *c)
+{
+   int y, n, cnt = 0, linear = 1;
+   for (y = c->y0 + 1; y < c->y1; y++)
+   {
+      int32_t ex = f->ref_x + (y - c->y0) * f->pb;
+      int32_t ey = f->ref_y + (y - c->y0) * f->pd;
+      int32_t nx = f->line_ref ? f->line_ref[y][f->lx] : ex;
+      int32_t ny = f->line_ref ? f->line_ref[y][f->ly] : ey;
+      if (nx != ex || ny != ey)
+      {
+         linear = 0;
+         break;
+      }
+   }
+   if (linear)
+   {
+      ge_ppu_aff a;
+      a.ref_x = f->ref_x; a.ref_y = f->ref_y;
+      a.pa = f->pa; a.pb = f->pb; a.pc = f->pc; a.pd = f->pd;
+      a.w = f->w; a.h = f->h; a.wrap = f->wrap;
+      n = ge_ppu_aff_poly(&a, c->y0, c->y1, g_ge_affv, 512);
+      if (n > 0)
+         ge_ppu_aff_submit(g_ge_affv, n, c);
+      return;
+   }
+   for (y = c->y0; y < c->y1; y++)
+   {
+      ge_ppu_aff a;
+      a.ref_x = f->line_ref ? f->line_ref[y][f->lx]
+                           : f->ref_x + (y - c->y0) * f->pb;
+      a.ref_y = f->line_ref ? f->line_ref[y][f->ly]
+                           : f->ref_y + (y - c->y0) * f->pd;
+      a.pa = f->pa; a.pb = f->pb; a.pc = f->pc; a.pd = f->pd;
+      a.w = f->w; a.h = f->h; a.wrap = f->wrap;
+      n = ge_ppu_aff_poly(&a, y, y + 1, g_ge_affv + cnt, 512 - cnt);
+      if (n < 0)
+      {
+         ge_ppu_aff_submit(g_ge_affv, cnt, c);
+         cnt = 0;
+         n = ge_ppu_aff_poly(&a, y, y + 1, g_ge_affv, 512);
+      }
+      if (n > 0)
+         cnt += n;
+      if (cnt > 480)
+      {
+         ge_ppu_aff_submit(g_ge_affv, cnt, c);
+         cnt = 0;
+      }
+   }
+   if (cnt)
+      ge_ppu_aff_submit(g_ge_affv, cnt, c);
+}
+
+/* Bind the bitmap BG2 texture: Mode 4's T8 page straight from VRAM, Modes
+ * 3/5's converted GU_PSM_5650 buffer. */
+GE_PPU_COMPACT void ge_ppu_bm_bind(const ge_ppu_plan *plan, const uint8_t *vram,
+                                  unsigned page)
+{
+   if (plan->mode == 4u)
+   {
+      ge_ppu_tex8(vram + page, 240, 256);
+      return;
+   }
+   sceGuEnable(GU_TEXTURE_2D);
+   sceGuTexMode(GU_PSM_5650, 0, 0, GU_FALSE);
+   sceGuTexImage(0, GE_PPU_TEX_W, GE_PPU_TEX_H, GE_PPU_TEX_W,
+                 g_ge_ppu_pool.bm16);
+   sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+   sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
+   sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+   sceGuDisable(GU_ALPHA_TEST);
+   sceGuTexFlush();
+}
+
 /* The Mode 3/5 bitmap quad, rows [y0, y1), from the converted buffer. */
 GE_PPU_COMPACT void ge_ppu_bm_quad(int w, int h, int y0, int y1)
 {
@@ -3409,15 +3515,53 @@ GE_PPU_COMPACT void ge_ppu_bm_quad(int w, int h, int y0, int y1)
       return;
    if (y1 > h)
       y1 = h;
-   sceGuEnable(GU_TEXTURE_2D);
-   sceGuTexMode(GU_PSM_5650, 0, 0, GU_FALSE);
-   sceGuTexImage(0, GE_PPU_TEX_W, GE_PPU_TEX_H, GE_PPU_TEX_W, g_ge_ppu_pool.bm16);
-   sceGuTexFilter(GU_NEAREST, GU_NEAREST);
-   sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
-   sceGuTexWrap(GU_CLAMP, GU_CLAMP);
-   sceGuDisable(GU_ALPHA_TEST);
    sceGuTexFlush();
    sharp_quad(0, y0, w, y1, 0, y0, w, y1);
+}
+
+/* The bitmap BG2 of one clip rect: the plain quad, or the GBA's affine
+ * mapping as a clipped triangle fan (Step 4.3b). */
+GE_PPU_COMPACT void ge_ppu_bm_draw(const ge_ppu_plan *plan, const uint8_t *vram,
+                          unsigned page, const uint16_t (*ir)[GE_PPU_IOREGS],
+                          const int32_t (*affine_line)[4],
+                          const int32_t *affine_seed,
+                          const ge_clip *c, int blend, unsigned eva_col,
+                          unsigned evb_col)
+{
+   int bw = plan->mode == 3u ? 240 : plan->mode == 5u ? 160 : 240;
+   int bh = plan->mode == 5u ? 128 : 160;
+
+   ge_ppu_bm_bind(plan, vram, page);
+   if (!plan->bm_affine)
+   {
+      ge_ppu_bm_quad(bw, bh, c->y0, c->y1);
+      return;
+   }
+   {
+      ge_ppu_afframe f;
+      f.w = bw;
+      f.h = bh;
+      f.wrap = 0;
+      f.pa = (int16_t)ir[0][GE_REG_BG2PA];
+      f.pb = (int16_t)ir[0][GE_REG_BG2PB];
+      f.pc = (int16_t)ir[0][GE_REG_BG2PC];
+      f.pd = (int16_t)ir[0][GE_REG_BG2PD];
+      f.line_ref = affine_line;
+      f.lx = 0;
+      f.ly = 2;
+      f.ref_x = affine_line ? affine_line[c->y0][0]
+                            : affine_seed[0] + c->y0 * f.pb;
+      f.ref_y = affine_line ? affine_line[c->y0][2]
+                            : affine_seed[2] + c->y0 * f.pd;
+      if (blend)
+      {
+         sceGuEnable(GU_BLEND);
+         sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
+      }
+      ge_ppu_aff_emit(&f, c);
+      if (blend)
+         sceGuDisable(GU_BLEND);
+   }
 }
 
 /* Modes 3/5 (Step 4.1; windows and effects 4.3a): per band and window rect,
@@ -3426,6 +3570,9 @@ GE_PPU_COMPACT void ge_ppu_bm_quad(int w, int h, int y0, int y1)
  * it blends into the backdrop when it is the 1st target of an alpha effect. */
 GE_PPU_COMPACT void ge_ppu_bitmap_modes(const ge_ppu_plan *plan,
                                const uint16_t (*ir)[GE_PPU_IOREGS],
+                               const int32_t (*affine_line)[4],
+                               const int32_t *affine_seed,
+                               const uint8_t *vram, unsigned page,
                                const ge_ppu_log_entry *log,
                                unsigned color_mode, const uint16_t *color_lut,
                                uint32_t bg_abgr[256], uint32_t obj_abgr[256],
@@ -3433,8 +3580,6 @@ GE_PPU_COMPACT void ge_ppu_bitmap_modes(const ge_ppu_plan *plan,
                                unsigned evb_col, unsigned evy_col,
                                unsigned inv_col)
 {
-   int bw = plan->mode == 3u ? 240 : 160;
-   int bh = plan->mode == 3u ? 160 : 128;
    int b;
    uint32_t k = plan->bands.k0[0];
 
@@ -3468,15 +3613,8 @@ GE_PPU_COMPACT void ge_ppu_bitmap_modes(const ge_ppu_plan *plan,
             int blend = (wm & 0x20) && plan->bld.apply &&
                         plan->bld.mode == 1 && (plan->bld.t1 & 0x04);
             ge_ppu_room(40);
-            sceGuScissor(c.x0, c.y0, c.x1 - c.x0, c.y1 - c.y0);
-            if (blend)
-            {
-               sceGuEnable(GU_BLEND);
-               sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
-            }
-            ge_ppu_bm_quad(bw, bh, c.y0, c.y1);
-            if (blend)
-               sceGuDisable(GU_BLEND);
+            ge_ppu_bm_draw(plan, vram, page, ir, affine_line, affine_seed, &c,
+                           blend, eva_col, evb_col);
          }
          if (wm & 0x10)
             ge_ppu_obj_pass(1, &c, obj_abgr, eva_col, evb_col, blend_obj);
@@ -3507,7 +3645,7 @@ GE_PPU_COMPACT void ge_ppu_tex_t4(void)
 {
    sceGuEnable(GU_TEXTURE_2D);
    sceGuTexMode(GU_PSM_T4, 0, 0, GU_FALSE);
-   sceGuTexImage(0, 256, 256, 256, g_ge_ppu_pool.atlas.t4);
+   sceGuTexImage(0, 256, 256, 256, g_ge_t4);
    sceGuTexFilter(GU_NEAREST, GU_NEAREST);
    sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
    sceGuTexWrap(GU_CLAMP, GU_CLAMP);
@@ -3518,7 +3656,7 @@ GE_PPU_COMPACT void ge_ppu_tex_t8(void)
 {
    sceGuEnable(GU_TEXTURE_2D);
    sceGuTexMode(GU_PSM_T8, 0, 0, GU_FALSE);
-   sceGuTexImage(0, 256, 256, 256, g_ge_ppu_pool.atlas.t8);
+   sceGuTexImage(0, 256, 256, 256, g_ge_t8);
    sceGuTexFilter(GU_NEAREST, GU_NEAREST);
    sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
    sceGuTexWrap(GU_CLAMP, GU_CLAMP);
@@ -3614,6 +3752,63 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
       sceGuDisable(GU_BLEND);
 }
 
+/* Split the pool for this frame: each affine layer's materialised map first,
+ * then the 4 bpp text atlas, then the 8 bpp one.  Mode 0 keeps its proven
+ * 32K/64K split; with affine maps the text atlases share what is left.
+ * Returns -1 when the frame cannot fit (the caller falls back). */
+GE_PPU_COMPACT int ge_ppu_pool_layout(const ge_ppu_plan *plan)
+{
+   unsigned off = 0;
+   int b, need4 = 0, need8 = 0;
+   for (b = 0; b < 4; b++)
+      if (plan->bg_mask & (1u << b))
+      {
+         if (plan->aff_mask & (1u << b))
+            continue;
+         if (plan->bg_is8bpp[b])
+            need8 = 1;
+         else
+            need4 = 1;
+      }
+   g_ge_affmap[0] = g_ge_affmap[1] = NULL;
+   g_ge_affmap_on[0] = g_ge_affmap_on[1] = 0;
+   for (b = 2; b < 4; b++)
+      if ((plan->aff_mask & (1u << b)) && (plan->bg_mask & (1u << b)))
+      {
+         unsigned sz = (unsigned)(128 << plan->aff_size[b - 2]);
+         g_ge_affmap[b - 2] = g_ge_ppu_pool.raw + off;
+         g_ge_affmap_on[b - 2] = 1;
+         off += sz * sz;
+      }
+   if (off > sizeof(g_ge_ppu_pool))
+      return -1;
+   {
+      unsigned rest = (unsigned)sizeof(g_ge_ppu_pool) - off;
+      unsigned s4 = 0, s8 = 0;
+      if (!g_ge_affmap_on[0] && !g_ge_affmap_on[1])
+      {
+         s4 = need4 ? 32u * 1024u : 0u;
+         s8 = need8 ? 64u * 1024u : 0u;
+      }
+      else if (need4 && need8)
+      {
+         s4 = (rest / 2u) & ~31u;
+         s8 = rest - s4;
+      }
+      else if (need4)
+         s4 = rest;
+      else if (need8)
+         s8 = rest;
+      if (s4 + s8 > rest)
+         return -1;
+      g_ge_t4 = s4 ? g_ge_ppu_pool.raw + off : NULL;
+      g_ge_t8 = s8 ? g_ge_ppu_pool.raw + off + s4 : NULL;
+      g_ge_t4_slots = (int)(s4 / 32u);
+      g_ge_t8_slots = (int)(s8 / 64u);
+   }
+   return 0;
+}
+
 /* Convert every tile the frame references into its atlas slot.  Runs before
  * the display list: the GE reads the atlas while the CPU must not rewrite
  * it.  Returns -1 when an atlas is full (the frame falls back). */
@@ -3642,20 +3837,22 @@ GE_PPU_COMPACT int ge_ppu_atlas_build(const ge_ppu_plan *plan,
          uint8_t *atlas;
          if (!(plan->bg_mask & (1u << bg)))
             continue;
+         if (plan->aff_mask & (1u << bg))
+            continue;             /* affine layers use their own map */
          is8 = plan->bg_is8bpp[bg];
          n = ge_ppu_bg_band(plan, ir, vram, bg, y0, y1, g_ge_tiles,
                             GE_PPU_TILE_MAX);
          if (n < 0)
             return -1;
          slot = is8 ? g_ge_slot8[bg] : g_ge_slot4[bg];
-         atlas = is8 ? g_ge_ppu_pool.atlas.t8 : g_ge_ppu_pool.atlas.t4;
+         atlas = is8 ? g_ge_t8 : g_ge_t4;
          for (t = 0; t < n; t++)
          {
             unsigned tile = g_ge_tiles[t].tile;
             int s;
             if (slot[tile] != 0xFFFF)
                continue;
-            if ((is8 ? g_ge_n8 : g_ge_n4) >= GE_PPU_TILE_SLOTS)
+            if ((is8 ? g_ge_n8 : g_ge_n4) >= (is8 ? g_ge_t8_slots : g_ge_t4_slots))
                return -1;
             s = is8 ? g_ge_n8++ : g_ge_n4++;
             slot[tile] = (uint16_t)s;
@@ -3667,11 +3864,88 @@ GE_PPU_COMPACT int ge_ppu_atlas_build(const ge_ppu_plan *plan,
    return 0;
 }
 
+/* Materialise an affine BG's map (8 bpp entries over 8 bpp tiles) as a
+ * size x size T8 image, row pitch = size. */
+GE_PPU_COMPACT void ge_ppu_aff_map_build(const ge_ppu_plan *plan, int bg,
+                                        const uint8_t *vram)
+{
+   int b = bg - 2;
+   int size = 128 << plan->aff_size[b];
+   int cells = size / 8;
+   uint32_t map_base = (uint32_t)plan->bg_screen_base[bg] * 0x800u;
+   uint32_t char_base = (uint32_t)plan->bg_char_base[bg] * 0x4000u;
+   uint8_t *dst = g_ge_affmap[b];
+   int tx, ty, r, c;
+
+   for (ty = 0; ty < cells; ty++)
+      for (tx = 0; tx < cells; tx++)
+      {
+         unsigned entry = vram[(map_base + (unsigned)ty * (unsigned)cells +
+                                (unsigned)tx) & 0xFFFFu];
+         uint32_t toff = (char_base + entry * 64u) & 0xFFFFu;
+         for (r = 0; r < 8; r++)
+            for (c = 0; c < 8; c++)
+               dst[(unsigned)(ty * 8 + r) * (unsigned)size +
+                   (unsigned)(tx * 8 + c)] =
+                  vram[(toff + (unsigned)r * 8u + (unsigned)c) & 0xFFFFu];
+      }
+}
+
+/* One fan chunk to the GE. */
+/* One affine text BG layer (Mode 1 BG2, Mode 2 BG2/BG3): its materialised map
+ * sampled through the GBA's mapping, interleaved like any other layer. */
+GE_PPU_COMPACT void ge_ppu_aff_bg_layer(const ge_ppu_plan *plan,
+                            const uint16_t (*ir)[GE_PPU_IOREGS],
+                            const int32_t (*affine_line)[4],
+                            const int32_t *affine_seed,
+                            int bg, const ge_clip *c, const uint32_t bg_abgr[256],
+                            int blend, unsigned eva_col, unsigned evb_col)
+{
+   int b = bg - 2, size = 128 << plan->aff_size[b];
+   ge_ppu_afframe f;
+
+   f.w = f.h = size;
+   f.wrap = plan->aff_wrap[b];
+   f.pa = (int16_t)ir[0][GE_REG_BG2PA + b * 8];
+   f.pb = (int16_t)ir[0][GE_REG_BG2PB + b * 8];
+   f.pc = (int16_t)ir[0][GE_REG_BG2PC + b * 8];
+   f.pd = (int16_t)ir[0][GE_REG_BG2PD + b * 8];
+   f.line_ref = affine_line;
+   f.lx = b;
+   f.ly = b + 2;
+   f.ref_x = affine_line ? affine_line[c->y0][f.lx]
+                         : affine_seed[f.lx] + c->y0 * f.pb;
+   f.ref_y = affine_line ? affine_line[c->y0][f.ly]
+                         : affine_seed[f.ly] + c->y0 * f.pd;
+
+   ge_ppu_room(320);
+   ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
+   sceGuEnable(GU_TEXTURE_2D);
+   sceGuTexMode(GU_PSM_T8, 0, 0, GU_FALSE);
+   sceGuTexImage(0, size, size, size, g_ge_affmap[b]);
+   sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+   sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
+   sceGuTexWrap(f.wrap ? GU_REPEAT : GU_CLAMP, f.wrap ? GU_REPEAT : GU_CLAMP);
+   sceGuClutMode(GU_PSM_8888, 0, 0xFFu, 0);
+   sceGuEnable(GU_ALPHA_TEST);
+   sceGuTexFlush();
+   if (blend)
+   {
+      sceGuEnable(GU_BLEND);
+      sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
+   }
+   ge_ppu_aff_emit(&f, c);
+   if (blend)
+      sceGuDisable(GU_BLEND);
+}
+
 /* The whole Mode 0 frame: per band and window rect, the backdrop then every
  * layer back to front, blending the 1st targets of an alpha effect and fading
  * the SFX rects of a white/black one. */
 GE_PPU_COMPACT void ge_ppu_mode0_frame(const ge_ppu_plan *plan,
                               const uint16_t (*ir)[GE_PPU_IOREGS],
+                              const int32_t (*affine_line)[4],
+                              const int32_t *affine_seed,
                               const uint8_t *vram,
                               const ge_ppu_log_entry *log,
                               unsigned color_mode, const uint16_t *color_lut,
@@ -3722,11 +3996,17 @@ GE_PPU_COMPACT void ge_ppu_mode0_frame(const ge_ppu_plan *plan,
                {
                   int bg = order[i];
                   if (wm & (1u << bg))
-                     ge_ppu_bg_layer(plan, ir, vram, bg, &c, bg_abgr,
-                                     (wm & 0x20u) && plan->bld.apply &&
-                                     plan->bld.mode == 1 &&
-                                     (plan->bld.t1 & (1u << bg)),
-                                     eva_col, evb_col);
+                  {
+                     int blend = (wm & 0x20u) && plan->bld.apply &&
+                                 plan->bld.mode == 1 && (plan->bld.t1 & (1u << bg));
+                     if (plan->aff_mask & (1u << bg))
+                        ge_ppu_aff_bg_layer(plan, ir, affine_line, affine_seed,
+                                            bg, &c, bg_abgr, blend, eva_col,
+                                            evb_col);
+                     else
+                        ge_ppu_bg_layer(plan, ir, vram, bg, &c, bg_abgr, blend,
+                                        eva_col, evb_col);
+                  }
                }
             }
          }
@@ -3837,7 +4117,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
     * were built above. */
    if (plan->mode == 4u)
       sceKernelDcacheWritebackRange((void *)(vram + page), 0x9600);
-   else if (plan->mode != 0u)
+   else if (plan->mode >= 3u)
    {
       ge_ppu_bm_convert(vram, plan->mode == 3u ? 0u : (unsigned)page,
                         plan->mode == 3u ? 240 : 160,
@@ -3852,21 +4132,34 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
                                     (unsigned)used_h * GE_PPU_SCR_W);
 
    vid_gu_flush();               /* no list in flight before the GE state */
-   /* Mode 0 fills its tile atlases only now (the previous list may still be
-    * reading them) and before this frame's list starts: the GE may read the
-    * atlas while the CPU must never rewrite it. */
-   if (plan->mode == 0u)
+   /* The tile modes lay their atlases and affine maps out only now (the
+    * previous list may still be reading the old ones) and before this
+    * frame's list starts: the GE may read the pool while the CPU must never
+    * rewrite it afterwards. */
+   if (plan->mode <= 2u)
    {
+      if (ge_ppu_pool_layout(plan) != 0)
+      {
+         if (why) *why = GE_WHY_ATLAS;
+         return 0;
+      }
+      for (b = 2; b < 4; b++)
+         if (g_ge_affmap_on[b - 2])
+         {
+            unsigned sz = (unsigned)(128 << plan->aff_size[b - 2]);
+            ge_ppu_aff_map_build(plan, b, vram);
+            sceKernelDcacheWritebackRange(g_ge_affmap[b - 2], sz * sz);
+         }
       if (ge_ppu_atlas_build(plan, ir, vram) != 0)
       {
          if (why) *why = GE_WHY_ATLAS;
          return 0;
       }
       if (g_ge_n4)
-         sceKernelDcacheWritebackRange(g_ge_ppu_pool.atlas.t4,
+         sceKernelDcacheWritebackRange(g_ge_t4,
                                        ((unsigned)g_ge_n4 + 31u) / 32u * 1024u);
       if (g_ge_n8)
-         sceKernelDcacheWritebackRange(g_ge_ppu_pool.atlas.t8,
+         sceKernelDcacheWritebackRange(g_ge_t8,
                                        ((unsigned)g_ge_n8 + 31u) / 32u * 2048u);
    }
    sceGuStart(GU_DIRECT, gu_next_list());
@@ -3886,15 +4179,18 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
       int blend_obj = plan->bld.apply && plan->bld.mode == 1u &&
                       (plan->bld.t1 & 0x10u);
       full.x0 = 0; full.y0 = 0; full.x1 = 240; full.y1 = 160;
-      if (plan->mode == 0u)
-         ge_ppu_mode0_frame(plan, ir, vram, log, color_mode, color_lut,
-                            bg_abgr, obj_abgr, &bg0_abgr, eva_col, evb_col,
-                            evy_col, inv_col);
+      if (plan->mode == 0u || plan->mode == 1u || plan->mode == 2u)
+         ge_ppu_mode0_frame(plan, ir, (const int32_t (*)[4])affine_line,
+                            (const int32_t *)affine_seed, vram, log,
+                            color_mode, color_lut, bg_abgr, obj_abgr,
+                            &bg0_abgr, eva_col, evb_col, evy_col, inv_col);
       else if (plan->mode != 4u)
-         ge_ppu_bitmap_modes(plan, ir, log, color_mode, color_lut, bg_abgr,
-                             obj_abgr, &bg0_abgr, eva_col, evb_col, evy_col,
-                             inv_col);
-      else if (!plan->obj_pal_varies && !plan->bld.apply &&
+         ge_ppu_bitmap_modes(plan, ir, (const int32_t (*)[4])affine_line,
+                             (const int32_t *)affine_seed, vram,
+                             (unsigned)page, log, color_mode, color_lut,
+                             bg_abgr, obj_abgr, &bg0_abgr, eva_col, evb_col,
+                             evy_col, inv_col);
+      else if (!plan->obj_pal_varies && !plan->bld.apply && !plan->bm_affine &&
                !(ir[0][GE_REG_DISPCNT] & 0x6000u))
       {
          /* FAST LAYERS: the OBJ palette is constant over the frame, so the
@@ -3981,17 +4277,10 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
                               plan->bld.mode == 1u && (plan->bld.t1 & 0x04u);
                   ge_ppu_room(600);
                   ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
-                  ge_ppu_tex8(vram + page, 240, 256);
-                  sceGuTexFlush();
-                  sceGuScissor(c.x0, c.y0, c.x1 - c.x0, c.y1 - c.y0);
-                  if (blend)
-                  {
-                     sceGuEnable(GU_BLEND);
-                     sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, eva_col, evb_col);
-                  }
-                  ge_ppu_bg_quad(c.y0, c.y1);
-                  if (blend)
-                     sceGuDisable(GU_BLEND);
+                  ge_ppu_bm_draw(plan, vram, (unsigned)page, ir,
+                                 (const int32_t (*)[4])affine_line,
+                                 (const int32_t *)affine_seed, &c, blend,
+                                 eva_col, evb_col);
                }
                if (wm & 0x10u)
                   ge_ppu_obj_pass(1, &c, obj_abgr, eva_col, evb_col,

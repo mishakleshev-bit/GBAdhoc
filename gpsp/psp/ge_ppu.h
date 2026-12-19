@@ -43,6 +43,13 @@
  * map walk (ge_ppu_bg_band) is the GBA's 32x32 screenblock layout for all four
  * map sizes; VRAM writes to any byte a visible BG can fetch force a fallback.
  *
+ * AFFINE LAYERS (Step 4.3b): Mode 1's BG2 and Mode 2's BG2/BG3, and BG2 of the
+ * bitmap modes, may use any constant 8.8 matrix; the 24.8 reference is read
+ * per line from the capture (or stepped from the seed).  ge_ppu_aff_poly
+ * turns one band or line into a clipped triangle fan whose linear texture
+ * interpolation lands exactly on the GBA's integer source pixels.  Textured
+ * affine maps are materialised at 128x128 or 256x256; larger ones fall back.
+ *
  * The palette bands: the log carries, for every palette write, the value
  * BEFORE it (old_v, the line-0 side) and from its line on (new_v).  Undoing
  * the log over the line-160 palette recovers line 0's, exactly as video.cc's
@@ -225,6 +232,13 @@ typedef struct ge_ppu_plan
    ge_ppu_obj   obj[128];
    /* Step 4.3a: windows (WIN0/WIN1, OBJWIN still refused) and the effect. */
    ge_ppu_bld   bld;
+   /* Step 4.3b: affine layers.  aff_mask names the BGs drawn affine (bits
+    * 2/3); aff_size/aff_wrap are BG2's and BG3's map size (0..3) and wrap
+    * bit; bm_affine says a bitmap mode's BG2 is not the identity. */
+   uint8_t      aff_mask;
+   uint8_t      aff_size[2];
+   uint8_t      aff_wrap[2];
+   uint8_t      bm_affine;
    /* Mode 0 (Step 4.2a): the four text BG layers, constant over the frame. */
    uint8_t      bg_mask;       /* DISPCNT & 0x0F00 >> 8                 */
    uint8_t      bg_prio[4];
@@ -797,11 +811,12 @@ static inline int ge_ppu_layer_order(const ge_ppu_plan *p, uint8_t *out,
    return n;
 }
 
-/* Mode 0's band split: the palette bands ge_ppu_pal_plan finds, plus a band
- * at every line an ENABLED BG's HOFS or VOFS changes.  Fills p->bands and
- * p->pal0; returns 0, or -1 when the frame needs more than
+/* Mode 0/1's band split: the palette bands ge_ppu_pal_plan finds, plus a band
+ * at every line an enabled TEXT BG's (`scroll_mask`) HOFS or VOFS changes.
+ * Fills p->bands and p->pal0; returns 0, or -1 when the frame needs more than
  * GE_PPU_MODE0_MAX_BANDS (a per-line raster effect falls back to the ME). */
-static inline int ge_ppu_mode0_bands(const ge_ppu_input *in, ge_ppu_plan *p)
+static inline int ge_ppu_mode0_bands(const ge_ppu_input *in, ge_ppu_plan *p,
+                                    unsigned scroll_mask)
 {
    uint8_t hit[GE_PPU_LINES];
    int y, b, nst = 0;
@@ -814,7 +829,7 @@ static inline int ge_ppu_mode0_bands(const ge_ppu_input *in, ge_ppu_plan *p)
    for (y = 1; y < GE_PPU_LINES; y++)
       for (b = 0; b < 4; b++)
       {
-         if (!(p->bg_mask & (1u << b)))
+         if (!(scroll_mask & (1u << b)))
             continue;
          if ((in->ioregs[y][GE_REG_BG0HOFS + 2 * b] & 511u) !=
                 (in->ioregs[y - 1][GE_REG_BG0HOFS + 2 * b] & 511u) ||
@@ -1056,6 +1071,115 @@ static inline int ge_ppu_bld_plan(const ge_ppu_input *in, ge_ppu_plan *p,
    return 0;
 }
 
+/* ---- affine layers (Step 4.3b) ------------------------------------------
+ *
+ * One affine layer at one scanline: the GBA's mapping
+ *   src_x = ref_x + pa * x + pb * (y - y0)   (24.8, screen pixel x)
+ *   src_y = ref_y + pc * x + pd * (y - y0)
+ * with pa..pd the 8.8 matrix and (ref_x, ref_y) the line's 24.8 reference.
+ * The GE samples at pixel CENTRES (x + 0.5); the GBA at integer x.  The
+ * polygon below is built in GBA coordinates -- integer x IS the pixel -- and
+ * shifted by half a pixel only when its vertices are handed to the GE, so the
+ * linear texture interpolation lands exactly on the GBA's source point.
+ */
+typedef struct ge_ppu_aff
+{
+   int32_t ref_x, ref_y;   /* 24.8 at x = 0, this line */
+   int32_t pa, pb, pc, pd; /* 8.8 */
+   int     w, h;          /* source size in pixels */
+   int     wrap;          /* the source repeats instead of clipping */
+} ge_ppu_aff;
+
+typedef struct ge_ppu_aff_vtx
+{
+   float u, v;
+   float x, y;
+} ge_ppu_aff_vtx;
+
+/* Clip the convex polygon (xs, ys) against a*x + b*y + c >= 0. */
+static inline int ge_ppu_clip_half(const float *xs, const float *ys, int n,
+                                   float a, float b, float c,
+                                   float *ox, float *oy)
+{
+   int i, m = 0;
+   for (i = 0; i < n; i++)
+   {
+      int j = (i + 1 == n) ? 0 : i + 1;
+      float ei = a * xs[i] + b * ys[i] + c;
+      float ej = a * xs[j] + b * ys[j] + c;
+      if (ei >= 0.0f)
+      {
+         ox[m] = xs[i];
+         oy[m] = ys[i];
+         m++;
+      }
+      if ((ei >= 0.0f) != (ej >= 0.0f))
+      {
+         float t = ei / (ei - ej);
+         ox[m] = xs[i] + t * (xs[j] - xs[i]);
+         oy[m] = ys[i] + t * (ys[j] - ys[i]);
+         m++;
+      }
+   }
+   return m;
+}
+
+/* The screen band [y0, y1) as a triangle fan for one affine layer: the band
+ * rectangle clipped to the source (unless it wraps), every vertex carrying
+ * its source texture coordinate.  Returns the vertex count, -1 if `cap` is
+ * too small (18 is the most a clipped rect can need). */
+static inline int ge_ppu_aff_poly(const ge_ppu_aff *a, int y0, int y1,
+                                  ge_ppu_aff_vtx *out, int cap)
+{
+   float xs[16], ys[16], tx[16], ty[16], vx[16], vy[16];
+   int n = 4, i, cnt = 0;
+
+   xs[0] = 0;    ys[0] = (float)y0;
+   xs[1] = 240;  ys[1] = (float)y0;
+   xs[2] = 240;  ys[2] = (float)y1;
+   xs[3] = 0;    ys[3] = (float)y1;
+   if (!a->wrap)
+   {
+      /* Half-texel bounds: integer source points 0..w*256-1 stay in. */
+      n = ge_ppu_clip_half(xs, ys, n, (float)a->pa, (float)a->pb,
+                           (float)a->ref_x + 0.5f, tx, ty);
+      n = ge_ppu_clip_half(tx, ty, n, (float)-a->pa, (float)-a->pb,
+                           (float)a->w * 256.0f - 0.5f - (float)a->ref_x,
+                           xs, ys);
+      n = ge_ppu_clip_half(xs, ys, n, (float)a->pc, (float)a->pd,
+                           (float)a->ref_y + 0.5f, tx, ty);
+      n = ge_ppu_clip_half(tx, ty, n, (float)-a->pc, (float)-a->pd,
+                           (float)a->h * 256.0f - 0.5f - (float)a->ref_y,
+                           xs, ys);
+   }
+   if (n < 3)
+      return 0;
+   for (i = 0; i < n; i++)
+   {
+      vx[i] = xs[i] + 0.5f;
+      vy[i] = ys[i] + 0.5f;
+      tx[i] = ((float)a->pa * xs[i] + (float)a->pb * ys[i] +
+               (float)a->ref_x) / 256.0f;
+      ty[i] = ((float)a->pc * xs[i] + (float)a->pd * ys[i] +
+               (float)a->ref_y) / 256.0f;
+   }
+   for (i = 1; i + 1 < n; i++)
+   {
+      if (cnt + 3 > cap)
+         return -1;
+      out[cnt].u = tx[0]; out[cnt].v = ty[0];
+      out[cnt].x = vx[0]; out[cnt].y = vy[0];
+      cnt++;
+      out[cnt].u = tx[i]; out[cnt].v = ty[i];
+      out[cnt].x = vx[i]; out[cnt].y = vy[i];
+      cnt++;
+      out[cnt].u = tx[i + 1]; out[cnt].v = ty[i + 1];
+      out[cnt].x = vx[i + 1]; out[cnt].y = vy[i + 1];
+      cnt++;
+   }
+   return cnt;
+}
+
 /* THE CHECK: fill *plan and return the GE_WHY_* mask (0 = draw it on the GE).
  * Reads only the capture and the line-160 memory; no PSP call. */
 GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
@@ -1070,9 +1194,10 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
    d0 = in->ioregs[0][GE_REG_DISPCNT];
    mode = d0 & 7u;
    plan->mode = (uint8_t)mode;
-   if (mode != 0u && mode != 3u && mode != 4u && mode != 5u)
+   if (mode > 5u)
       why |= GE_WHY_MODE;
-   /* Mode 0's four layers, read from line 0 (BGxCNT is required constant). */
+   /* The tile modes' four layers, read from line 0 (BGxCNT is required
+    * constant).  In Mode 1 only BG2 is affine; in Mode 2 only BG2/BG3. */
    plan->bg_mask = (uint8_t)((d0 >> 8) & 0x0Fu);
    for (b = 0; b < 4; b++)
    {
@@ -1083,6 +1208,19 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
       plan->bg_screen_size[b] = (uint8_t)((cnt >> 14) & 3u);
       plan->bg_is8bpp[b] = (uint8_t)((cnt >> 7) & 1u);
    }
+   plan->aff_mask = (uint8_t)(mode == 1u ? 0x04u : mode == 2u ? 0x0Cu : 0u);
+   for (b = 0; b < 2; b++)
+   {
+      plan->aff_size[b] = plan->bg_screen_size[b + 2];
+      plan->aff_wrap[b] = (uint8_t)((in->ioregs[0][GE_REG_BG2CNT + b] >> 13) & 1u);
+   }
+   plan->bm_affine = 0;
+   for (y = 0; y < GE_PPU_LINES && mode >= 3u; y++)
+      if (in->ioregs[y][GE_REG_BG2PA] != 0x0100u ||
+          in->ioregs[y][GE_REG_BG2PB] != 0u ||
+          in->ioregs[y][GE_REG_BG2PC] != 0u ||
+          in->ioregs[y][GE_REG_BG2PD] != 0x0100u)
+         plan->bm_affine = 1;
    for (y = 0; y < GE_PPU_LINES; y++)
    {
       const uint16_t *r = in->ioregs[y];
@@ -1108,10 +1246,11 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
          why |= GE_WHY_OBJ_DISPCNT;        /* OBJ enabled mid-frame  */
       if ((d ^ d0) & 0x0040u)
          why |= GE_WHY_OBJ_DISPCNT;        /* 1D/2D mapping changed  */
-      if (mode == 0u)
+      if (mode < 3u)
       {
-         /* The enable mask and every enabled BG's control word hold; its
-          * mosaic is off (per-line HOFS/VOFS is the one thing followed). */
+         /* The tile modes: the enable mask and every enabled BG's control
+          * word hold; mosaic is off (per-line HOFS/VOFS of a text BG is the
+          * one thing followed, and affine references are read per line). */
          if ((d ^ d0) & 0x0F00u)
             why |= GE_WHY_BG_CNT;
          for (b = 0; b < 4; b++)
@@ -1121,29 +1260,37 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
          for (b = 0; b < 4; b++)
             if ((d0 & (0x0100u << b)) && (r[GE_REG_BG0CNT + b] & 0x40u))
                why |= GE_WHY_MOSAIC;
+         for (b = 2; b < 4; b++)
+            if (plan->aff_mask & (1u << b))
+            {
+               int o = (b - 2) * 8;
+               if (r[GE_REG_BG2PA + o] != in->ioregs[0][GE_REG_BG2PA + o] ||
+                   r[GE_REG_BG2PB + o] != in->ioregs[0][GE_REG_BG2PB + o] ||
+                   r[GE_REG_BG2PC + o] != in->ioregs[0][GE_REG_BG2PC + o] ||
+                   r[GE_REG_BG2PD + o] != in->ioregs[0][GE_REG_BG2PD + o])
+                  why |= GE_WHY_AFFINE;
+            }
       }
       else
       {
-         /* The bitmap modes all draw BG2, with an identity affine mapping.
-          * Mode 3's bitmap is fixed at 0x0000; Modes 4/5 show one page. */
+         /* The bitmap modes all draw BG2.  Mode 3's bitmap is fixed at
+          * 0x0000; Modes 4/5 show one page.  BG2's affine matrix (PA-PD)
+          * must hold; the reference may move every line. */
          if (!(d & 0x0400u))
             why |= GE_WHY_BG2;
          if (mode != 3u && ((d ^ d0) & 0x0010u))
             why |= GE_WHY_MODE;            /* the bitmap page changed */
          if (r[GE_REG_BG2CNT] & 0x40u)
             why |= GE_WHY_MOSAIC;
-         if (r[GE_REG_BG2PA] != 0x0100u || r[GE_REG_BG2PB] != 0u ||
-             r[GE_REG_BG2PC] != 0u || r[GE_REG_BG2PD] != 0x0100u)
-            why |= GE_WHY_AFFINE;
-         if (in->affine_line &&
-             (in->affine_line[y][0] != 0 || in->affine_line[y][2] != (y << 8)))
+         if (r[GE_REG_BG2PA] != in->ioregs[0][GE_REG_BG2PA] ||
+             r[GE_REG_BG2PB] != in->ioregs[0][GE_REG_BG2PB] ||
+             r[GE_REG_BG2PC] != in->ioregs[0][GE_REG_BG2PC] ||
+             r[GE_REG_BG2PD] != in->ioregs[0][GE_REG_BG2PD])
             why |= GE_WHY_AFFINE;
       }
       if ((r[GE_REG_BLDCNT] & 0xC0u) && bld_line == GE_PPU_LINES)
          bld_line = y;
    }
-   if (mode != 0u && (in->affine_seed[0] != 0 || in->affine_seed[2] != 0))
-      why |= GE_WHY_AFFINE;
 
    plan->obj_pal_varies = 0;
    plan->pal0_moves = 0;
@@ -1155,7 +1302,7 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
       if (region == GE_LOG_VRAM)
       {
          uint32_t bo = idx * 4u;
-         if (mode == 0u)
+         if (mode < 3u)
          {
             /* Every byte a visible BG can fetch (char data and map, the BG
              * area wrapping at 64 KiB) forces a fallback. */
@@ -1165,11 +1312,21 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
                if (!(plan->bg_mask & (1u << b)) || bo >= 0x10000u)
                   continue;
                cb = (uint32_t)plan->bg_char_base[b] * 0x4000u;
-               sz = plan->bg_is8bpp[b] ? 0x10000u : 0x8000u;
+               if (plan->aff_mask & (1u << b))
+               {
+                  /* 8 bpp tiles: the whole 64 KiB char area can be read */
+                  sz = 0x10000u;
+                  nb = (uint32_t)(128 << plan->aff_size[b - 2]) *
+                       (uint32_t)(128 << plan->aff_size[b - 2]);
+               }
+               else
+               {
+                  sz = plan->bg_is8bpp[b] ? 0x10000u : 0x8000u;
+                  nb = (uint32_t)ge_ppu_sb_blocks[plan->bg_screen_size[b]] * 0x800u;
+               }
                if (((bo - cb) & 0xFFFFu) < sz)
                   why |= GE_WHY_VRAMLOG;
                sb = (uint32_t)plan->bg_screen_base[b] * 0x800u;
-               nb = (uint32_t)ge_ppu_sb_blocks[plan->bg_screen_size[b]] * 0x800u;
                if (((bo - sb) & 0xFFFFu) < nb)
                   why |= GE_WHY_VRAMLOG;
             }
@@ -1201,14 +1358,24 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
    plan->obj_1d = (d0 & 0x0040u) != 0;
    plan->obj_on = (d0 & 0x1000u) != 0;
    plan->st_obj = 0;
-   if (mode == 0u)
+   if (mode == 0u || mode == 1u)
    {
-      if (ge_ppu_mode0_bands(in, plan) != 0)
+      /* Only text BGs scroll: Mode 1's BG0/BG1 (BG2 is affine). */
+      unsigned sm = mode == 0u ? (unsigned)plan->bg_mask
+                               : (unsigned)(plan->bg_mask & 0x03u);
+      if (ge_ppu_mode0_bands(in, plan, sm) != 0)
          why |= GE_WHY_BANDS;
    }
    else
       ge_ppu_pal_plan(in->log, in->log_n, in->palette, &plan->bands,
                       plan->pal0);
+   /* A 512x512 or 1024x1024 affine map does not fit the GE pool (Step
+    * 4.3b supports 128x128 and 256x256): fall back cleanly. */
+   if (mode == 1u || mode == 2u)
+      for (b = 2; b < 4; b++)
+         if ((plan->aff_mask & (1u << b)) && (plan->bg_mask & (1u << b)) &&
+             plan->aff_size[b - 2] > 1u)
+            why |= GE_WHY_ATLAS;
 
    plan->nobj = 0;
    if (plan->obj_on)

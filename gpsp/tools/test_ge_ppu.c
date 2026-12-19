@@ -236,13 +236,13 @@ static void test_reg_refusals(void)
    CHECK(check(0, 0) == GE_WHY_BLD && plan.bldc == 0x2044, "line 0 refusal");
    setup();
    ioregs[50][GE_REG_BG2PA] = 0x0080;
-   CHECK(check(0, 0) == GE_WHY_AFFINE, "scaled BG2 accepted");
+   CHECK(check(0, 0) == GE_WHY_AFFINE, "a mid-frame BG2PA change accepted");
    setup();
    affine_line[77][2] += 0x100;
-   CHECK(check(0, 0) == GE_WHY_AFFINE, "per-line Y reload accepted");
+   CHECK(check(0, 0) == 0, "per-line Y reload refused");
    setup();
    affine_seed[0] = 0x100;
-   CHECK(check(0, 0) == GE_WHY_AFFINE, "BG2X seed accepted");
+   CHECK(check(0, 0) == 0, "BG2X seed refused");
 }
 
 static void test_obj_refusals(void)
@@ -1270,6 +1270,239 @@ static void test_bld(void)
 }
 
 
+/* ---- affine layers (Step 4.3b) ------------------------------------------- */
+
+/* Rasterize the triangle fan as the GE does (pixel centres, linear UV,
+ * nearest sampling with clamp or repeat) and compare every pixel against the
+ * GBA's own integer sample. */
+static int tex_floor(float f)
+{
+   int i = (int)f;
+   return (f < (float)i) ? i - 1 : i;
+}
+
+static void ge_model_poly(const ge_ppu_aff_vtx *v, int n, int wrap, int w, int h,
+                          int *out)
+{
+   int i, x, y;
+   for (i = 0; i < 240 * 160; i++)
+      out[i] = -1;
+   for (i = 0; i + 2 < n; i += 3)
+   {
+      const ge_ppu_aff_vtx *a = &v[i], *b = &v[i + 1], *c = &v[i + 2];
+      double area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
+      int x0 = (int)a->x, x1 = (int)a->x, y0 = (int)a->y, y1 = (int)a->y;
+      if ((int)b->x < x0) x0 = (int)b->x;
+      if ((int)c->x < x0) x0 = (int)c->x;
+      if ((int)b->x > x1) x1 = (int)b->x;
+      if ((int)c->x > x1) x1 = (int)c->x;
+      if ((int)b->y < y0) y0 = (int)b->y;
+      if ((int)c->y < y0) y0 = (int)c->y;
+      if ((int)b->y > y1) y1 = (int)b->y;
+      if ((int)c->y > y1) y1 = (int)c->y;
+      x1++;
+      y1++;
+      if (x0 < 0) x0 = 0;
+      if (y0 < 0) y0 = 0;
+      if (x1 > 240) x1 = 240;
+      if (y1 > 160) y1 = 160;
+      if (area == 0.0f)
+         continue;
+      for (y = y0; y < y1; y++)
+         for (x = x0; x < x1; x++)
+         {
+            double px = x + 0.5, py = y + 0.5;
+            double wa = ((b->x - px) * (c->y - py) - (b->y - py) * (c->x - px)) / area;
+            double wb = ((c->x - px) * (a->y - py) - (c->y - py) * (a->x - px)) / area;
+            double wc = 1.0 - wa - wb;
+            double u, vv;
+            int tu, tv;
+            if (wa < -1e-6 || wb < -1e-6 || wc < -1e-6)
+               continue;
+            u = wa * a->u + wb * b->u + wc * c->u;
+            vv = wa * a->v + wb * b->v + wc * c->v;
+            /* The test's float interpolation can land a hair under an exact
+             * integer texel; the GE's fixed-point interpolator lands on it. */
+            tu = tex_floor((float)(u + 1e-4));
+            tv = tex_floor((float)(vv + 1e-4));
+            if (wrap)
+            {
+               tu &= w - 1;
+               tv &= h - 1;
+            }
+            else
+            {
+               if (tu < 0) tu = 0;
+               if (tv < 0) tv = 0;
+               if (tu >= w) tu = w - 1;
+               if (tv >= h) tv = h - 1;
+            }
+            out[y * 240 + x] = tv * w + tu;
+         }
+   }
+}
+
+static void test_affine_poly(void)
+{
+   static const struct { int pa, pb, pc, pd, rx, ry, w, h, wrap; } cases[] = {
+      { 256, 0, 0, 256, 0, 0, 240, 160, 0 },                  /* 1:1 */
+      { 128, 0, 0, 128, 0, 0, 240, 160, 0 },                  /* 2x in */
+      { 512, 0, 0, 512, -(100 << 8), -(50 << 8), 240, 160, 0 }, /* 2x out */
+      { 256, 40, -40, 256, 60 << 8, 20 << 8, 240, 160, 0 },   /* rotated */
+      { -256, 0, 0, 256, 239 << 8, 0, 240, 160, 0 },          /* h flip */
+      { 256, 0, 0, 256, 0, 0, 128, 128, 1 },                  /* wrap */
+      { 200, 30, -30, 200, 900 << 8, -(300 << 8), 128, 128, 1 },
+      { 310, 90, -70, 280, -(400 << 8), 500 << 8, 256, 256, 1 },
+   };
+   static int got[240 * 160];
+   unsigned i;
+   int x, y;
+   for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+   {
+      ge_ppu_aff a;
+      ge_ppu_aff_vtx v[32];
+      int n;
+      a.ref_x = cases[i].rx; a.ref_y = cases[i].ry;
+      a.pa = cases[i].pa; a.pb = cases[i].pb;
+      a.pc = cases[i].pc; a.pd = cases[i].pd;
+      a.w = cases[i].w; a.h = cases[i].h;
+      a.wrap = cases[i].wrap;
+      n = ge_ppu_aff_poly(&a, 0, GE_PPU_LINES, v, 32);
+      CHECK(n > 0, "affine polygon is empty");
+      ge_model_poly(v, n, a.wrap, a.w, a.h, got);
+      for (y = 0; y < GE_PPU_LINES; y++)
+         for (x = 0; x < 240; x++)
+         {
+            int sx = a.ref_x + a.pa * x + a.pb * y;
+            int sy = a.ref_y + a.pc * x + a.pd * y;
+            int want = -1;
+            if (a.wrap)
+               want = ((sy >> 8) & (a.h - 1)) * a.w + ((sx >> 8) & (a.w - 1));
+            else if (sx >= 0 && sy >= 0 && (sx >> 8) < a.w && (sy >> 8) < a.h)
+               want = (sy >> 8) * a.w + (sx >> 8);
+            CHECK(got[y * 240 + x] == want, "affine polygon pixel differs");
+         }
+   }
+}
+
+
+/* ---- affine tile BGs and bitmap affine (Step 4.3b) ----------------------- */
+
+static void test_affine_modes_plan(void)
+{
+   int y;
+   /* Mode 1: text BG0 + affine BG2 */
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x0501;
+      ioregs[y][GE_REG_BG0CNT] = 0x0000;
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x4000 | (1 << 8));
+      ioregs[y][GE_REG_BG2PA] = 0x0100;
+      ioregs[y][GE_REG_BG2PD] = 0x0100;
+   }
+   CHECK(check(0, 0) == 0, "Mode 1 refused");
+   CHECK(plan.mode == 1 && plan.aff_mask == 0x04 && plan.aff_size[0] == 1,
+         "Mode 1 affine metadata");
+   /* A 512x512 map does not fit the pool. */
+   ioregs[0][GE_REG_BG2CNT] = (uint16_t)(0x8000 | (1 << 8));
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG2CNT] = ioregs[0][GE_REG_BG2CNT];
+   CHECK(check(0, 0) == GE_WHY_ATLAS, "a 512 affine map accepted");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x4000 | (1 << 8));
+   /* The affine matrix must hold; the reference may move per line. */
+   ioregs[50][GE_REG_BG2PA] = 0x0080;
+   CHECK(check(0, 0) == GE_WHY_AFFINE, "a mid-frame affine matrix accepted");
+   ioregs[50][GE_REG_BG2PA] = 0x0100;
+   affine_line[77][0] += 0x40;
+   CHECK(check(0, 0) == 0, "a per-line affine reference refused");
+   CHECK(plan.bands.n == 1, "an affine reference split a band");
+   /* Text scroll still splits; the affine BG's HOFS does not. */
+   ioregs[60][GE_REG_BG0HOFS] = 9;
+   for (y = 60; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = 9;
+   CHECK(check(0, 0) == 0 && plan.bands.n == 2 && plan.bands.y0[1] == 60,
+         "text scroll band in Mode 1");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = 0;
+   for (y = 70; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG2HOFS] = 21;
+   CHECK(check(0, 0) == 0 && plan.bands.n == 1,
+         "the affine BG's HOFS split a band");
+   /* The map and char data are live VRAM: writes there refuse. */
+   entry(40, GE_LOG_VRAM, 0x1000 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "affine char write ignored");
+   entry(40, GE_LOG_VRAM, 0x9000 / 4, 0, 0);
+   CHECK(check(1, 0) == GE_WHY_VRAMLOG, "affine map write ignored");
+
+   /* Mode 2: affine BG2 + affine BG3 */
+   setup();
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_DISPCNT] = 0x0C02;
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)((2 << 8) | 1);
+      ioregs[y][GE_REG_BG3CNT] = (uint16_t)(0x4000 | (4 << 8) | 2);
+      ioregs[y][GE_REG_BG2PA] = 0x00B0;
+      ioregs[y][GE_REG_BG2PC] = -(0x20);
+      ioregs[y][GE_REG_BG3PD] = 0x0120;
+      affine_line[y][0] = y << 7;
+      affine_line[y][1] = 0x1000 - y * 0x30;
+      affine_line[y][2] = 0;
+      affine_line[y][3] = y << 8;
+   }
+   CHECK(check(0, 0) == 0, "Mode 2 refused");
+   CHECK(plan.mode == 2 && plan.aff_mask == 0x0C && plan.bg_mask == 0x0C,
+         "Mode 2 metadata");
+   CHECK(plan.bands.n == 1, "Mode 2 should need one band");
+   /* A palette write still bands it. */
+   logbuf[0].tag = 30 | (GE_LOG_PAL << 8);
+   logbuf[0].old_v = 0x100;
+   logbuf[0].new_v = 0x200;
+   CHECK(check(1, 0) == 0 && plan.bands.n == 2 && plan.bands.y0[1] == 30,
+         "Mode 2 palette band");
+}
+
+static void test_affine_bitmap(void)
+{
+   static int got[240 * 160];
+   int y, x;
+   ge_ppu_aff a;
+   ge_ppu_aff_vtx v[32];
+   int n;
+   setup_mode(4, 0);
+   for (y = 0; y < GE_PPU_LINES; y++)
+   {
+      ioregs[y][GE_REG_BG2PA] = 0x0080;     /* 2x zoom in */
+      ioregs[y][GE_REG_BG2PD] = 0x0080;
+      affine_line[y][0] = 0x1000 + y * 0x20;
+      affine_line[y][2] = 0x0800;
+   }
+   CHECK(check(0, 0) == 0, "scaled Mode 4 refused");
+   CHECK(plan.bm_affine == 1, "scaled Mode 4 not marked affine");
+   ioregs[50][GE_REG_BG2PB] = 0x10;
+   CHECK(check(0, 0) == GE_WHY_AFFINE, "a mid-frame BG2PB change accepted");
+   ioregs[50][GE_REG_BG2PB] = 0;
+   /* The polygon for one band samples exactly the GBA's bitmap pixels. */
+   a.pa = 0x0080; a.pb = 0; a.pc = 0; a.pd = 0x0080;
+   a.ref_x = 0x1000; a.ref_y = 0x0800;
+   a.w = 240; a.h = 160; a.wrap = 0;
+   n = ge_ppu_aff_poly(&a, 0, GE_PPU_LINES, v, 32);
+   CHECK(n > 0, "bitmap affine polygon empty");
+   ge_model_poly(v, n, 0, 240, 160, got);
+   for (y = 0; y < GE_PPU_LINES; y++)
+      for (x = 0; x < 240; x++)
+      {
+         int sx = a.ref_x + a.pa * x;
+         int sy = a.ref_y + a.pd * y;
+         int want = -1;
+         if (sx >= 0 && sy >= 0 && (sx >> 8) < 240 && (sy >> 8) < 160)
+            want = (sy >> 8) * 240 + (sx >> 8);
+         CHECK(got[y * 240 + x] == want, "bitmap affine pixel differs");
+      }
+}
+
+
 int main(void)
 {
    test_clean();
@@ -1291,6 +1524,9 @@ int main(void)
    test_mode0_compose();
    test_windows();
    test_bld();
+   test_affine_poly();
+   test_affine_modes_plan();
+   test_affine_bitmap();
    test_decode();
    test_affine_decode();
    test_fast_decode_matches();
@@ -1301,6 +1537,7 @@ int main(void)
       return 1;
    }
    printf("test_ge_ppu: ok (Mode 0/3/4/5 plan, palette bands, log regions, "
-          "OBJ parse/decode, affine OBJ, scratch, bitmap colour, tile walk)\n");
+          "OBJ parse/decode, affine OBJ, scratch, bitmap colour, tile walk, "
+          "windows, colour effects, affine layers)\n");
    return 0;
 }
