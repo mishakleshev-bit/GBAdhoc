@@ -682,7 +682,8 @@ static inline int ge_ppu_vram_range(uint32_t b, uint32_t base, uint32_t bytes)
  * into.  video_psp.c turns those tiles into GE sprites; test_ge_ppu.c
  * rasterizes them and compares against video.cc's own rules.
  */
-#define GE_PPU_MODE0_MAX_BANDS 4
+#define GE_PPU_MODE0_MAX_BANDS 16
+#define GE_PPU_AFF_MAX_BANDS   2   /* Mode 1/2: stay on ME for >2-band splits */
 #define GE_PPU_TILE_MAX 704      /* a 160-line band: 32 columns x 21 rows + 1 */
 #define GE_PPU_OBJ_LAYER 0x10    /* layer order marker: OBJ of priority n   */
 
@@ -1431,22 +1432,23 @@ GE_PPU_COMPACT uint32_t ge_ppu_check(const ge_ppu_input *in,
       /* Only text BGs scroll: Mode 1's BG0/BG1 (BG2 is affine). */
       unsigned sm = mode == 0u ? (unsigned)plan->bg_mask
                                : (unsigned)(plan->bg_mask & 0x03u);
-      if (ge_ppu_mode0_bands(in, plan, sm) != 0)
+      if (ge_ppu_mode0_bands(in, plan, sm) != 0 ||
+          (mode == 1u && plan->bands.n > GE_PPU_AFF_MAX_BANDS))
          why |= GE_WHY_BANDS;
    }
    else
    {
       ge_ppu_pal_plan(in->log, in->log_n, in->palette, &plan->bands,
                       plan->pal0);
-      if (mode == 2u && plan->bands.n > GE_PPU_MODE0_MAX_BANDS)
+      if (mode == 2u && plan->bands.n > GE_PPU_AFF_MAX_BANDS)
          why |= GE_WHY_BANDS;
    }
-   /* A 512x512 or 1024x1024 affine map does not fit the GE pool (Step
-    * 4.3b supports 128x128 and 256x256): fall back cleanly. */
+   /* Step 4.5: on PSP Street (222 MHz), materializing 256x256+ affine maps on
+    * the Main CPU is slower than the ME renderer; keep only 128x128 on GE. */
    if (mode == 1u || mode == 2u)
       for (b = 2; b < 4; b++)
          if ((plan->aff_mask & (1u << b)) && (plan->bg_mask & (1u << b)) &&
-             plan->aff_size[b - 2] > 1u)
+             plan->aff_size[b - 2] >= 1u)
             why |= GE_WHY_ATLAS;
 
    plan->nobj = 0;

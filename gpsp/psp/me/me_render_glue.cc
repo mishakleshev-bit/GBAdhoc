@@ -265,7 +265,7 @@ extern "C" unsigned int me_render_run(volatile me_mbox *mb, unsigned int seq)
    else
    {
       me_inv(d->vram & ~0x40000000u, 1024 * 96);
-      memcpy(me_work_vram, (const void *)(d->vram & ~0x40000000u), 1024 * 96);
+      me_copy_span(me_work_vram, (const void *)(d->vram & ~0x40000000u), 1024 * 96);
    }
    me_inv(d->oam     & ~0x40000000u, 512 * 2);
    me_copy_span(oam_ram, (const void *)(d->oam & ~0x40000000u), 512 * 2);

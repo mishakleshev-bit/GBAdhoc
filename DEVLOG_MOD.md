@@ -2278,6 +2278,59 @@ Docker `gcc:13`: `test_ge_ppu` ok (`-std=c99 -O2 -Wall -Wextra -Werror`),
 | `EBOOT.PBP` | 3 432 445 | `4c6885ecfee5307427e958f42190d6040e171ccc8f00bb8dd86afbd9f711a4e3` |
 | `gbadhoc_me.prx` | 144 802 | `9350665e6ee5229a55dff723531e095c3132ee83ce1d41f2a31860c97fd84949` |
 
+## Шаг 4.5 - умная маршрутизация GE (Mode 0 vs Mode 1/2) и ускорение ME-рендерера (`gbadhoc_me.prx`)
+
+- **Умная маршрутизация GE (`gpsp/psp/ge_ppu.h`, `gpsp/tools/build.sh`)**:
+  - `GE_PPU_MODE0_MAX_BANDS` возвращён к `16` для **Mode 0** (Metroid Fusion
+    остаётся на GE при 57 `drw_fps` вместо отката на ME при 27 `drw_fps`).
+  - Добавлен `GE_PPU_AFF_MAX_BANDS = 2` для **Mode 1 и Mode 2**: если
+    `plan->bands.n > 2` — откат на ME (`GE_WHY_BANDS`).
+  - Для **Mode 1 и Mode 2** порог `aff_size` снижен с `> 1u` до `>= 1u`
+    (`GE_WHY_ATLAS`): аффинные карты 256×256 и больше остаются на ME (на
+    222 МГц Main CPU их материализация роняет Golden Sun с 51 до 27–33 FPS),
+    на GE остаются только 128×128 с `<= 2` полосами.
+  - `PERF_TAG` в `tools/build.sh` обновлён до
+    `step4.5-$(git rev-parse --short HEAD 2>/dev/null || echo "$BUILD_VERSION")`
+    (в ELF: `step4.5-2bc0c4a`).
+- **Ускорение программного ME-рендерера (`gpsp/video.cc`, `gpsp/psp/me/me_render_glue.cc`)**:
+  - Под `#ifdef ME_PRX_BUILD` в `video.cc` добавлен макрос
+    `ME_HOT __attribute__((optimize("O2")))` (пустой для основного EBOOT,
+    поэтому `gpsp_libretro_psp1.a` и `layout.lock` не затронуты). Помечены
+    горячие внутренние циклы: `render_scanline_text_fast`,
+    `render_affine_background`, `render_object`, `merge_blend`,
+    `merge_brightness`. Холодный/редкий код (mosaic, dispatch, windowobj)
+    оставлен на `-Os`.
+  - В `me_replay_lines()` под `#ifdef ME_PRX_BUILD` 160 вызовов `memcpy` на
+    кадр для копирования `io_registers` (128 Б) заменены на встроенный цикл
+    по `u32` (с fallback на `memcpy` при невыровненных указателях).
+  - В `me_render_glue.cc` полная перезапись VRAM mirror (96 КБ при
+    `!d->vram_clean`, включая каждый ME-кадр после GE-кадра) переведена с
+    `memcpy` на `me_copy_span` (`cache 0x18` Create Dirty Exclusive +
+    выровненные 16-словные строки).
+
+Дельта `.text` (закреплённый `pspdev/pspdev`, `ME_CATCH=1`):
+- `video.o`: `107 518 -> 120 182 B` (`+12 664 B`, `+11.8%`). При этом
+  `render_scanline_text` уменьшилась с `~2.4 KB` до `~0.85 KB` (холодный
+  mosaic отделился от горячего `render_scanline_text_fast` `~1.5 KB` на
+  специализацию); `render_affine_background` выросла лишь на `~16–48 B` на
+  специализацию; `merge_brightness` `160–184 B`.
+- `gbadhoc_me.elf`: `123 204 -> 135 792 B` (`+12 588 B`).
+
+Тесты (Docker `gcc:13`): `test_ge_ppu` обновлен под Mode 0 (лимит 16) и
+Mode 1/2 (лимит 2 полосы, макс. 128×128) — ok (`-std=c99 -O2 -Wall -Wextra -Werror`);
+`test_scale2x` PASS (pre-existing warning `r_clamp` unused);
+`run_ff_tests.py` PASS (12/12 мутантов); `ci_greps.py --rules R6` green (`0` нарушений).
+
+Чистая release-сборка (закреплённый образ, `EBOOT.PBP` + `gbadhoc_me.prx`):
+`release:ok` (77 записей, 0 отличий, правка `layout.lock` не потребовалась),
+`abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++.
+Свободная куча PSP-1000: 10 761 628 B (образ 13 334 924 B, floor 4 194 304 B).
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `3ae6afb739d7a7c95ac0d245df196e789bff79198ac082dfd2a86c3c530ae816` |
+| `gbadhoc_me.prx` | 156 786 | `b999d9bdb341b4b8c57923363a12245aba880375e10094fb63f4c0ade8723cff` |
+
 
 
 

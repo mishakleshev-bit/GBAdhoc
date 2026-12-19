@@ -23,6 +23,14 @@ extern "C" {
 }
 #include "video_prof.h"
 
+/* Step 4.5: selectively compile hot ME scanline inner loops at -O2 while
+ * keeping the rest of video.o at -Os for the ME's 16 KiB I-cache. */
+#ifdef ME_PRX_BUILD
+#define ME_HOT __attribute__((optimize("O2")))
+#else
+#define ME_HOT
+#endif
+
 #if VIDEO_PROF
 /* ADR-0034 renderer path profiler.  Storage + the tiny C API the frontend
  * uses; none of this exists in a normal build. */
@@ -550,7 +558,7 @@ static inline void render_tile_Nbpp(
 
 
 template<typename stype, rendtype rdtype, bool isbase, bool is8bpp>
-static void render_scanline_text_fast(u32 layer,
+static ME_HOT void render_scanline_text_fast(u32 layer,
  u32 start, u32 end, void *scanline, const u16 * paltbl)
 {
   u32 bg_control = read_ioreg(REG_BGxCNT(layer));
@@ -907,7 +915,7 @@ typedef void (*affine_render_function) (
 // mosaic applies to horizontal mosaic (vertical is adjusted via affine ref)
 template <typename dtype, rendtype rdtype,
           bool isbase, bool wrap, bool rotate, bool mosaic>
-static inline void render_affine_background(
+static inline ME_HOT void render_affine_background(
   u32 layer, u32 start, u32 cnt, const u8 *map_base,
   u32 map_size, const u8 *tile_base, void *dst_ptr_raw,
   const u16* pal) {
@@ -1510,7 +1518,7 @@ static inline void render_obj_tile_Nbpp(u32 px_comb,
 // delta_x is the object X coordinate referenced from the window start.
 // cnt is the maximum number of pixels to draw, honoring window, obj width, etc.
 template <typename stype, rendtype rdtype, bool is8bpp, bool hflip>
-static void render_object(
+static ME_HOT void render_object(
   s32 delta_x, u32 cnt, stype *dst_ptr, u32 tile_offset, u32 px_comb,
   u16 palette, const u16* palptr
 ) {
@@ -2188,7 +2196,7 @@ static inline bool mb_no_effect(u32 p)
 }
 #endif
 template <blendtype bldtype, bool st_objs>
-static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
+static ME_HOT void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
   u32 bldalpha = read_ioreg(REG_BLDALPHA);
   u32 brightf = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
   u32 blend_a = MIN(16, (bldalpha >> 0) & 0x1F);
@@ -2343,7 +2351,7 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
 
 // Applies brighten/darken effect to a bunch of color-indexed pixels.
 template <blendtype bldtype>
-static void merge_brightness(u32 start, u32 end, u16 *srcdst) {
+static ME_HOT void merge_brightness(u32 start, u32 end, u16 *srcdst) {
   u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
 
   VP_ENTER2(VP_T_MERGE); VP_CNT(VP_C_BRIGHT_PX, end - start);
@@ -3356,7 +3364,20 @@ void me_replay_lines(const me_capture_frame *cap, int *reloads, int use_log)
 #endif
   for (ln = 0; ln < 160; ln++)
   {
+#ifdef ME_PRX_BUILD
+    /* Avoid 160 jal memcpy calls/frame when both arrays are word-aligned. */
+    const u32 *s = (const u32 *)cap->ioregs[ln];
+    u32 *d = (u32 *)io_registers;
+    if (__builtin_expect((((uintptr_t)s | (uintptr_t)d) & 3u) == 0, 1))
+    {
+      for (u32 i = 0; i < (ME_CAP_IOREGS * sizeof(u16)) / 4; i++)
+        d[i] = s[i];
+    }
+    else
+      memcpy(io_registers, cap->ioregs[ln], ME_CAP_IOREGS * sizeof(u16));
+#else
     memcpy(io_registers, cap->ioregs[ln], ME_CAP_IOREGS * sizeof(u16));
+#endif
 #if ME_MIDFRAME_LOG
     if (log_n)
       k = ml_redo_line(log, log_n, k, (u32)ln);

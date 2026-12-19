@@ -1442,26 +1442,28 @@ static void test_affine_poly(void)
 static void test_affine_modes_plan(void)
 {
    int y;
-   /* Mode 1: text BG0 + affine BG2 */
+   /* Mode 1: text BG0 + affine BG2 (128x128 fits the GE budget) */
    setup();
    for (y = 0; y < GE_PPU_LINES; y++)
    {
       ioregs[y][GE_REG_DISPCNT] = 0x0501;
       ioregs[y][GE_REG_BG0CNT] = 0x0000;
-      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x4000 | (1 << 8));
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(1 << 8);
       ioregs[y][GE_REG_BG2PA] = 0x0100;
       ioregs[y][GE_REG_BG2PD] = 0x0100;
    }
    CHECK(check(0, 0) == 0, "Mode 1 refused");
-   CHECK(plan.mode == 1 && plan.aff_mask == 0x04 && plan.aff_size[0] == 1,
+   CHECK(plan.mode == 1 && plan.aff_mask == 0x04 && plan.aff_size[0] == 0,
          "Mode 1 affine metadata");
-   /* A 512x512 map does not fit the pool. */
-   ioregs[0][GE_REG_BG2CNT] = (uint16_t)(0x8000 | (1 << 8));
-   for (y = 0; y < GE_PPU_LINES; y++)
-      ioregs[y][GE_REG_BG2CNT] = ioregs[0][GE_REG_BG2CNT];
-   CHECK(check(0, 0) == GE_WHY_ATLAS, "a 512 affine map accepted");
+   /* A 256x256 or 512x512 affine map stays on the ME (Step 4.5). */
    for (y = 0; y < GE_PPU_LINES; y++)
       ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x4000 | (1 << 8));
+   CHECK(check(0, 0) == GE_WHY_ATLAS, "a 256 affine map accepted");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x8000 | (1 << 8));
+   CHECK(check(0, 0) == GE_WHY_ATLAS, "a 512 affine map accepted");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(1 << 8);
    /* The affine matrix must hold; the reference may move per line. */
    ioregs[50][GE_REG_BG2PA] = 0x0080;
    CHECK(check(0, 0) == GE_WHY_AFFINE, "a mid-frame affine matrix accepted");
@@ -1487,13 +1489,13 @@ static void test_affine_modes_plan(void)
    entry(40, GE_LOG_VRAM, 0x9000 / 4, 0, 0);
    CHECK(check(1, 0) == GE_WHY_VRAMLOG, "affine map write ignored");
 
-   /* Mode 2: affine BG2 + affine BG3 */
+   /* Mode 2: affine BG2 + affine BG3 (128x128) */
    setup();
    for (y = 0; y < GE_PPU_LINES; y++)
    {
       ioregs[y][GE_REG_DISPCNT] = 0x0C02;
       ioregs[y][GE_REG_BG2CNT] = (uint16_t)((2 << 8) | 1);
-      ioregs[y][GE_REG_BG3CNT] = (uint16_t)(0x4000 | (4 << 8) | 2);
+      ioregs[y][GE_REG_BG3CNT] = (uint16_t)((4 << 8) | 2);
       ioregs[y][GE_REG_BG2PA] = 0x00B0;
       ioregs[y][GE_REG_BG2PC] = -(0x20);
       ioregs[y][GE_REG_BG3PD] = 0x0120;
@@ -1631,8 +1633,8 @@ static void test_mode1_bld_and_bands(void)
       oam[i * 4] = 0x0200;
    for (y = 0; y < GE_PPU_LINES; y++)
    {
-      ioregs[y][GE_REG_DISPCNT] = 0x0701;      /* Mode 1: BG0 + BG1 + BG2 */
-      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x4000 | (1 << 8));
+      ioregs[y][GE_REG_DISPCNT] = 0x0701;      /* Mode 1: BG0 + BG1 + BG2 (128x128) */
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(1 << 8);
       ioregs[y][GE_REG_BG2PA] = 0x0100;
       ioregs[y][GE_REG_BG2PD] = 0x0100;
       ioregs[y][GE_REG_BLDALPHA] = (uint16_t)((8 << 8) | 8);
@@ -1661,55 +1663,56 @@ static void test_mode1_bld_and_bands(void)
       ioregs[y][GE_REG_BLDCNT] = 0x00A7;
    CHECK(check(0, 0) == 0 && plan.bld.fade == 1, "Mode 1 full white fade refused");
 
-   /* Band cap: <= 4 accepted, > 4 refused with GE_WHY_BANDS in Modes 0/1/2 */
-   /* Mode 0: 4 bands ok, 5 bands refused */
+   /* Smart GE routing band caps (Step 4.5):
+    *   Mode 0: <= 16 accepted, > 16 refused with GE_WHY_BANDS
+    *   Mode 1/2: <= 2 accepted, > 2 refused with GE_WHY_BANDS; 256x256 -> GE_WHY_ATLAS */
    mode0_setup(0, 0, 0);
-   for (y = 40; y < GE_PPU_LINES; y++)
-      ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 40);
-   CHECK(check(0, 0) == 0 && plan.bands.n == 4, "Mode 0 4-band frame refused");
-   for (y = 30; y < GE_PPU_LINES; y++)
-      ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 30);
-   CHECK((check(0, 0) & GE_WHY_BANDS) != 0, "Mode 0 5-band frame accepted");
+   for (y = 10; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 10);
+   CHECK(check(0, 0) == 0 && plan.bands.n == 16, "Mode 0 16-band frame refused");
+   for (y = 9; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y < 153 ? y / 9 : 16);
+   CHECK((check(0, 0) & GE_WHY_BANDS) != 0, "Mode 0 17-band frame accepted");
 
-   /* Mode 1: 4 bands ok, 5 bands refused */
+   /* Mode 1: 2 bands ok (128x128), 3 bands refused */
    setup();
    for (i = 0; i < 128; i++)
       oam[i * 4] = 0x0200;
    for (y = 0; y < GE_PPU_LINES; y++)
    {
       ioregs[y][GE_REG_DISPCNT] = 0x0501;
-      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(0x4000 | (1 << 8));
+      ioregs[y][GE_REG_BG2CNT] = (uint16_t)(1 << 8);
       ioregs[y][GE_REG_BG2PA] = 0x0100;
       ioregs[y][GE_REG_BG2PD] = 0x0100;
-      if (y >= 40)
-         ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 40);
+      if (y >= 80)
+         ioregs[y][GE_REG_BG0HOFS] = 1;
    }
-   CHECK(check(0, 0) == 0 && plan.bands.n == 4, "Mode 1 4-band frame refused");
-   for (y = 0; y < GE_PPU_LINES; y++)
-      ioregs[y][GE_REG_BG0HOFS] = (uint16_t)(y / 30);
-   CHECK((check(0, 0) & GE_WHY_BANDS) != 0, "Mode 1 5-band frame accepted");
+   CHECK(check(0, 0) == 0 && plan.bands.n == 2, "Mode 1 2-band frame refused");
+   for (y = 120; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG0HOFS] = 2;
+   CHECK((check(0, 0) & GE_WHY_BANDS) != 0, "Mode 1 3-band frame accepted");
 
-   /* Mode 2: 4 palette bands ok, 5 palette bands refused */
+   /* Mode 2: 2 palette bands ok (128x128), 3 refused; 256x256 refused */
    setup();
    for (y = 0; y < GE_PPU_LINES; y++)
    {
       ioregs[y][GE_REG_DISPCNT] = 0x0C02;
       ioregs[y][GE_REG_BG2CNT] = (uint16_t)((2 << 8) | 1);
-      ioregs[y][GE_REG_BG3CNT] = (uint16_t)(0x4000 | (4 << 8) | 2);
+      ioregs[y][GE_REG_BG3CNT] = (uint16_t)((4 << 8) | 2);
       ioregs[y][GE_REG_BG2PA] = 0x0100;
       ioregs[y][GE_REG_BG2PD] = 0x0100;
       ioregs[y][GE_REG_BG3PA] = 0x0100;
       ioregs[y][GE_REG_BG3PD] = 0x0100;
    }
-   for (i = 0; i < 3; i++)
-   {
-      logbuf[i].tag = (uint32_t)((i + 1) * 40) | (GE_LOG_PAL << 8);
-      logbuf[i].old_v = 0x100; logbuf[i].new_v = 0x200 + (uint32_t)i;
-   }
-   CHECK(check(3, 0) == 0 && plan.bands.n == 4, "Mode 2 4-band frame refused");
-   logbuf[3].tag = 150 | (GE_LOG_PAL << 8);
-   logbuf[3].old_v = 0x202; logbuf[3].new_v = 0x203;
-   CHECK((check(4, 0) & GE_WHY_BANDS) != 0, "Mode 2 5-band frame accepted");
+   logbuf[0].tag = 80 | (GE_LOG_PAL << 8);
+   logbuf[0].old_v = 0x100; logbuf[0].new_v = 0x200;
+   CHECK(check(1, 0) == 0 && plan.bands.n == 2, "Mode 2 2-band frame refused");
+   logbuf[1].tag = 120 | (GE_LOG_PAL << 8);
+   logbuf[1].old_v = 0x200; logbuf[1].new_v = 0x201;
+   CHECK((check(2, 0) & GE_WHY_BANDS) != 0, "Mode 2 3-band frame accepted");
+   for (y = 0; y < GE_PPU_LINES; y++)
+      ioregs[y][GE_REG_BG3CNT] = (uint16_t)(0x4000 | (4 << 8) | 2);
+   CHECK((check(1, 0) & GE_WHY_ATLAS) != 0, "Mode 2 256x256 affine map accepted");
 }
 
 int main(void)
