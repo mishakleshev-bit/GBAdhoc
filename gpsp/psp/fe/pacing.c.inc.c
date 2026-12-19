@@ -34,9 +34,9 @@ static int lat_swap(int early)
       pacing_tel.lat_check = 0;
    }
    {
-      unsigned gu_t0 = (unsigned)sceKernelGetSystemTimeLow();
+      unsigned gu_t0 = perf_gu_begin();
       r   = vid_swap();
-      perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - gu_t0);
+      perf_gu_end(gu_t0);
    }
    if (!r)
    {
@@ -268,6 +268,7 @@ static int ll_own_posted(void)
 /* The blit + OSD of this iteration's render (tier 1, or the entry slot). */
 static void ll_present(unsigned now)
 {
+   unsigned gu_t0 = perf_gu_begin();
    me_rend_present();
 #ifdef REWIND
    if (g_drew && (g_rw_on || g_rwh.denied))
@@ -275,6 +276,7 @@ static void ll_present(unsigned now)
 #endif
    if (g_drew)
       osd_draw();
+   perf_gu_end(gu_t0);
    g_lw_t  = now;
    g_lw_ll = LL_WAIT_GE;
 }

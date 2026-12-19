@@ -60,7 +60,7 @@ GB_OBJS = ../gbcore/gbcore_dual.o \
 # The menus' clock (ui_clock.c): last in this group, so its code takes bytes
 # from the gap before pin fe_tail and moves no pinned or GB code.
 GB_OBJS += ui_clock.o
-FE_TAIL_OBJS =
+FE_TAIL_OBJS = perf_store.o
 
 # Vendored TGB Dual (GB/GBC; gbcore/tgbdual/, from MasterBoy).  Its flags are
 # scoped to its own objects and assigned after the build.mak include, beside

@@ -289,9 +289,9 @@ static void me_rend_fill_desc(int out, int ge_from_out)
     * predecessor: drain those reads before allowing the ME to overwrite it.
     * With no queued lists this is a no-op; it does not wait for vblank. */
    {
-      unsigned gu_t0 = (unsigned)sceKernelGetSystemTimeLow();
+      unsigned gu_t0 = perf_gu_begin();
       vid_gu_flush();
-      perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - gu_t0);
+      perf_gu_end(gu_t0);
    }
 
 #ifdef REWIND
@@ -583,9 +583,9 @@ static void mer_dfr_present_vis(void)
    {
       unsigned gu_t0;
       g_dfr = 0;
-      gu_t0 = (unsigned)sceKernelGetSystemTimeLow();
+      gu_t0 = perf_gu_begin();
       me_rend_present();
-      perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - gu_t0);
+      perf_gu_end(gu_t0);
    }
 }
 
@@ -661,6 +661,7 @@ static void me_rend_frame(int emulated)
       }
       else
       {
+         perf_me_busy_note((unsigned)sceKernelGetSystemTimeLow());
          if (g_ff_gate)
          {
             if (!emulated)
@@ -713,7 +714,7 @@ static void me_rend_frame(int emulated)
          unsigned mode = mer_2x_mode();
          uint16_t *dst1 = (mode && g_mer_stage_2x[out]) ? g_mer_stage[out]
                                                        : NULL;
-         unsigned ge_t0 = (unsigned)sceKernelGetSystemTimeLow();
+         unsigned ge_t0 = perf_gu_begin();
          int ge_rc = vid_ge_ppu_render_mode4(
                 g_mer_cap[g_mer_cur]->ioregs,
                 g_mer_cap[g_mer_cur]->affine_seed,
@@ -728,11 +729,10 @@ static void me_rend_frame(int emulated)
                 palette_ram_converted, vram, oam_ram,
                 (unsigned)video_color_mode, video_color_lut,
                 dst1, &g_mer_ge_why);
+         perf_gu_end(ge_t0);
+         perf_ge_note(ge_rc);
          if (ge_rc)
          {
-            /* The GE PPU's CPU time, in the same gu_us column
-             * as the GE submit it replaces. */
-            perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - ge_t0);
             if (dst1)
                ge_from_out = 1;              /* 1x in the stage: ME 2x only */
             else
@@ -742,6 +742,8 @@ static void me_rend_frame(int emulated)
                g_mer_ready = g_mer_pending = g_mer_last_presented = -1;
                g_mer_full_copy = 1;
                g_drew = 1;
+               g_fps_drawn++;
+               g_perf_drawn++;
 #if ME_MIDFRAME_LOG
                me_vram_map_consumed();   /* same clear, keeps the log honest */
 #else
@@ -761,53 +763,58 @@ static void me_rend_frame(int emulated)
          g_mer_full_copy = 1;   /* the ME did not consume the VRAM mirror */
          sceKernelDcacheWritebackRange(g_mer_desc, sizeof(*g_mer_desc));
       }
-      if (me_host_post_render((unsigned)ME_UNCACHED(g_mer_desc)) == 0)
       {
-         /* 3. Hand the capture buffer over and resume: wait for the ME to
-          * finish reading the live arrays before emulation is allowed to
-          * write them again.  (The 98 KiB input shadows that skipped this
-          * wait lost on hardware and were deleted in code-health C2-4'.) */
+         unsigned post_t0 = (unsigned)sceKernelGetSystemTimeLow();
+         if (me_host_post_render((unsigned)ME_UNCACHED(g_mer_desc)) == 0)
          {
-            t0 = (unsigned)sceKernelGetSystemTimeLow();
-            while (!me_host_input_done() &&
-                   ((t1 = (unsigned)sceKernelGetSystemTimeLow()) - t0) < MER_INPUT_US)
-               ;
-            t1 = (unsigned)sceKernelGetSystemTimeLow() - t0;   /* kept: timing */
-            perf_me_wait_add(t1);
-            TEL(merend_tel.wait_us += t1);
-            TEL(if (t1 > merend_tel.wait_max) merend_tel.wait_max = t1);
-            if (!me_host_input_done())
+            perf_me_posted(post_t0);
+            /* 3. Hand the capture buffer over and resume: wait for the ME to
+             * finish reading the live arrays before emulation is allowed to
+             * write them again.  (The 98 KiB input shadows that skipped this
+             * wait lost on hardware and were deleted in code-health C2-4'.) */
             {
-               me_rend_teardown("input_wedge");   /* watchdog-class failure */
-               goto present;
-            }
-            /* The ME has now copied. Only here is it safe to clear the map:
-             * clearing it before the copy would lose pages the ME had not
-             * read yet and leave its mirror stale. The core is blocked in the
-             * spin above, so no VRAM write can be missed in this window. */
+               t0 = (unsigned)sceKernelGetSystemTimeLow();
+               while (!me_host_input_done() &&
+                      ((t1 = (unsigned)sceKernelGetSystemTimeLow()) - t0) < MER_INPUT_US)
+                  ;
+               t1 = (unsigned)sceKernelGetSystemTimeLow() - t0;   /* kept: timing */
+               perf_me_wait_add(t1);
+               TEL(merend_tel.wait_us += t1);
+               TEL(if (t1 > merend_tel.wait_max) merend_tel.wait_max = t1);
+               if (!me_host_input_done())
+               {
+                  me_rend_teardown("input_wedge");   /* watchdog-class failure */
+                  goto present;
+               }
+               /* The ME has now copied. Only here is it safe to clear the map:
+                * clearing it before the copy would lose pages the ME had not
+                * read yet and leave its mirror stale. The core is blocked in the
+                * spin above, so no VRAM write can be missed in this window. */
 #if ME_MIDFRAME_LOG
-            me_vram_map_consumed();   /* same clear, keeps the log's shadow honest */
+               me_vram_map_consumed();   /* same clear, keeps the log's shadow honest */
 #else
-            memset(vram_clean, 1, VRAM_DIRTY_PAGES);
+               memset(vram_clean, 1, VRAM_DIRTY_PAGES);
 #endif
-            if (g_mer_dirty_cfg && !ge_from_out)
-               g_mer_full_copy = 0;   /* mirror is now valid to patch */
-         }
-         g_mer_pending = out; /* @lab */ LAB_FFP(lab_ffpace_me_post(out, fe_host_frame_count());)
-         g_mer_stage_pvc[out] = g_lat_poll_vc;
-         g_mer_stage_seq[out] = g_lat_seq;
+               if (g_mer_dirty_cfg && !ge_from_out)
+                  g_mer_full_copy = 0;   /* mirror is now valid to patch */
+            }
+            g_mer_pending = out; /* @lab */ LAB_FFP(lab_ffpace_me_post(out, fe_host_frame_count());)
+            g_mer_stage_pvc[out] = g_lat_poll_vc;
+            g_mer_stage_seq[out] = g_lat_seq;
 #ifdef REWIND
-         if (g_rw_slot)
-            g_rw_slot_posted = 1;
+            if (g_rw_slot)
+               g_rw_slot_posted = 1;
 #endif
-         g_mer_post_us = (unsigned)sceKernelGetSystemTimeLow();
-         perf_me_posted(g_mer_post_us);
-         g_mer_rend_seen = 0;
-         g_mer_cur ^= 1;
-         me_capture_buf = g_mer_cap[g_mer_cur];
+            g_mer_post_us = (unsigned)sceKernelGetSystemTimeLow();
+            if (!me_host_idle())
+               perf_me_busy_note(g_mer_post_us);
+            g_mer_rend_seen = 0;
+            g_mer_cur ^= 1;
+            me_capture_buf = g_mer_cap[g_mer_cur];
+         }
+         else
+            TEL(merend_tel.drops++);
       }
-      else
-         TEL(merend_tel.drops++);
    }
 
 present:
@@ -862,9 +869,6 @@ present:
  * increment sits above the blit-suppress and FF-cadence returns, so during
  * multiplier/uncapped FF the chip reads the true emulation speed (~179 at
  * 3x), not the ~30 Hz presentation cadence. */
-static unsigned g_fps_emu_frames, g_fps_win_us, g_fps_last_pg, g_fps_last_smc,
-                g_fps_last_dma, g_fps_last_fus, g_fps_last_fkb, g_fps_last_wide,
-                g_fps_last_xlat, g_fps_last_rom, g_fps_last_jit;
 static int g_autoload_state;   /* harness `load_state = 1`: boot into .st0 */
 /* 1 when the autoload was asked for by the player (the browser's state
  * shelf), not by a rig.  Decides what a failed load means -- see the
@@ -903,11 +907,8 @@ static void plat_video_frame(const uint16_t *pix, unsigned w, unsigned h,
       }
 #endif
    }
-   /* A link session's stall re-presents the last picture (NULL) without
-    * emulating anything: counting it made the WAITING console's chip read
-    * ~60 while both ran at 45 (hw3 Y: the join showed 58-61, its log 45). */
-   if (!fe_host_gblink_stalled())
-      g_fps_emu_frames++;
+   /* Emulated frames are counted from verified fe_host_frame_count() deltas
+    * around fe_host_run_frame() (Stage 5.1 perf_core_finish). */
    if (pix)
    {
       /* Kept for the wake overlay's snapshot when the ME is not the one
@@ -966,7 +967,9 @@ static void plat_video_frame(const uint16_t *pix, unsigned w, unsigned h,
     * display needs every frame drawn). */
    if (cur_frame)
    {
+      unsigned gu_t0 = perf_gu_begin();
       vid_draw_frame(cur_frame, cur_w, cur_h, cur_pitch);
+      perf_gu_end(gu_t0);
       g_drew = 1;
       if (pix)
       {

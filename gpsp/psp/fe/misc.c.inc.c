@@ -89,6 +89,8 @@ static int psp_state_load_io(const char *path, const char *why)
     * until it is pressed again, a Hold still down starts a fresh train. */
    ctl_turbo_stop(&g_turbo);
    rc = fe_host_state_load(path);
+   if (rc == 0)
+      perf_mark_discont();
    core_health_evt("load"); /* @lab */ LAB_HOOK(lab_event(LAB_EVT_STATE_LOAD, (unsigned)rc, why);)
    return rc;
 }
@@ -120,8 +122,12 @@ static int psp_game_reset(void)
    me_rend_quiesce("reset");
    ctl_turbo_stop(&g_turbo);
    rc = fe_host_reset();
-   if (rc == 0 && g_pcfg.console != FE_CONSOLE_GBA)
-      g_last_pix = NULL;    /* the GB machine (and its frame buffer) is new */
+   if (rc == 0)
+   {
+      perf_mark_discont();
+      if (g_pcfg.console != FE_CONSOLE_GBA)
+         g_last_pix = NULL;    /* the GB machine (and its frame buffer) is new */
+   }
    core_health_evt("reset");
    pwr_release();
    return rc;

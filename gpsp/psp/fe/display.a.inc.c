@@ -189,23 +189,6 @@ static int g_clk_harness = -1;             /* harness cpu_clock; -1 none  */
 static clock_gov_t g_gov = { CLOCK_GOV_INIT_IDX, 0, 0 };
 static int g_eco_skip;                     /* Eco 30 FPS 1-of-2 parity bit */
 
-typedef struct clock_gov_win
-{
-   unsigned start_us;
-   unsigned drw0;
-   unsigned prev_frames;
-   unsigned prev_core;
-   unsigned prev_me_wait;
-   unsigned prev_me_busy;
-   unsigned prev_gu;
-} clock_gov_win;
-static clock_gov_win g_gov_win;
-
-static inline void clock_gov_win_reset(void)
-{
-   memset(&g_gov_win, 0, sizeof(g_gov_win));
-}
-
 static inline int psp_clock_near(int a, int b)
 {
    int d = a - b;

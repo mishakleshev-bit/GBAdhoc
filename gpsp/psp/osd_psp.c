@@ -240,8 +240,10 @@ static int osd_side_batt(void)
    if (b && batt_mini_w(b) > bw)
       bw = batt_mini_w(b);
    bh = b ? BATT_MINI_H * 2 + 2 : BATT_MINI_H;
-   /* The FPS joins the plate only when its own line fits the bar. */
+   /* The FPS joins the plate only when its own line fits the bar, and never
+    * swallows the extended diagnostic corner overlay (which includes MHz). */
    if (chip_fps_txt[0] &&
+       !strstr(chip_fps_txt, "MHz") &&
        batt_fps_compact(chip_fps_txt, fps, sizeof(fps)) > 0)
    {
       int fw = batt_mini_w(fps);
@@ -326,6 +328,9 @@ static void osd_draw_body(int list)
    {
       int tw = vid_text_w(chip_ff_txt);
       int px = VID_SCR_W - tw - 14, py = chip_session_txt[0] ? 32 : 6;
+      if (!chip_session_txt[0] && chip_fps_txt[0] && !took_fps &&
+          10 + vid_text_w(chip_fps_txt) + 12 + 4 > px - 4)
+         py = 6 + FE_FONT_H + 6;
       vid_rect(px - 4, py, tw + 12, FE_FONT_H + 4, COL_PANEL, 180);
       vid_text(px + 2, py + 2, chip_ff_txt, COL_FF);
    }

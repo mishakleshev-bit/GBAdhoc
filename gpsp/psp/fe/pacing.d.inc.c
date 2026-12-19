@@ -51,11 +51,13 @@ static int dfr_defer(void)
 
 static void dfr_present(void)
 {
+   unsigned gu_t0;
    if (!g_dfr)
       return;
    g_dfr = 0;
    if (g_mer_ready == g_mer_last_presented)
       TEL(pacing_tel.dfr_late++);        /* still rendering: the old picture again */
+   gu_t0 = perf_gu_begin();
    me_rend_present();
 #ifdef REWIND
    if (g_drew && (g_rw_on || g_rwh.denied))
@@ -63,6 +65,7 @@ static void dfr_present(void)
 #endif
    if (g_drew)
       osd_draw();
+   perf_gu_end(gu_t0);
 }
 
 /* LATE FLIP HOLD (tier 0a at 1x, with the late present).  A frame that

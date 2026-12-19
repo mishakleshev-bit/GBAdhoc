@@ -2425,6 +2425,52 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 156 786 | `b999d9bdb341b4b8c57923363a12245aba880375e10094fb63f4c0ade8723cff` |
 | `gpsp_adhoc.elf` | 7 734 864 | md5 `ccb09632817107cd33954d4da034a3ac` |
 
+### Шаг 5.1 — Поставка 1: монотонная телеметрия, RAM ring (`perf_log_v2.csv`) и 2 Hz OSD (`ASTRA_IMPLEMENTATION.md` 1A–1C)
+
+- **Синхронизация baseline тестов (`gpsp/tools/test_lowlat_policy.c`, `gpsp/tools/test_ff_pipeline.c`)**:
+  - До правок production-кода подтверждено: `run_ff_tests.py` PASS (12/12 мутантов), `test_lowlat_policy.py` FAIL (`error: 'g_perf_drawn' undeclared`).
+  - Добавлен `static unsigned g_perf_drawn;` в `test_lowlat_policy.c` и минимальные стабы для `perf_gu_begin`/`perf_gu_end`/`perf_me_busy_note`/`perf_ge_note`.
+- **Монотонная телеметрия без двойного учёта GU (`pacing.a.inc.c`, `pacing.c.inc.c`, `pacing.d.inc.c`, `merend.d.inc.c`, `misc.c.inc.c`, `loop.inc.c`)**:
+  - Сбрасываемая структура `perf_win` заменена на три независимые: `perf_totals_t` (накопительные `emu_done`, `draw_done`, `ge_attempt`, `ge_accept`, `me_post`, `core_exclusive_us`, `gu_host_us`, `me_wait_us`, `me_lower_us`, `me_upper_us`), `perf_inflight_t` (`post_us`, `last_busy_us`, `active` — не сбрасывается закрытием окон CSV/OSD/governor) и независимые `perf_snapshot_t` для CSV (1000 мс), OSD (500 мс) и governor (250 мс).
+  - Устранён ложный `+1 FPS`: `emu_done` увеличивается только по проверенной дельте `fe_host_frame_count() == 1` вокруг `fe_host_run_frame()`; при скачках, `state_load`, `reset` и входе в меню снапшоты чисто переякориваются (`perf_mark_discont()`).
+  - Устранён двойной учёт GU: `perf_gu_begin()`/`perf_gu_end()` со счётчиком глубины `g_perf_gu_depth` охватывают проверку/рендер GE PPU (включая отказы), `vid_gu_flush()`, отложенный и loop-top present, `ll_present()`, `dfr_present()`, `vid_swap()` и CPU fallback present (`vid_draw_frame()`). `core_exclusive_us` вычитает вложенные `gu_host_us` и `me_wait_us` из длительности `fe_host_run_frame()`.
+  - Замер ME перенесён на фактическую публикацию `me_host_post_render()` (`post_us`), с отслеживанием `last_busy_us` при опросах и закрытием на первом `me_host_idle()` в честные границы `me_lower_us` / `me_upper_us`.
+  - Исправлен учёт прямого пути GE (`dst1 == NULL` в `merend.d.inc.c`): теперь инкрементируются `g_fps_drawn` и `g_perf_drawn`.
+  - `clock_gov_window_tick()` читает чистые дельты из `perf_totals_t` (`core_exclusive_us + gu_host_us` и среднее `(me_lower_us + me_upper_us) / 2`) без связи с закрытием CSV-окна.
+  - Для попадания в slack до `fe_head` (0x089392d0) без сдвига пинов вычисления окон переведены на чистую 32-битную арифметику, дубль вызова `clock_gov_decide()` убран, а три редкие функции (`perf_mark_discont`, `perf_session_reset`, `perf_log_session`) и `perf_me_idle` размещены в `.text.fe_cold2`.
+- **Zero-I/O RAM ring (`gpsp/psp/perf_store.c`, `gpsp/psp/perf_store.h`, `gpsp/psp/Makefile`, `session.inc.c`, `power.c.inc.c`, `teardown.inc.c`)**:
+  - Фиксированный буфер на 512 строк (`sizeof(perf_row_t) == 108 <= 128`, ~54 KiB в обычной `.bss`, не `.sbss` и не GE volatile pool).
+  - Во время игры выполняется только `perf_ring_push(&row)` — 0 вызовов `fopen/fseek/fprintf/fclose`. При переполнении перезаписывается старейшая строка и увеличивается `lost_rows`.
+  - Функции `perf_store.c` размещены в `.text.fe_cold2` (0 байт роста в `fe_tail`).
+  - Сброс в `<base>/perf_log_v2.csv` (24 совместимые колонки + `clock_mode,bus_mhz,target_mhz,me_lower_us,me_upper_us,max_frame_us,ge_attempt,ge_accept`, заголовок `# session schema=2 ...` и `# lost_rows=N`) выполняется только в `menu_open()` (при `count > 0`) и `session_end()` (`teardown.inc.c`). Power/suspend коллбэки файловый I/O не выполняют.
+- **Компактный 2 Hz OSD-оверлей (`loop.inc.c`, `osd_psp.c`)**:
+  - Обновление каждые 500 мс (4-бакетное скользящее окно 2.0 с для `emu10`/`draw10`, 2-бакетное 1.0 с для `C%`/`M%`/`G%`, живой `scePowerGetCpuClockFrequency()`): `"%u.%u (%u.%u) %uMHz C%u%% M%u%% G%u%%"` (суффиксы `pg`/`s`/`x`/`j`/`f` только при `g_pcfg.bench_mode`).
+  - В `osd_side_batt()` запрещено «проглатывать» строку с `"MHz"`; в `osd_draw_body()` `chip_ff_txt` сдвигается на строку ниже при потенциальном перекрытии с `chip_fps_txt`.
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: обновлён до `stage5.1-$(git rev-parse --short HEAD ...)` (в ELF: `stage5.1-eb9e3a0`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov`: `PASS`.
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `perf_store` smoke (`sizeof=108`, 512 строк, `lost=8`, header/schema=2/overflow): `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся, страница не потрачена; `layout_lock.py write release` обновил 2 не-пин записи: `size frame_loop` `22992 -> 22596`, `at pace_frame` `0x08a8 -> 0x09c4`).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++, `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 712 476 B (образ 13 384 076 B, floor 4 194 304 B).
+- В ELF проверены строки `stage5.1-eb9e3a0`, `%u.%u (%u.%u) %uMHz C%u%% M%u%% G%u%%`, `%s/perf_log_v2.csv`, `# session schema=2 build=%s time=%s clock_mode=%d smooth=%d game=%s`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `29f708aa328d8604c3c7bb5ba4a86bf68ff840dbd2a3da9528447c596787d463` |
+| `gbadhoc_me.prx` | 156 786 | `b999d9bdb341b4b8c57923363a12245aba880375e10094fb63f4c0ade8723cff` |
+| `gpsp_adhoc.elf` | 7 747 224 | md5 `94a047795e47aed20874cdab1b57283a` |
+
+
 
 
 

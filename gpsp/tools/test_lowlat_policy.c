@@ -186,15 +186,19 @@ static int me_host_idle(void) { return !me_busy || t_now >= me_done; }
 static int me_host_render_refused(void) { return 0; }
 static void me_rend_teardown(const char *w) { (void)w; assert(!"teardown"); }
 static void mer_note_sum(void) { }
-/* perf_log.csv's counters (Step 3.0): summed, never asserted here. */
+/* perf_log.csv's counters (Step 3.0 / Stage 5.1): summed, never asserted here. */
 static void perf_gu_add(unsigned us) { (void)us; }
+static unsigned perf_gu_begin(void) { return 0; }
+static void perf_gu_end(unsigned t0) { (void)t0; }
 static void perf_me_idle(void) { }
+static void perf_me_busy_note(unsigned now) { (void)now; }
 
 /* ---- what the extracted code refers to -------------------------------- */
 static int g_drew, g_wake_hold, g_ff_gate, g_ff_mult, g_ff_uncapped;
 static int g_mer_ready = -1, g_mer_pending = -1, g_mer_last_presented = -1;
 static int g_mer_miss;
 static unsigned g_fps_drawn;
+static unsigned g_perf_drawn;
 static unsigned g_vc_target;
 /* the EVT ff_win counter TEL() stores to (TEL is defined above) */
 static unsigned g_ffw_drawn;

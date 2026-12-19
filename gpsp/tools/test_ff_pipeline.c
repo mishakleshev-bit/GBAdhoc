@@ -75,10 +75,12 @@ static int me_host_render_refused(void) { return refused; }
 static int me_host_up(void) { return g_me_rend; }
 static int me_host_input_done(void) { return 1; }
 static void mer_note_sum(void) {}
-/* perf_log.csv's counters (Step 3.0): summed, never asserted here. */
+/* perf_log.csv's counters (Step 3.0 / Stage 5.1): summed, never asserted here. */
 static void perf_me_wait_add(unsigned us) { (void)us; }
 static void perf_me_posted(unsigned t0) { (void)t0; }
 static void perf_me_idle(void) { }
+static void perf_me_busy_note(unsigned now) { (void)now; }
+static void perf_ge_note(int accepted) { (void)accepted; }
 static int me_host_watchdog_frame(void) { watchdogs++; return 0; }
 static void me_rend_teardown(const char *why)
 {
@@ -94,6 +96,8 @@ static void me_rend_fill_desc(int out, int ge_from_out)
    assert(out != g_mer_ready);
 }
 static void perf_gu_add(unsigned us) { (void)us; }
+static unsigned perf_gu_begin(void) { return 0; }
+static void perf_gu_end(unsigned t0) { (void)t0; }
 static void mer_dfr_present_vis(void) {}
 static int me_host_post_render(unsigned desc)
 {

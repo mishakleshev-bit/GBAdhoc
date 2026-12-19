@@ -42,138 +42,251 @@ typedef struct session_ctx
    int autoload_state_slot;
 } session_ctx;
 
-/* perf_log.csv's window (see perf_win): one row a second, only while game
- * frames run, reset when a menu opens so a pause never stretches the
- * averages.  Called once a loop iteration. */
-static void perf_window_reset(void)
+static __attribute__((noinline, section(".text.sorted.fe_perf")))
+unsigned perf_rate_scale(unsigned count, unsigned el_us, unsigned scale)
 {
-   unsigned sec = g_perf.sec;
-   memset(&g_perf, 0, sizeof(g_perf));
-   g_perf.sec = sec;
-   clock_gov_win_reset();
+   /* Pure 32-bit rate: (count * scale) / el_us rounded, for el_us <= 4s. */
+   unsigned el_ms = (el_us + 500u) / 1000u;
+   if (!el_ms)
+      return 0u;
+   return (count * scale + el_ms / 2u) / el_ms;
+}
+
+static __attribute__((noinline, section(".text.sorted.fe_perf")))
+unsigned perf_pct_clamped(unsigned num_us, unsigned el_us)
+{
+   unsigned el_ms = (el_us + 500u) / 1000u;
+   unsigned pct;
+   if (!el_ms)
+      return 0u;
+   pct = ((num_us / 10u) + el_ms / 2u) / el_ms;
+   return pct > 100u ? 100u : pct;
+}
+
+static __attribute__((noinline, section(".text.sorted.fe_perf")))
+void perf_take_snapshot(perf_snapshot_t *out, unsigned now)
+{
+   out->now_us = now;
+   out->smc = flush_ram_smc;
+   out->dma = flush_ram_dma;
+   out->valid = 1;
+   out->totals = g_perf_totals;
+   out->totals.draw_done = g_perf_drawn;
 }
 
 static __attribute__((noinline, section(".text.sorted.fe_perf")))
 void clock_gov_window_tick(int ff_active, int link_active)
 {
    unsigned now = (unsigned)sceKernelGetSystemTimeLow();
-   unsigned el, frames, drawn, core_sum, me_wait_sum, me_busy_sum, gu_sum;
-   unsigned core_pure_us, main_busy_us, me_busy_us, busy_us;
-   int eco, target;
+   perf_snapshot_t snap;
+   unsigned el = 0, frames = 0, drawn = 0, busy_us = 0;
+   int eco = 0;
 
    if (!now)
       return;
    if (ff_active || link_active)
    {
-      target = clock_gov_decide(&g_gov, 0, 0, 0, 0, 0, ff_active, link_active);
-      psp_clock_auto_apply(target);
       clock_gov_win_reset();
-      return;
+      goto decide;
    }
-   if (!g_gov_win.start_us)
+   perf_take_snapshot(&snap, now);
+   if (!g_gov_snap.valid)
    {
-      g_gov_win.start_us = now;
-      g_gov_win.drw0 = g_perf_drawn;
-      g_gov_win.prev_frames = g_perf.frames;
-      g_gov_win.prev_core = g_perf.core_sum;
-      g_gov_win.prev_me_wait = g_perf.me_wait_sum;
-      g_gov_win.prev_me_busy = g_perf.me_busy_sum;
-      g_gov_win.prev_gu = g_perf.gu_sum;
+      g_gov_snap = snap;
       return;
    }
-   el = now - g_gov_win.start_us;
+   el = now - g_gov_snap.now_us;
    if (el < 250000u)
       return;
    /* Guard against menu/pause stalls or empty windows. */
-   if (el > 1500000u || g_perf.frames <= g_gov_win.prev_frames)
+   if (el > 1500000u || snap.totals.emu_done <= g_gov_snap.totals.emu_done)
    {
-      clock_gov_win_reset();
+      g_gov_snap = snap;
       return;
    }
-   frames      = g_perf.frames      - g_gov_win.prev_frames;
-   core_sum    = g_perf.core_sum    - g_gov_win.prev_core;
-   me_wait_sum = g_perf.me_wait_sum - g_gov_win.prev_me_wait;
-   me_busy_sum = g_perf.me_busy_sum - g_gov_win.prev_me_busy;
-   gu_sum      = g_perf.gu_sum      - g_gov_win.prev_gu;
-   drawn       = g_perf_drawn       - g_gov_win.drw0;
-
-   core_pure_us = (core_sum > me_wait_sum ? core_sum - me_wait_sum : 0u) / frames;
-   main_busy_us = core_pure_us + (gu_sum / frames);
-   me_busy_us   = me_busy_sum / frames;
-   busy_us      = main_busy_us > me_busy_us ? main_busy_us : me_busy_us;
-   eco          = (psp_clock_mode() == PCFG_CLOCK_ECO);
-   target       = clock_gov_decide(&g_gov, eco, busy_us, frames, drawn, el,
-                                   ff_active, link_active);
-   psp_clock_auto_apply(target);
-
-   g_gov_win.start_us = now;
-   g_gov_win.drw0 = g_perf_drawn;
-   g_gov_win.prev_frames = g_perf.frames;
-   g_gov_win.prev_core = g_perf.core_sum;
-   g_gov_win.prev_me_wait = g_perf.me_wait_sum;
-   g_gov_win.prev_me_busy = g_perf.me_busy_sum;
-   g_gov_win.prev_gu = g_perf.gu_sum;
+   frames = snap.totals.emu_done  - g_gov_snap.totals.emu_done;
+   drawn  = snap.totals.draw_done - g_gov_snap.totals.draw_done;
+   {
+      unsigned main_us = ((unsigned)(snap.totals.core_exclusive_us - g_gov_snap.totals.core_exclusive_us) +
+                          (unsigned)(snap.totals.gu_host_us        - g_gov_snap.totals.gu_host_us)) / frames;
+      unsigned me_us   = (((unsigned)(snap.totals.me_lower_us - g_gov_snap.totals.me_lower_us) +
+                           (unsigned)(snap.totals.me_upper_us - g_gov_snap.totals.me_upper_us)) >> 1) / frames;
+      busy_us = main_us > me_us ? main_us : me_us;
+   }
+   eco = (psp_clock_mode() == PCFG_CLOCK_ECO);
+   g_gov_snap = snap;
+decide:
+   psp_clock_auto_apply(clock_gov_decide(&g_gov, eco, busy_us, frames, drawn, el,
+                                         ff_active, link_active));
 }
 
-static __attribute__((noinline, section(".text.sorted.fe_perf"))) void perf_window_tick(void)
+static __attribute__((noinline, section(".text.sorted.fe_perf")))
+void perf_window_tick(void)
 {
    unsigned now = (unsigned)sceKernelGetSystemTimeLow();
-   unsigned el, drw;
+   perf_snapshot_t snap;
+   unsigned el, frames, drw, mhz;
+   vid_ge_ppu_prof gp;
+   perf_row_t row;
+   int cmode;
 
    if (!now)
       return;                    /* host stub: no clock to time with */
-   if (!g_perf.start_us)
+   perf_take_snapshot(&snap, now);
+   if (!g_perf_csv_snap.valid)
    {
-      g_perf.start_us = now;
-      g_perf.drw0 = g_perf_drawn;
-      g_perf.smc0 = flush_ram_smc;
-      g_perf.dma0 = flush_ram_dma;
+      g_perf_csv_snap = snap;
+      g_perf_max_frame_us = 0;
       return;
    }
-   el = now - g_perf.start_us;
+   el = now - g_perf_csv_snap.now_us;
    if (el < 1000000u)
       return;
-   /* A menu or a stall stretched the window: drop it, open a new one. */
-   if (el > 1500000u || !g_perf.frames)
+   /* A menu or a stall stretched the window: drop it, re-anchor cleanly. */
+   if (el > 1500000u || snap.totals.emu_done <= g_perf_csv_snap.totals.emu_done)
    {
-      perf_window_reset();
+      g_perf_csv_snap = snap;
+      g_perf_max_frame_us = 0;
       return;
    }
-   /* g_perf_drawn is monotonic (never reset by the on-screen FPS chip). */
-   drw = g_perf_drawn - g_perf.drw0;
+   frames = snap.totals.emu_done  - g_perf_csv_snap.totals.emu_done;
+   drw    = snap.totals.draw_done - g_perf_csv_snap.totals.draw_done;
+   cmode  = psp_clock_mode();
+   mhz    = (unsigned)scePowerGetCpuClockFrequency();
+
+   vid_ge_ppu_get_prof(&gp);
+   if (g_mer_ge_why != 0)
+      memset(&gp, 0, offsetof(vid_ge_ppu_prof, bldc));
+   if (g_mer_ge_why == ~0u)
+      gp.bldc = 0;
+
+   row.t_s          = ++g_perf_sec;
+   row.emu_fps      = perf_rate_scale(frames, el, 1000u);
+   row.drw_fps      = perf_rate_scale(drw, el, 1000u);
+   row.core_us      = (unsigned)(snap.totals.core_exclusive_us - g_perf_csv_snap.totals.core_exclusive_us) / frames;
+   row.me_wait_us   = (unsigned)(snap.totals.me_wait_us - g_perf_csv_snap.totals.me_wait_us) / frames;
+   row.me_lower_us  = (unsigned)(snap.totals.me_lower_us - g_perf_csv_snap.totals.me_lower_us) / frames;
+   row.me_upper_us  = (unsigned)(snap.totals.me_upper_us - g_perf_csv_snap.totals.me_upper_us) / frames;
+   row.gu_us        = (unsigned)(snap.totals.gu_host_us - g_perf_csv_snap.totals.gu_host_us) / frames;
+   row.max_frame_us = g_perf_max_frame_us;
+   row.smc          = snap.smc - g_perf_csv_snap.smc;
+   row.dma          = snap.dma - g_perf_csv_snap.dma;
+   row.ge_why       = g_mer_ge_why;
+   row.ge_chk       = gp.chk_us;
+   row.ge_dec       = gp.dec_us;
+   row.ge_bld       = gp.bld_us;
+   row.ge_end       = gp.end_us;
+   row.ge_bands     = gp.bands;
+   row.ge_nobj      = gp.nobj;
+   row.ge_aff       = gp.aff_n;
+   row.ge_syncs     = gp.syncs;
+   row.ge_opv       = gp.obj_pv;
+   row.ge_bldc      = gp.bldc;
+   row.ge_attempt   = snap.totals.ge_attempt - g_perf_csv_snap.totals.ge_attempt;
+   row.ge_accept    = snap.totals.ge_accept  - g_perf_csv_snap.totals.ge_accept;
+   row.mhz          = (uint16_t)mhz;
+   row.bus_mhz      = (uint16_t)scePowerGetBusClockFrequency();
+   row.target_mhz   = (uint16_t)(psp_clock_is_adaptive(cmode) ? clock_gov_steps[g_gov.idx] : (int)mhz);
+   row.gba_mode     = (int8_t)(g_pcfg.console == FE_CONSOLE_GBA ? (int)(io_registers[0x00] & 7) : -1);
+   row.bld_mode     = (int8_t)(g_pcfg.console == FE_CONSOLE_GBA ? (int)((io_registers[0x28] >> 6) & 3) : -1);
+   row.clock_mode   = (uint8_t)cmode;
+   row.smooth       = (uint8_t)g_pcfg.smooth;
+   row.pad[0]       = row.pad[1] = 0;
+   perf_ring_push(&row);
+   g_perf_max_frame_us = 0;
+   g_perf_csv_snap = snap;
+}
+
+static __attribute__((noinline, section(".text.sorted.fe_perf")))
+void perf_osd_update(unsigned now)
+{
+   perf_snapshot_t snap;
+   perf_osd_bucket_t *b;
+   unsigned el, i, n2;
+   unsigned sum_el4 = 0, sum_emu4 = 0, sum_drw4 = 0;
+   unsigned sum_el2 = 0, sum_core2 = 0, sum_me2 = 0, sum_gu2 = 0;
+   unsigned emu10, draw10, mhz;
+   char fbuf[64];
+   int fn;
+
+   if (!now)
+      return;
+   if (!g_perf_osd_snap.valid)
    {
-      vid_ge_ppu_prof gp;
-      vid_ge_ppu_get_prof(&gp);
-      if (g_mer_ge_why != 0)
-         memset(&gp, 0, offsetof(vid_ge_ppu_prof, bldc));
-      if (g_mer_ge_why == ~0u)
-         gp.bldc = 0;
-   perf_log_write(++g_perf.sec,
-                  scePowerGetCpuClockFrequency(),
-                  g_pcfg.smooth,
-                  (unsigned)((unsigned long long)g_perf.frames * 1000000u / el),
-                  (unsigned)((unsigned long long)drw * 1000000u / el),
-                  (g_perf.core_sum > g_perf.me_wait_sum
-                      ? g_perf.core_sum - g_perf.me_wait_sum : 0u)
-                     / g_perf.frames,
-                  g_perf.me_wait_sum / g_perf.frames,
-                  g_perf.me_busy_sum / g_perf.frames,
-                  g_perf.gu_sum / g_perf.frames,
-                  flush_ram_smc - g_perf.smc0,
-                  flush_ram_dma - g_perf.dma0,
-                  /* gba_memory.h's REG_DISPCNT (0x00) and REG_BLDCNT (0x28);
-                   * io_registers is native order on this target. */
-                  g_pcfg.console == FE_CONSOLE_GBA
-                      ? (int)(io_registers[0x00] & 7) : -1,
-                  g_pcfg.console == FE_CONSOLE_GBA
-                      ? (int)((io_registers[0x28] >> 6) & 3) : -1,
-                  /* Step 3.4: the last GE PPU decision (psp/ge_ppu.h's
-                   * GE_WHY_* mask; 0 = the GE drew it, 0xffffffff = not
-                   * attempted -- no ME, no visible-end post). */
-                  g_mer_ge_why,
-                  &gp);
+      perf_take_snapshot(&g_perf_osd_snap, now);
+      g_osd_ring_idx = 0;
+      g_osd_ring_n = 0;
+      goto save_bench;
    }
-   perf_window_reset();
+   el = now - g_perf_osd_snap.now_us;
+   if (el < 500000u)
+      return;
+   perf_take_snapshot(&snap, now);
+   if (el > 1500000u || snap.totals.emu_done <= g_perf_osd_snap.totals.emu_done)
+   {
+      g_perf_osd_snap = snap;
+      g_osd_ring_idx = 0;
+      g_osd_ring_n = 0;
+      goto save_bench;
+   }
+   b = &g_osd_ring[g_osd_ring_idx];
+   b->emu        = snap.totals.emu_done  - g_perf_osd_snap.totals.emu_done;
+   b->draw       = snap.totals.draw_done - g_perf_osd_snap.totals.draw_done;
+   b->elapsed_us = el;
+   b->core_us    = (unsigned)(snap.totals.core_exclusive_us - g_perf_osd_snap.totals.core_exclusive_us);
+   b->me_mid_us  = ((unsigned)(snap.totals.me_lower_us - g_perf_osd_snap.totals.me_lower_us) +
+                    (unsigned)(snap.totals.me_upper_us - g_perf_osd_snap.totals.me_upper_us)) >> 1;
+   b->gu_us      = (unsigned)(snap.totals.gu_host_us  - g_perf_osd_snap.totals.gu_host_us);
+   g_osd_ring_idx = (g_osd_ring_idx + 1u) & 3u;
+   if (g_osd_ring_n < 4u)
+      g_osd_ring_n++;
+
+   n2 = g_osd_ring_n >= 2u ? 2u : g_osd_ring_n;
+   for (i = 0; i < g_osd_ring_n; i++)
+   {
+      const perf_osd_bucket_t *k = &g_osd_ring[(g_osd_ring_idx + 3u - i) & 3u];
+      sum_el4  += k->elapsed_us;
+      sum_emu4 += k->emu;
+      sum_drw4 += k->draw;
+      if (i < n2)
+      {
+         sum_el2   += k->elapsed_us;
+         sum_core2 += k->core_us;
+         sum_me2   += k->me_mid_us;
+         sum_gu2   += k->gu_us;
+      }
+   }
+   emu10  = perf_rate_scale(sum_emu4, sum_el4, 10000u);
+   draw10 = perf_rate_scale(sum_drw4, sum_el4, 10000u);
+   mhz    = (unsigned)scePowerGetCpuClockFrequency();
+   fn = snprintf(fbuf, sizeof(fbuf), "%u.%u (%u.%u) %uMHz C%u%% M%u%% G%u%%",
+                 emu10 / 10u, emu10 % 10u,
+                 draw10 / 10u, draw10 % 10u,
+                 mhz,
+                 perf_pct_clamped(sum_core2, sum_el2),
+                 perf_pct_clamped(sum_me2,   sum_el2),
+                 perf_pct_clamped(sum_gu2,   sum_el2));
+   if (g_pcfg.bench_mode && fn > 0)
+   {
+      if (gamepak_must_swap() && fn < (int)sizeof(fbuf))
+         fn += snprintf(fbuf + fn, sizeof(fbuf) - (size_t)fn, " pg%u",
+                        (unsigned)(gamepak_page_loads - g_osd_bench0.pg));
+      if ((snap.smc != g_perf_osd_snap.smc || snap.dma != g_perf_osd_snap.dma) &&
+          fn < (int)sizeof(fbuf))
+         snprintf(fbuf + fn, sizeof(fbuf) - (size_t)fn,
+                  " s%u x%u j%u%% f%u%%",
+                  (unsigned)(snap.smc - g_perf_osd_snap.smc),
+                  (unsigned)(smc_blk_xlat_total - g_osd_bench0.xlat),
+                  perf_pct_clamped((unsigned)(cph_jit_total - g_osd_bench0.jit), el),
+                  perf_pct_clamped((unsigned)(smc_flush_us - g_osd_bench0.fus), el));
+   }
+   osd_chip_fps(fbuf);
+   g_perf_osd_snap = snap;
+save_bench:
+   g_osd_bench0.pg   = (unsigned)gamepak_page_loads;
+   g_osd_bench0.fus  = (unsigned)smc_flush_us;
+   g_osd_bench0.xlat = (unsigned)smc_blk_xlat_total;
+   g_osd_bench0.jit  = (unsigned)cph_jit_total;
 }
 
 static __attribute__((noinline, noclone, section(".text.startup.fe_frame_loop")))
@@ -231,7 +344,7 @@ void frame_loop(loop_t *L, const session_ctx *S)
       if (ui_active())
       {
          g_eco_skip = 0;
-         perf_window_reset();
+         perf_mark_discont();
       }
       if (g_perf_rig && rig_expired(g_frame_start_us))
       {
@@ -1271,9 +1384,9 @@ void frame_loop(loop_t *L, const session_ctx *S)
             g_ll_iter_h = 1;
          else if (!dfr_defer())   /* LATE PRESENT: N's render not in yet */
          {
-            unsigned gu_t0 = (unsigned)sceKernelGetSystemTimeLow();
+            unsigned gu_t0 = perf_gu_begin();
             me_rend_present(); /* ME renderer: swap-phase present (FF triage) */
-            perf_gu_add((unsigned)sceKernelGetSystemTimeLow() - gu_t0);
+            perf_gu_end(gu_t0);
          }
       }
 #ifdef REWIND
@@ -1288,89 +1401,15 @@ void frame_loop(loop_t *L, const session_ctx *S)
       }
       g_mer_posted = 0;
 
-      /* FPS chip: emulated-frame rate over a ~1 s window, one decimal (a
-       * healthy reading is the GBA's own 59.7).  A window with zero frames
-       * (menu time) re-arms silently instead of flashing "0.0". */
+      /* Compact 2 Hz corner OSD overlay: 4-bucket (2.0 s) FPS, 2-bucket
+       * (1.0 s) C%/M%/G%, live MHz (see perf_osd_update). */
       if (g_pcfg.show_fps)
+         perf_osd_update((unsigned)sceKernelGetSystemTimeLow());
+      else if (g_perf_osd_snap.valid)
       {
-         unsigned fnow = (unsigned)sceKernelGetSystemTimeLow();
-         if (!g_fps_win_us)
-         {
-            g_fps_win_us = fnow ? fnow : 1;
-            g_fps_emu_frames = 0;
-            g_fps_drawn = 0;
-         }
-         else if (fnow - g_fps_win_us >= 1000000u)
-         {
-            if (g_fps_emu_frames)
-            {
-               char fbuf[64];
-               int  fn;
-               unsigned smc_now = flush_ram_smc;
-               unsigned dma_now = flush_ram_dma;
-               unsigned el    = fnow - g_fps_win_us;
-               unsigned fps10 = (unsigned)((unsigned long long)
-                  g_fps_emu_frames * 10000000ull / el);
-               unsigned drawn = (unsigned)((unsigned long long)
-                  g_fps_drawn * 1000000ull / el);
-               /* "emulated (rendered)" — the same pair FrogGBA's counter
-                * reports, so the two can be photographed side by side. */
-               fn = snprintf(fbuf, sizeof(fbuf), "%u.%u fps (%u)",
-                             fps10 / 10, fps10 % 10, drawn);
-               /* Cart bigger than the ROM cache: append the page-fault rate
-                * (32 KiB stick reads/window) — the cause of any hitching. */
-               if (gamepak_must_swap() && fn > 0)
-                  fn += snprintf(fbuf + fn, sizeof(fbuf) - fn, "  pg %u",
-                                 (unsigned)(gamepak_page_loads -
-                                            g_fps_last_pg));
-               /* Cache wipes per second, SPLIT BY SOURCE — they need
-                * different fixes (ADR-0029).  `s` = a CPU store from
-                * translated code hit a tagged halfword.  `d` = a DMA wrote
-                * into tagged IWRAM/EWRAM; a DMA knows its whole destination
-                * range up front, so that one is addressable by a range
-                * invalidate.  Shown only when non-zero. */
-               /* Dynarec diagnostics are for the lab, not the OSD: a player
-                * running a ROM hack should see "59.7 fps (60)", not a row of
-                * flush counters. */
-               if (g_pcfg.bench_mode &&
-                   (smc_now != g_fps_last_smc || dma_now != g_fps_last_dma) &&
-                   fn > 0)
-                  /* s = wipes/s, f = % of wall time INSIDE the flush (the
-                   * tag memset), M = MiB/s memset, w = whole-region wipes/s
-                   * (32K IWRAM / 256K EWRAM each). If f is large, the cost is
-                   * the memset, not the re-translation — and the fix is to
-                   * clear only the pages that carry tags, not the whole span. */
-                  snprintf(fbuf + fn, sizeof(fbuf) - fn,
-                           "  s%u x%u j%u%% f%u%%",
-                           smc_now - g_fps_last_smc,
-                           (unsigned)(smc_blk_xlat_total -
-                                      g_fps_last_xlat),
-                           /* j = % of wall time COMPILING code (needs
-                            * core_phase = 2 in config.ini; reads 0 without
-                            * it).  This is the cost the wipes force. */
-                           (unsigned)((unsigned long long)
-                              (cph_jit_total - g_fps_last_jit) * 100ull / el),
-                           (unsigned)((unsigned long long)
-                              (smc_flush_us - g_fps_last_fus) * 100ull / el));
-               osd_chip_fps(fbuf);
-            }
-            g_fps_last_pg  = gamepak_page_loads;
-            g_fps_last_smc  = flush_ram_smc;
-            g_fps_last_dma  = flush_ram_dma;
-            g_fps_last_fus  = smc_flush_us;
-            g_fps_last_fkb  = smc_flush_bytes;
-            g_fps_last_wide = smc_flush_wide;
-            g_fps_last_xlat = smc_blk_xlat_total;
-            g_fps_last_rom  = flush_rom_total;
-            g_fps_last_jit  = cph_jit_total;
-            g_fps_win_us = fnow ? fnow : 1;
-            g_fps_emu_frames = 0;
-            g_fps_drawn = 0;
-         }
-      }
-      else if (g_fps_win_us)
-      {
-         g_fps_win_us = 0;
+         g_perf_osd_snap.valid = 0;
+         g_osd_ring_idx = 0;
+         g_osd_ring_n = 0;
          osd_chip_fps(NULL);
       }
 
@@ -1432,9 +1471,13 @@ void frame_loop(loop_t *L, const session_ctx *S)
             }
 #endif
             {
+               unsigned fc0 = fe_host_frame_count();
+               uint64_t gu0 = g_perf_totals.gu_host_us;
+               uint64_t wait0 = g_perf_totals.me_wait_us;
                unsigned pf_t0 = (unsigned)sceKernelGetSystemTimeLow();
                fe_host_run_frame();
-               perf_core_add((unsigned)sceKernelGetSystemTimeLow() - pf_t0);
+               perf_core_finish((unsigned)sceKernelGetSystemTimeLow() - pf_t0,
+                                gu0, wait0, fe_host_frame_count() - fc0);
             }
             DRPROF_PHASE(15);        /* DRPH_OUTSIDE */
          }
@@ -1456,9 +1499,13 @@ void frame_loop(loop_t *L, const session_ctx *S)
          if (psp_rewind_tick(g_ff_uncapped))
 #endif
          {
+            unsigned fc0 = fe_host_frame_count();
+            uint64_t gu0 = g_perf_totals.gu_host_us;
+            uint64_t wait0 = g_perf_totals.me_wait_us;
             unsigned pf_t0 = (unsigned)sceKernelGetSystemTimeLow();
             fe_host_run_frame();
-            perf_core_add((unsigned)sceKernelGetSystemTimeLow() - pf_t0);
+            perf_core_finish((unsigned)sceKernelGetSystemTimeLow() - pf_t0,
+                             gu0, wait0, fe_host_frame_count() - fc0);
          }
          DRPROF_PHASE(15);           /* DRPH_OUTSIDE */
 #ifdef GPSP_PERF_RIG
@@ -1821,19 +1868,23 @@ void frame_loop(loop_t *L, const session_ctx *S)
             me_rend_retire_if_idle();
             /* First moment the ME reports done: that IS the render duration
              * (measured from the post), and this wait is idle anyway. */
-            if (g_me_rend && !g_mer_rend_seen && g_mer_post_us &&
-                me_host_idle())
+            if (g_me_rend && !g_mer_rend_seen && g_mer_post_us)
             {
-               unsigned d = (unsigned)sceKernelGetSystemTimeLow() -
-                            g_mer_post_us;
-               perf_me_idle();
-               g_mer_rend_seen = 1;
-               TEL(merend_tel.rend_n++);
-               TEL(merend_tel.rend_us += d);
+               if (me_host_idle())
+               {
+                  unsigned d = (unsigned)sceKernelGetSystemTimeLow() -
+                               g_mer_post_us;
+                  perf_me_idle();
+                  g_mer_rend_seen = 1;
+                  TEL(merend_tel.rend_n++);
+                  TEL(merend_tel.rend_us += d);
 #if defined(FX_SWEEP) && defined(GPSP_PERF_RIG)
-               g_fxs_rn++;  g_fxs_ru += d;
+                  g_fxs_rn++;  g_fxs_ru += d;
 #endif
-               TEL(if (d > merend_tel.rend_max) merend_tel.rend_max = d);
+                  TEL(if (d > merend_tel.rend_max) merend_tel.rend_max = d);
+               }
+               else
+                  perf_me_busy_note((unsigned)sceKernelGetSystemTimeLow());
             }
             /* LOW LATENCY: flip as soon as the frame is complete (tier 0a)
              * or present this iteration's own render (tier 1).  While one
