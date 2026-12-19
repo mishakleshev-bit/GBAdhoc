@@ -422,6 +422,7 @@ void psp_clock_harness_drop(void);
 void psp_display_apply(const char *why);    /* main_psp.c, filters v2 */
 void psp_color_preview(void);               /* main_psp.c, filters v2 */
 int  psp_clock_actual(void);
+int  psp_clock_held(void);
 void psp_audio_volume_apply(void);          /* main_psp.c, Settings > Volume */
 
 /* ----- demo (harness self-drive) ------------------------------------------ */
@@ -2693,9 +2694,9 @@ static void settings_adjust(int id, int dir)
       break;
 #endif
    case SET_CPUCLK:
-      /* 333 -> 222 -> System, live: the game keeps running at the new
-       * clock the moment the row changes.  The player's choice outranks a
-       * Lab arm's harness value from here on. */
+      /* System -> Performance -> Eco -> 222 -> 333, live: the game keeps
+       * running at the new clock the moment the row changes.  The player's
+       * choice outranks a Lab arm's harness value from here on. */
       g_pcfg.cpu_clock = pcfg_clock_step(g_pcfg.cpu_clock, dir);
       psp_clock_harness_drop();
       psp_clock_apply("menu");
@@ -3081,7 +3082,16 @@ static const char *set_info(int id, char *f, size_t n)
    {
       /* A CFW clock setting can refuse ours: say what is really running. */
       int want = psp_clock_mode(), mhz = psp_clock_actual();
-      if (want != PCFG_CLOCK_SYSTEM && mhz != want)
+      if (want == PCFG_CLOCK_AUTO || want == PCFG_CLOCK_ECO)
+      {
+         if (psp_clock_held())
+            snprintf(f, n, "Your CFW keeps the clock at %d MHz.", mhz);
+         else if (want == PCFG_CLOCK_AUTO)
+            snprintf(f, n, "Performance: %d MHz now. Full 60 FPS, auto 75-333 MHz.", mhz);
+         else
+            snprintf(f, n, "Eco: %d MHz now. Steady 30 FPS to save battery, auto 75-333 MHz.", mhz);
+      }
+      else if (want != PCFG_CLOCK_SYSTEM && mhz != want)
          snprintf(f, n, "Your CFW keeps the clock at %d MHz.", mhz);
       else if (want == PCFG_CLOCK_SYSTEM)
          snprintf(f, n, mhz < 333

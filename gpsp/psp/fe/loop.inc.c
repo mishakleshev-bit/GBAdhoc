@@ -50,6 +50,69 @@ static void perf_window_reset(void)
    unsigned sec = g_perf.sec;
    memset(&g_perf, 0, sizeof(g_perf));
    g_perf.sec = sec;
+   clock_gov_win_reset();
+}
+
+static __attribute__((noinline, section(".text.sorted.fe_perf")))
+void clock_gov_window_tick(int ff_active, int link_active)
+{
+   unsigned now = (unsigned)sceKernelGetSystemTimeLow();
+   unsigned el, frames, drawn, core_sum, me_wait_sum, me_busy_sum, gu_sum;
+   unsigned core_pure_us, main_busy_us, me_busy_us, busy_us;
+   int eco, target;
+
+   if (!now)
+      return;
+   if (ff_active || link_active)
+   {
+      target = clock_gov_decide(&g_gov, 0, 0, 0, 0, 0, ff_active, link_active);
+      psp_clock_auto_apply(target);
+      clock_gov_win_reset();
+      return;
+   }
+   if (!g_gov_win.start_us)
+   {
+      g_gov_win.start_us = now;
+      g_gov_win.drw0 = g_perf_drawn;
+      g_gov_win.prev_frames = g_perf.frames;
+      g_gov_win.prev_core = g_perf.core_sum;
+      g_gov_win.prev_me_wait = g_perf.me_wait_sum;
+      g_gov_win.prev_me_busy = g_perf.me_busy_sum;
+      g_gov_win.prev_gu = g_perf.gu_sum;
+      return;
+   }
+   el = now - g_gov_win.start_us;
+   if (el < 250000u)
+      return;
+   /* Guard against menu/pause stalls or empty windows. */
+   if (el > 1500000u || g_perf.frames <= g_gov_win.prev_frames)
+   {
+      clock_gov_win_reset();
+      return;
+   }
+   frames      = g_perf.frames      - g_gov_win.prev_frames;
+   core_sum    = g_perf.core_sum    - g_gov_win.prev_core;
+   me_wait_sum = g_perf.me_wait_sum - g_gov_win.prev_me_wait;
+   me_busy_sum = g_perf.me_busy_sum - g_gov_win.prev_me_busy;
+   gu_sum      = g_perf.gu_sum      - g_gov_win.prev_gu;
+   drawn       = g_perf_drawn       - g_gov_win.drw0;
+
+   core_pure_us = (core_sum > me_wait_sum ? core_sum - me_wait_sum : 0u) / frames;
+   main_busy_us = core_pure_us + (gu_sum / frames);
+   me_busy_us   = me_busy_sum / frames;
+   busy_us      = main_busy_us > me_busy_us ? main_busy_us : me_busy_us;
+   eco          = (psp_clock_mode() == PCFG_CLOCK_ECO);
+   target       = clock_gov_decide(&g_gov, eco, busy_us, frames, drawn, el,
+                                   ff_active, link_active);
+   psp_clock_auto_apply(target);
+
+   g_gov_win.start_us = now;
+   g_gov_win.drw0 = g_perf_drawn;
+   g_gov_win.prev_frames = g_perf.frames;
+   g_gov_win.prev_core = g_perf.core_sum;
+   g_gov_win.prev_me_wait = g_perf.me_wait_sum;
+   g_gov_win.prev_me_busy = g_perf.me_busy_sum;
+   g_gov_win.prev_gu = g_perf.gu_sum;
 }
 
 static __attribute__((noinline, section(".text.sorted.fe_perf"))) void perf_window_tick(void)
@@ -144,6 +207,7 @@ void frame_loop(loop_t *L, const session_ctx *S)
    long player_shot_n = L->player_shot_n, ui_ctl_demo = L->ui_ctl_demo;
    long ui_demo = L->ui_demo, wake_shot = L->wake_shot;
 
+   g_eco_skip = 0;
    while (g_running)
    {
       unsigned frames;
@@ -165,7 +229,10 @@ void frame_loop(loop_t *L, const session_ctx *S)
       FE_LP_SET(FELP_L_TOP);
       g_frame_start_us = frame_t0 ? frame_t0 : net_now_us();
       if (ui_active())
+      {
+         g_eco_skip = 0;
          perf_window_reset();
+      }
       if (g_perf_rig && rig_expired(g_frame_start_us))
       {
          exit_code=6; exit_reason="perf_timeout"; g_running=0; break;
@@ -1126,7 +1193,18 @@ void frame_loop(loop_t *L, const session_ctx *S)
                if (!draw)
                   TEL(g_ffw_gated++);
             }
-            fe_host_skip_override(period ? !draw : -1);
+            int skip_ovr = -1;
+            if (period)
+               skip_ovr = !draw;
+            else if (!ff_engaged && !g_ff_uncapped &&
+                     psp_clock_mode() == PCFG_CLOCK_ECO)
+            {
+               skip_ovr = g_eco_skip;
+               g_eco_skip ^= 1;
+            }
+            else
+               g_eco_skip = 0;
+            fe_host_skip_override(skip_ovr);
          }
       }
 
@@ -1820,6 +1898,9 @@ void frame_loop(loop_t *L, const session_ctx *S)
       if (g_perf_rig)
          rig_note(fe_host_frame_count(), (unsigned)(net_now_us()-g_frame_start_us), rig_work_us);
       ff_win_note(); /* @lab */ LAB_FFP(lab_ffpace_loop(g_ff_user, g_ff_gate, g_ff_mult, g_ff_uncapped, g_me_rend);)
+      if (psp_clock_is_adaptive(psp_clock_mode()))
+         clock_gov_window_tick(g_ff_user || g_ff_uncapped,
+                               session || link_session_any());
       perf_window_tick();
       FE_LP_SET(FELP_LOOP);
    }

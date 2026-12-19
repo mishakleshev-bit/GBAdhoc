@@ -186,6 +186,35 @@ static int psp_rewind_land(const char *why, unsigned budget_us);
 static int g_clk_sys_cpu, g_clk_sys_bus;   /* the clock the EBOOT found */
 static int g_clk_set;                      /* 1 = ours is in force        */
 static int g_clk_harness = -1;             /* harness cpu_clock; -1 none  */
+static clock_gov_t g_gov = { CLOCK_GOV_INIT_IDX, 0, 0 };
+static int g_eco_skip;                     /* Eco 30 FPS 1-of-2 parity bit */
+
+typedef struct clock_gov_win
+{
+   unsigned start_us;
+   unsigned drw0;
+   unsigned prev_frames;
+   unsigned prev_core;
+   unsigned prev_me_wait;
+   unsigned prev_me_busy;
+   unsigned prev_gu;
+} clock_gov_win;
+static clock_gov_win g_gov_win;
+
+static inline void clock_gov_win_reset(void)
+{
+   memset(&g_gov_win, 0, sizeof(g_gov_win));
+}
+
+static inline int psp_clock_is_adaptive(int mode)
+{
+   return mode == PCFG_CLOCK_AUTO || mode == PCFG_CLOCK_ECO;
+}
+
+int psp_clock_held(void)
+{
+   return g_gov.held;
+}
 
 static void psp_clock_capture(void)
 {
@@ -252,11 +281,23 @@ void psp_clock_apply(const char *why)
    int cpu0 = scePowerGetCpuClockFrequency();
    int bus0 = scePowerGetBusClockFrequency();
    int rc = 0, call = 0;
+   int want_mhz = psp_clock_is_adaptive(mode) ? clock_gov_steps[CLOCK_GOV_INIT_IDX] : mode;
 
+   g_eco_skip = 0;
    if (mode != PCFG_CLOCK_SYSTEM)
    {
-      /* pll = cpu = bus * 2, as 333/333/166 always was. */
-      rc = scePowerSetClockFrequency(mode, mode, mode / 2);
+      if (psp_clock_is_adaptive(mode))
+      {
+         clock_gov_reset(&g_gov);
+         rc = scePowerSetClockFrequency(222, 222, 111);
+         g_gov.held = (scePowerGetCpuClockFrequency() != 222);
+      }
+      else
+      {
+         g_gov.held = 0;
+         /* pll = cpu = bus * 2, as 333/333/166 always was. */
+         rc = scePowerSetClockFrequency(mode, mode, mode / 2);
+      }
       call = 1;
       g_clk_set = 1;
    }
@@ -269,9 +310,14 @@ void psp_clock_apply(const char *why)
                                                   : g_clk_sys_bus * 2;
       if (pll > 333)
          pll = 333;
+      g_gov.held = 0;
       rc = scePowerSetClockFrequency(pll, g_clk_sys_cpu, g_clk_sys_bus);
       call = 1;
       g_clk_set = 0;
+   }
+   else
+   {
+      g_gov.held = 0;
    }
    /* held=1: the call was made and the clock did not move (a CFW's). */
    fe_evt("clock why=%s mode=%s src=%s was=%d/%d now=%d/%d entry=%d/%d "
@@ -280,8 +326,22 @@ void psp_clock_apply(const char *why)
           scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency(),
           g_clk_sys_cpu, g_clk_sys_bus, call, rc,
           call && mode != PCFG_CLOCK_SYSTEM &&
-             scePowerGetCpuClockFrequency() != mode);
+             scePowerGetCpuClockFrequency() != want_mhz);
    FE_EVT_ONLY(cpu0); FE_EVT_ONLY(bus0); FE_EVT_ONLY(rc); FE_EVT_ONLY(why);
-   FE_EVT_ONLY(call);
+   FE_EVT_ONLY(call); FE_EVT_ONLY(want_mhz);
+}
+
+static __attribute__((noinline, section(".text.sorted.fe_perf")))
+void psp_clock_auto_apply(int target_mhz)
+{
+   int cur;
+   if (g_gov.held)
+      return;
+   cur = scePowerGetCpuClockFrequency();
+   if (target_mhz == cur)
+      return;
+   (void)scePowerSetClockFrequency(target_mhz, target_mhz, target_mhz / 2);
+   if (scePowerGetCpuClockFrequency() != target_mhz)
+      g_gov.held = 1;
 }
 

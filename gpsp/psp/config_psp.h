@@ -73,36 +73,52 @@ static inline int pcfg_audio_hw_volume(int v)
    return PCFG_AUDIO_HW_MAX * v / 100;
 }
 /* CPU CLOCK (Settings > "CPU clock", CONFIG.INI `cpu_clock`): 333 MHz, the
- * default every release since 3.5.0 has forced (ADR-0004), 222 MHz, or 0 =
- * System: whatever the firmware or the CFW set before the EBOOT started,
- * with no scePowerSetClockFrequency call at all.  Applied at boot, when the
- * row changes, after a wake and after the in-process return (main_psp.c
- * psp_clock_apply).  Any other number is 333: a value we do not know must
- * never leave a player slower than they asked for. */
+ * default every release since 3.5.0 has forced (ADR-0004), 222 MHz, 1 =
+ * Performance (full 60 FPS, adaptive 75-333 MHz), 2 = Eco (steady 30 FPS
+ * 1-of-2 draw gate, adaptive 75-333 MHz), or 0 = System: whatever the firmware
+ * or the CFW set before the EBOOT started, with no scePowerSetClockFrequency
+ * call at all.  Applied at boot, when the row changes, after a wake and after
+ * the in-process return (main_psp.c psp_clock_apply).  Any other number is 333:
+ * a value we do not know must never leave a player slower than they asked
+ * for. */
 #define PCFG_CLOCK_SYSTEM  0
+#define PCFG_CLOCK_AUTO    1
+#define PCFG_CLOCK_ECO     2
 #define PCFG_CLOCK_222     222
 #define PCFG_CLOCK_333     333
 #define PCFG_CLOCK_DEFAULT PCFG_CLOCK_333
 static inline int pcfg_clock_snap(long mhz)
 {
-   return mhz == PCFG_CLOCK_SYSTEM || mhz == PCFG_CLOCK_222 ? (int)mhz
-                                                           : PCFG_CLOCK_333;
+   return (mhz == PCFG_CLOCK_SYSTEM || mhz == PCFG_CLOCK_AUTO ||
+           mhz == PCFG_CLOCK_ECO || mhz == PCFG_CLOCK_222)
+             ? (int)mhz
+             : PCFG_CLOCK_333;
 }
-/* 333 -> 222 -> System -> 333 (dir < 0: the other way). */
+static inline int pcfg_clock_clamp(long mhz)
+{
+   return pcfg_clock_snap(mhz);
+}
+/* System -> Performance -> Eco -> 222 MHz -> 333 MHz (dir < 0: reversed). */
 static inline int pcfg_clock_step(int mhz, int dir)
 {
    mhz = pcfg_clock_snap(mhz);
    if (dir < 0)
-      return mhz == PCFG_CLOCK_333 ? PCFG_CLOCK_SYSTEM :
-             mhz == PCFG_CLOCK_222 ? PCFG_CLOCK_333 : PCFG_CLOCK_222;
-   return mhz == PCFG_CLOCK_333 ? PCFG_CLOCK_222 :
-          mhz == PCFG_CLOCK_222 ? PCFG_CLOCK_SYSTEM : PCFG_CLOCK_333;
+      return mhz == PCFG_CLOCK_SYSTEM ? PCFG_CLOCK_333 :
+             mhz == PCFG_CLOCK_AUTO   ? PCFG_CLOCK_SYSTEM :
+             mhz == PCFG_CLOCK_ECO    ? PCFG_CLOCK_AUTO :
+             mhz == PCFG_CLOCK_222    ? PCFG_CLOCK_ECO : PCFG_CLOCK_222;
+   return mhz == PCFG_CLOCK_SYSTEM ? PCFG_CLOCK_AUTO :
+          mhz == PCFG_CLOCK_AUTO   ? PCFG_CLOCK_ECO :
+          mhz == PCFG_CLOCK_ECO    ? PCFG_CLOCK_222 :
+          mhz == PCFG_CLOCK_222    ? PCFG_CLOCK_333 : PCFG_CLOCK_SYSTEM;
 }
 static inline const char *pcfg_clock_name(int mhz)
 {
    mhz = pcfg_clock_snap(mhz);
    return mhz == PCFG_CLOCK_SYSTEM ? "System" :
-          mhz == PCFG_CLOCK_222 ? "222 MHz" : "333 MHz";
+          mhz == PCFG_CLOCK_AUTO   ? "Performance" :
+          mhz == PCFG_CLOCK_ECO    ? "Eco" :
+          mhz == PCFG_CLOCK_222    ? "222 MHz" : "333 MHz";
 }
 /* BATTERY PERCENTAGE FROM VOLTAGE (ui_psp.c batt_poll; pure, so the host
  * test covers it).  Ten points calibrated from a continuous PSP Street
@@ -277,7 +293,7 @@ typedef struct
     * ON since 3.0.0 (the Go A/B rig, 21/21); `rom_resident = 0` pages. */
    int  rom_resident;
    int  show_fps;     /* 1 = OSD chip with emulated-frame rate (default 0) */
-   int  cpu_clock;    /* PCFG_CLOCK_*: 333 (default), 222, 0 = System */
+   int  cpu_clock;    /* PCFG_CLOCK_*: 333 (default), 222, 2 Eco, 1 Perf, 0 System */
    /* Settings > "Quick load asks first", CONFIG.INI `quick_load_ask`: 1
     * (default) = the quick load (bind_quickload) opens the SAVE STATES page
     * with "Load Slot 1?" on its plate; 0 = it loads slot 1 at once, as

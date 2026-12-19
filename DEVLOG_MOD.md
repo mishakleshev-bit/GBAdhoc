@@ -2331,6 +2331,78 @@ Mode 1/2 (лимит 2 полосы, макс. 128×128) — ok (`-std=c99 -O2 -
 | `EBOOT.PBP` | 3 432 445 | `3ae6afb739d7a7c95ac0d245df196e789bff79198ac082dfd2a86c3c530ae816` |
 | `gbadhoc_me.prx` | 156 786 | `b999d9bdb341b4b8c57923363a12245aba880375e10094fb63f4c0ade8723cff` |
 
+## Шаг 5 - адаптивные режимы питания/производительности `Performance` и `Eco` (75–333 МГц)
+
+- **Конфиг и UI (`gpsp/psp/config_psp.h`, `gpsp/psp/ui_psp.c`)**:
+  - Добавлены режимы `PCFG_CLOCK_AUTO` (`1`, `"Performance"`) и
+    `PCFG_CLOCK_ECO` (`2`, `"Eco"`); `PCFG_CLOCK_DEFAULT` оставлен `PCFG_CLOCK_333`
+    для обратной совместимости конфигов и тестов.
+  - Обновлены `pcfg_clock_snap()` (добавлен алиас `pcfg_clock_clamp()`),
+    `pcfg_clock_step()` и `pcfg_clock_name()`: порядок цикла
+    `System -> Performance -> Eco -> 222 MHz -> 333 MHz` (и обратный для `dir < 0`).
+  - В `SET_CPUCLK` (`ui_psp.c`) нижняя строка показывает живую частоту и описание
+    режима:
+    - `Performance`: `"Performance: %d MHz now. Full 60 FPS, auto 75-333 MHz."`
+    - `Eco`: `"Eco: %d MHz now. Steady 30 FPS to save battery, auto 75-333 MHz."`
+    - При блокировке частоты со стороны CFW (`psp_clock_held()`) сохраняется
+      сообщение `"Your CFW keeps the clock at %d MHz."`.
+- **Чистый C-гувернер (`gpsp/psp/clock_gov.h`)**:
+  - Единая безопасная дискретная лестница частот PSP (8 ступеней, `0..7`):
+    `75 / 100 / 133 / 166 / 222 / 266 / 300 / 333` МГц (`scePowerSetClockFrequency(mhz, mhz, mhz / 2)`),
+    общая для `Performance` и `Eco`.
+  - `clock_gov_t` (`idx` старт `4` = `222 МГц`, `cool_windows`, `held`),
+    `clock_gov_reset()` и чистая функция `clock_gov_decide()`:
+    - Мгновенный форс на `333 МГц` при `ff_active || link_active`.
+    - `Performance`: пропуск при `drawn < frames`.
+    - `Eco`: ожидается 1 из 2 кадров (`drawn + 1 < frames / 2`) или падение
+      темпа эмуляции (`emu_fps < 57`).
+    - Быстрый пропорциональный разгон при `missed || busy_us > 14200` (не менее
+      `+1` ступени, при потере `>= 2` кадров не менее `+2`).
+    - Медленное предиктивное снижение (`pred_us < 13000` на 12 окнах подряд,
+      `~3.0 с` запаса) без осцилляции.
+- **Интеграция во фронтенд (`gpsp/psp/main_psp.c`, `fe/display.a.inc.c`, `fe/loop.inc.c`, `fe/session.inc.c`)**:
+  - В `display.a.inc.c`: `psp_clock_is_adaptive()`, `psp_clock_held()`,
+    сброс `g_gov` и `g_eco_skip` в `psp_clock_apply()` с установкой `222/111`,
+    холодный `psp_clock_auto_apply()` (`noinline`, `.text.sorted.fe_perf`).
+  - В `loop.inc.c`: при `period == 0 && !ff_engaged && !g_ff_uncapped && psp_clock_mode() == PCFG_CLOCK_ECO`
+    чередуется `g_eco_skip` (`0, 1, 0, 1...`) через `fe_host_skip_override()`
+    (FF-гейт `period != 0` не тронут, сброс при меню/паузе/старте сессии);
+    раз в `~250 мс` вызывается `clock_gov_window_tick()` (`noinline`,
+    `.text.sorted.fe_perf`) с защитой от пауз (`el > 1500000u`) и сбросом окна
+    в `perf_window_reset()`.
+  - `session.inc.c`: буст 333 МГц на загрузке ROM автоматически работает и для
+    `PCFG_CLOCK_AUTO` (`1`) и `PCFG_CLOCK_ECO` (`2`), после `fe_host_boot()`
+    возвращает `222 МГц` через `psp_clock_apply("rom_loaded")`; добавлен сброс
+    `clock_gov_win_reset()` и `g_eco_skip = 0` при старте игры.
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: обновлён до `stage5-$(git rev-parse --short HEAD ...)`
+  (в ELF: `stage5-2466b9c`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov` (новый, `-std=c99 -O2 -Wall -Wextra -Werror`): `PASS`
+  (безопасность лестницы, все 5 режимов `clamp`/`step`/`name`, быстрый прыжок
+  вверх с 75 МГц, 12-оконный гистерезис, граница без осцилляции, `Eco` 1-of-2
+  без ложного разгона, падение темпа `< 57 FPS`, оверрайды `ff`/`link`, гарды).
+- `test_ge_ppu` (`-std=c99 -O2 -Wall -Wextra -Werror`): `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+- `test_session_reset.py`: `PASS`.
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+`layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся,
+страница не потрачена; `layout_lock.py write release` обновил 3 не-пин записи:
+`size frame_loop` `22600 -> 22992`, `at pace_frame` `0x07f4 -> 0x08a4`,
+`at netpacket_iface` `0x0d08 -> 0x0d28`), `abi_asserts weaknm [release]: ok`,
+0 предупреждений C/C++.
+Свободная куча PSP-1000: 10 761 628 B (образ 13 334 924 B, floor 4 194 304 B).
+В ELF проверены строки `stage5-2466b9c`, `"Performance: %d MHz now. Full 60 FPS, auto 75-333 MHz."` и `"Eco: %d MHz now. Steady 30 FPS to save battery, auto 75-333 MHz."`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `ad3aae867c4f1d09f2ff92b3d7206cb723d3be7b273cc776b3dc9e86a2c505c7` |
+| `gbadhoc_me.prx` | 156 786 | `b999d9bdb341b4b8c57923363a12245aba880375e10094fb63f4c0ade8723cff` |
+| `gpsp_adhoc.elf` | 7 734 372 | md5 `02e473f80887e65b986d0b3a57141f24` |
+
 
 
 

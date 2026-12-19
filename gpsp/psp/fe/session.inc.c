@@ -1058,6 +1058,8 @@ static __attribute__((noinline, section(".text.fe_cold.session_load"))) int sess
     * counters at zero, so its first row is t_s = 1. */
    perf_log_session(rom_path);
    memset(&g_perf, 0, sizeof(g_perf));
+   clock_gov_win_reset();
+   g_eco_skip = 0;
    return -1;
 }
 
