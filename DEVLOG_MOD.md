@@ -2403,6 +2403,28 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 156 786 | `b999d9bdb341b4b8c57923363a12245aba880375e10094fb63f4c0ade8723cff` |
 | `gpsp_adhoc.elf` | 7 734 372 | md5 `02e473f80887e65b986d0b3a57141f24` |
 
+### Шаг 5 hotfix — допуск ±3 МГц при проверке частоты PLL (`display.a.inc.c`)
+
+- На реальном железе PSP деление PLL округляет `scePowerGetCpuClockFrequency()`
+  на 1–2 МГц для промежуточных ступеней (75/100/133/266/300 МГц могут
+  читаться как 74/99/132/265/299 МГц), из-за чего строгое `!= target_mhz`
+  ошибочно ставило `g_gov.held = 1` и замораживало гувернер на низкой частоте.
+- Добавлен хелпер `psp_clock_near(int a, int b)` (`|a - b| <= 3`).
+- В `psp_clock_auto_apply()` добавлен ранний выход при `psp_clock_near(cur, target_mhz)`
+  и выставление `g_gov.held = 1` только при `!psp_clock_near(scePowerGetCpuClockFrequency(), target_mhz)`.
+- В `psp_clock_apply()` для адаптивных режимов: `g_gov.held = !psp_clock_near(scePowerGetCpuClockFrequency(), 222);`.
+- Release-сборка (закреплённый образ): `layout.lock [release] OK` (77 записей,
+  0 отличий; ни один пин не сдвинулся, `layout_lock.py write release` обновил
+  `at pace_frame` `0x08a4 -> 0x08a8`), `abi_asserts weaknm [release]: ok`,
+  0 предупреждений C/C++. `gbadhoc_me.prx` без изменений.
+- Свободная куча PSP-1000: 10 761 628 B (образ 13 334 924 B, floor 4 194 304 B).
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `49a1addc9155414e8423620bd6284ed93fb38b41baec326ff59ada2b3d0392b9` |
+| `gbadhoc_me.prx` | 156 786 | `b999d9bdb341b4b8c57923363a12245aba880375e10094fb63f4c0ade8723cff` |
+| `gpsp_adhoc.elf` | 7 734 864 | md5 `ccb09632817107cd33954d4da034a3ac` |
+
 
 
 

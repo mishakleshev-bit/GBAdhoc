@@ -206,6 +206,12 @@ static inline void clock_gov_win_reset(void)
    memset(&g_gov_win, 0, sizeof(g_gov_win));
 }
 
+static inline int psp_clock_near(int a, int b)
+{
+   int d = a - b;
+   return d >= -3 && d <= 3;
+}
+
 static inline int psp_clock_is_adaptive(int mode)
 {
    return mode == PCFG_CLOCK_AUTO || mode == PCFG_CLOCK_ECO;
@@ -290,7 +296,7 @@ void psp_clock_apply(const char *why)
       {
          clock_gov_reset(&g_gov);
          rc = scePowerSetClockFrequency(222, 222, 111);
-         g_gov.held = (scePowerGetCpuClockFrequency() != 222);
+         g_gov.held = !psp_clock_near(scePowerGetCpuClockFrequency(), 222);
       }
       else
       {
@@ -338,10 +344,10 @@ void psp_clock_auto_apply(int target_mhz)
    if (g_gov.held)
       return;
    cur = scePowerGetCpuClockFrequency();
-   if (target_mhz == cur)
+   if (psp_clock_near(cur, target_mhz))
       return;
    (void)scePowerSetClockFrequency(target_mhz, target_mhz, target_mhz / 2);
-   if (scePowerGetCpuClockFrequency() != target_mhz)
+   if (!psp_clock_near(scePowerGetCpuClockFrequency(), target_mhz))
       g_gov.held = 1;
 }
 
