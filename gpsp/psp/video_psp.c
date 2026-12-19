@@ -13,7 +13,6 @@
  * model it applies to the CLUT is video_color.h's (u16/u32 come from the
  * SDK's psptypes.h here, as they do in every PSP TU). */
 #include <psptypes.h>
-#include "../core_fe.h"       /* vram_clean[], VRAM_DIRTY_PAGES */
 #include "../video_color.h"
 #ifdef __PSP__
 #define GE_PPU_SECTION __attribute__((section(".text.fe_cold2.geppu"), noinline))
@@ -27,7 +26,6 @@
 #define GE_PPU_EXPORT
 #endif
 #include "ge_ppu.h"
-#include "ge_atlas_cache.h"
 /* The 2x kernels and their CPU fallback are cold code: pinned into the
  * frontend's cold tail so they cannot crowd the layout pins, and compiled
  * for size.  The Media Engine build leaves SCALE2X_ATTR empty (scale2x.h) and
@@ -3028,19 +3026,12 @@ static union
    } atlas;
 } g_ge_ppu_pool __attribute__((aligned(64)));
 
-/* Mode 0: the atlas cache, keyed by physical BG VRAM offset + page
- * generation (ge_atlas_cache.h).  A tile is converted once, and stays
- * converted while its VRAM page is unchanged. */
-#ifndef GE_TILE_CACHE
-#define GE_TILE_CACHE 1
-#endif
-extern uint32_t g_vram_page_gen[VRAM_DIRTY_PAGES];
-static ge_atlas_cache g_ge_atlas;
-static uint32_t   g_ge_dirty4, g_ge_dirty8;
+/* Mode 0: per BG, GBA tile number -> atlas slot (0xFFFF = not converted yet)
+ * and the frame's atlas fill.  A tile is converted once, on first use. */
+static uint16_t   g_ge_slot4[4][1024];
+static uint16_t   g_ge_slot8[4][1024];
+static int        g_ge_n4, g_ge_n8;
 static ge_ppu_tile g_ge_tiles[GE_PPU_TILE_MAX];
-/* 4 bpp emission: stable bank buckets, then contiguous slices. */
-static uint8_t    g_ge_banks[GE_PPU_TILE_MAX];
-static uint16_t   g_ge_order[GE_PPU_TILE_MAX];
 static uint32_t   g_ge_t4_abgr[256];
 /* This frame's slice of the pool: the two text atlases and the affine maps,
  * laid out by ge_ppu_pool_layout (Step 4.3b). */
@@ -3694,21 +3685,26 @@ static GE_PPU_HOT void ge_ppu_tile_emit(ge_tile_vtx *v, const ge_ppu_tile *t)
    v[1].x = q.x1; v[1].y = q.y1; v[1].z = 0;
 }
 
-/* Draw one contiguous slice, already homogeneous by bank (-1 = 8 bpp), as
- * chunked GU_SPRITES calls (max 400 tiles per call so no reservation exceeds
- * the list cap), clipped to `c`.  `order` maps the slice position to the tile
- * in `tiles`; no per-tile bank filtering is left in the loop. */
+/* Draw the tiles of one bank (-1 = all, for 8 bpp) as chunked GU_SPRITES
+ * calls (max 400 tiles per call so no reservation exceeds the list cap),
+ * clipped to `c`. */
 #define GE_PPU_TILE_CHUNK 400
-static GE_PPU_HOT void ge_ppu_tile_batch(const ge_ppu_tile *tiles,
-                                         const uint16_t *order,
-                                         int start, int n, int bank,
+static GE_PPU_HOT void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int bank,
                                          const ge_clip *c)
 {
-   while (n > 0)
+   int i = 0;
+   while (i < n)
    {
       ge_tile_vtx *v;
-      int cnt = n > GE_PPU_TILE_CHUNK ? GE_PPU_TILE_CHUNK : n;
-      int j;
+      int start = i, cnt = 0, w = 0, j;
+      while (i < n && cnt < GE_PPU_TILE_CHUNK)
+      {
+         if (bank < 0 || tiles[i].bank == bank)
+            cnt++;
+         i++;
+      }
+      if (!cnt)
+         break;
       /* 2 vertices of 10 B (u,v,x,y,z) = 5 words a tile, plus the draw call. */
       ge_ppu_room(32 + cnt * 6);
       /* ge_ppu_room may have restarted the list (its scissor is the screen). */
@@ -3718,13 +3714,12 @@ static GE_PPU_HOT void ge_ppu_tile_batch(const ge_ppu_tile *tiles,
       else
          sceGuClutMode(GU_PSM_8888, 0, 0xFFu, 0);
       v = (ge_tile_vtx *)sceGuGetMemory((unsigned)cnt * 2u * sizeof(ge_tile_vtx));
-      for (j = 0; j < cnt; j++)
-         ge_ppu_tile_emit(v + 2 * j, &tiles[order[start + j]]);
+      for (j = start; j < i; j++)
+         if (bank < 0 || tiles[j].bank == bank)
+            ge_ppu_tile_emit(v + 2 * w++, &tiles[j]);
       sceGuDrawArray(GU_SPRITES,
                      GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
                      cnt * 2, 0, v);
-      start += cnt;
-      n -= cnt;
    }
 }
 
@@ -3738,29 +3733,25 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
 {
    int n = ge_ppu_bg_band(plan, ir, vram, bg, c->y0, c->y1, g_ge_tiles,
                          GE_PPU_TILE_MAX);
-   uint32_t char_base = (uint32_t)plan->bg_char_base[bg] * 0x4000u;
+   const uint16_t *slot;
+   uint16_t bank_mask = 0;
    int i;
    if (n <= 0)
       return;
-   /* The walk names GBA tiles; the GE samples the atlas by slot.  The cache
-    * is keyed by physical VRAM offset, so the same bytes in two BGs share a
-    * slot. */
+   /* The walk names GBA tiles; the GE samples the atlas by slot. */
    if (plan->bg_is8bpp[bg])
    {
+      slot = g_ge_slot8[bg];
       for (i = 0; i < n; i++)
-      {
-         unsigned off = (char_base + (unsigned)g_ge_tiles[i].tile * 64u) & 0xFFFFu;
-         g_ge_tiles[i].tile = g_ge_atlas.slot8[off >> 6];
-         g_ge_order[i] = (uint16_t)i;
-      }
+         g_ge_tiles[i].tile = slot[g_ge_tiles[i].tile];
    }
    else
    {
+      slot = g_ge_slot4[bg];
       for (i = 0; i < n; i++)
       {
-         unsigned off = (char_base + (unsigned)g_ge_tiles[i].tile * 32u) & 0xFFFFu;
-         g_ge_tiles[i].tile = g_ge_atlas.slot4[off >> 5];
-         g_ge_banks[i] = g_ge_tiles[i].bank;
+         g_ge_tiles[i].tile = slot[g_ge_tiles[i].tile];
+         bank_mask |= (uint16_t)(1u << g_ge_tiles[i].bank);
       }
    }
    ge_ppu_room(320);            /* the CLUT upload below has no room check */
@@ -3774,11 +3765,10 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
       ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
       ge_ppu_tex_t8();
       sceGuTexFlush();
-      ge_ppu_tile_batch(g_ge_tiles, g_ge_order, 0, n, -1, c);
+      ge_ppu_tile_batch(g_ge_tiles, n, -1, c);
    }
    else
    {
-      uint16_t bcnt[GEAC_BANKS], boff[GEAC_BANKS];
       int bank;
       if (g_ge_clut_cur != GE_CLUT_BG_T4)
       {
@@ -3787,12 +3777,9 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
       }
       ge_ppu_tex_t4();
       sceGuTexFlush();
-      /* One linear pass buckets by bank; each bank is a contiguous slice. */
-      ge_bucket_banks(g_ge_banks, (unsigned)n, bcnt, boff, g_ge_order);
-      for (bank = 0; bank < (int)GEAC_BANKS; bank++)
-         if (bcnt[bank])
-            ge_ppu_tile_batch(g_ge_tiles, g_ge_order, boff[bank],
-                              bcnt[bank], bank, c);
+      for (bank = 0; bank < 16; bank++)
+         if (bank_mask & (1u << bank))
+            ge_ppu_tile_batch(g_ge_tiles, n, bank, c);
    }
    if (blend)
       sceGuDisable(GU_BLEND);
@@ -3855,116 +3842,61 @@ GE_PPU_COMPACT int ge_ppu_pool_layout(const ge_ppu_plan *plan)
    return 0;
 }
 
-/* Write back only the atlas rows a copy touched: one bit per 32-slot row. */
-GE_PPU_COMPACT void ge_ppu_atlas_wb(uint8_t *base, uint32_t dirty,
-                                    unsigned row_bytes)
-{
-   int r = 0;
-   while (r < 32)
-   {
-      int s;
-      if (!(dirty & (1u << r)))
-      {
-         r++;
-         continue;
-      }
-      s = r;
-      while (r < 32 && (dirty & (1u << r)))
-         r++;
-      sceKernelDcacheWritebackRange(base + (unsigned)s * row_bytes,
-                                    (unsigned)(r - s) * row_bytes);
-   }
-}
-
 /* Convert every tile the frame references into its atlas slot.  Runs before
  * the display list: the GE reads the atlas while the CPU must not rewrite
- * it.  Returns -1 when an atlas is full (the frame falls back).
- *
- * The atlas is persistent: a tile whose physical VRAM page generation did not
- * change is a HIT (no copy, no writeback).  A full atlas is cleared once and
- * the frame is retried; only a single frame that genuinely does not fit
- * fails. */
+ * it.  Returns -1 when an atlas is full (the frame falls back). */
 static GE_PPU_HOT int ge_ppu_atlas_build(const ge_ppu_plan *plan,
                                          const uint16_t (*ir)[GE_PPU_IOREGS],
                                          const uint8_t *vram)
 {
-   uint32_t page_eff[64];
-   int b, bg, p, retried4 = 0, retried8 = 0, restart;
+   int b, bg;
 
-   for (p = 0; p < 64; p++)
-      page_eff[p] = g_vram_page_gen[p] + (vram_clean[p] == 0u ? 1u : 0u);
-   g_ge_dirty4 = g_ge_dirty8 = 0;
-   ge_atlas_cache_set_pool(&g_ge_atlas, g_ge_t4, g_ge_t8,
-                           g_ge_t4_slots, g_ge_t8_slots);
-#if !GE_TILE_CACHE
-   /* A/B arm: the old behaviour, a full rebuild of every referenced tile. */
-   ge_atlas_cache_invalidate(&g_ge_atlas);
-#endif
-
-again:
-   restart = 0;
-   for (b = 0; b < plan->bands.n && !restart; b++)
+   g_ge_n4 = g_ge_n8 = 0;
+   for (bg = 0; bg < 4; bg++)
+   {
+      if (!(plan->bg_mask & (1u << bg)) || (plan->aff_mask & (1u << bg)))
+         continue;
+      if (plan->bg_is8bpp[bg])
+         memset(g_ge_slot8[bg], 0xFF, sizeof(g_ge_slot8[bg]));
+      else
+         memset(g_ge_slot4[bg], 0xFF, sizeof(g_ge_slot4[bg]));
+   }
+   for (b = 0; b < plan->bands.n; b++)
    {
       int y0 = plan->bands.y0[b];
       int y1 = (b + 1 < plan->bands.n) ? plan->bands.y0[b + 1] : GE_PPU_LINES;
-      for (bg = 0; bg < 4 && !restart; bg++)
+      for (bg = 0; bg < 4; bg++)
       {
          int is8, n, t;
-         unsigned char_base;
+         uint16_t *slot;
          uint8_t *atlas;
          if (!(plan->bg_mask & (1u << bg)))
             continue;
          if (plan->aff_mask & (1u << bg))
             continue;             /* affine layers use their own map */
          is8 = plan->bg_is8bpp[bg];
-         char_base = (unsigned)plan->bg_char_base[bg] * 0x4000u;
          n = ge_ppu_bg_band(plan, ir, vram, bg, y0, y1, g_ge_tiles,
                             GE_PPU_TILE_MAX);
          if (n < 0)
             return -1;
+         slot = is8 ? g_ge_slot8[bg] : g_ge_slot4[bg];
          atlas = is8 ? g_ge_t8 : g_ge_t4;
          for (t = 0; t < n; t++)
          {
             unsigned tile = g_ge_tiles[t].tile;
-            unsigned off = (char_base + tile * (is8 ? 64u : 32u)) & 0xFFFFu;
-            unsigned s = 0;
-            int r = ge_atlas_cache_tile(&g_ge_atlas, is8, off,
-                        page_eff[off >> 10], &s,
-                        is8 ? &g_ge_dirty8 : &g_ge_dirty4);
-            if (r == GEAC_FULL)
-            {
-               if (is8 && !retried8)
-               {
-                  retried8 = 1;
-                  ge_atlas_cache_invalidate8(&g_ge_atlas);
-                  restart = 1;
-                  break;
-               }
-               if (!is8 && !retried4)
-               {
-                  retried4 = 1;
-                  ge_atlas_cache_invalidate4(&g_ge_atlas);
-                  restart = 1;
-                  break;
-               }
+            int s;
+            if (slot[tile] != 0xFFFF)
+               continue;
+            if ((is8 ? g_ge_n8 : g_ge_n4) >= (is8 ? g_ge_t8_slots : g_ge_t4_slots))
                return -1;
-            }
-            if (r != GEAC_HIT)
-               ge_ppu_tile_copy(vram, (uint32_t)char_base, tile, is8, s,
-                                atlas);
+            s = is8 ? g_ge_n8++ : g_ge_n4++;
+            slot[tile] = (uint16_t)s;
+            ge_ppu_tile_copy(vram, (uint32_t)plan->bg_char_base[bg] * 0x4000u,
+                             tile, is8, (unsigned)s, atlas);
          }
       }
    }
-   if (restart)
-      goto again;
    return 0;
-}
-
-/* A new ROM / teardown: no cached tile may survive. */
-void vid_ge_ppu_atlas_reset(void)
-{
-   ge_atlas_cache_init(&g_ge_atlas);
-   g_ge_dirty4 = g_ge_dirty8 = 0;
 }
 
 /* Materialise an affine BG's map (8 bpp entries over 8 bpp tiles) as a
@@ -4287,11 +4219,12 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
          if (why) *why = GE_WHY_ATLAS;
          return 0;
       }
-      /* Only the rows a copy touched: a steady frame writes back nothing. */
-      if (g_ge_dirty4)
-         ge_ppu_atlas_wb(g_ge_t4, g_ge_dirty4, 1024u);
-      if (g_ge_dirty8)
-         ge_ppu_atlas_wb(g_ge_t8, g_ge_dirty8, 2048u);
+      if (g_ge_n4)
+         sceKernelDcacheWritebackRange(g_ge_t4,
+                                       ((unsigned)g_ge_n4 + 31u) / 32u * 1024u);
+      if (g_ge_n8)
+         sceKernelDcacheWritebackRange(g_ge_t8,
+                                       ((unsigned)g_ge_n8 + 31u) / 32u * 2048u);
    }
    sceGuStart(GU_DIRECT, gu_next_list());
    g_ge_ppu_syncs = 0;

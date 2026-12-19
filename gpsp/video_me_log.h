@@ -522,11 +522,6 @@ extern "C" const u16 *me_log_line160_oam(void) { return g_ml.on ? g_ml.oam : NUL
  * page's shadow validity is already exact.  Any later clear (the FF profiles
  * post at frame end, after the VBlank has written) must invalidate what it
  * clears, or the next tracked frame would diff against a stale shadow. */
-/* Effective BG VRAM page generation: a page written this frame is gen+1, so
- * the GE atlas cache misses it exactly once, then hits after the handoff.
- * Defined beside vram_clean (gba_memory.c) so non-log builds have it too. */
-extern uint32_t g_vram_page_gen[VRAM_DIRTY_PAGES];
-
 void me_vram_map_consumed(void)
 {
   u32 p;
@@ -535,7 +530,6 @@ void me_vram_map_consumed(void)
     {
       if (!g_ml.just_merged)
         g_ml.valid[p] = 0;
-      g_vram_page_gen[p]++;
       vram_clean[p] = 1;
     }
 }

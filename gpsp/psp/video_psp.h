@@ -261,8 +261,6 @@ typedef struct vid_ge_ppu_prof
    unsigned bldc;
 } vid_ge_ppu_prof;
 void vid_ge_ppu_get_prof(vid_ge_ppu_prof *out);
-/* A new ROM or a teardown: drop the persistent text atlas cache. */
-void vid_ge_ppu_atlas_reset(void);
 
 /* ---- staging-buffer placement (ADR-0034, settled by hardware) ------------
  * The blit costs ~2.5 ms/frame on hardware and unlike the rest of the frame

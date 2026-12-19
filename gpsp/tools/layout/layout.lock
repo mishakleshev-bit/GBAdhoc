@@ -159,7 +159,7 @@
 # the frame loop and the per-frame frontend (round 3 sets; critique-6 MF1)
 at   frame_loop                         0x04e8
 size frame_loop                         23192
-at   pace_frame                         0x08e0
+at   pace_frame                         0x08d0
 # the first symbols after the text pins (`pin` lines below), checked
 at   exit_cb                            0x1374
 at   roster_valid                       0x1290
@@ -182,8 +182,8 @@ at   update_scanline                    0x0200
 at   me_capture_line                    0x0260
 at   _ZL12ml_line_bodym                 0x01c0
 # A cold text, tables, data, the guard block, bss
-at   me_replay_lines                    0x1d40
-at   _ZL10pipe_latchv#1                 0x0800
+at   me_replay_lines                    0x1d00
+at   _ZL10pipe_latchv#1                 0x07c0
 at   netpacket_iface                    0x0d28
 at   gbahot_start                       0x0000
 at   reg                                0x1b00
@@ -194,11 +194,11 @@ at   ewram                              0x0000
 # colouring and the hot-data guard depend on it; critique-8 MF3).  _end
 # alone misses a .bss change that grows before them and shrinks after.
 at   gbab_bregion_start                 0x0000
-at   gbab_rom_branch_hash               0x16a8
+at   gbab_rom_branch_hash               0x15a8
 at   gbab_rom_translation_cache_static  0x1500
 at   gbab_ram_translation_cache_static  0x1500
 at   gbab_bregion_lend                  0x0000
-at   rom_branch_hash                    0x11e8
+at   rom_branch_hash                    0x10e8
 at   rom_translation_cache_static       0x1500
 at   ram_translation_cache_static       0x1500
 at   _end                               0x198c

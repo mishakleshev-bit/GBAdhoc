@@ -687,13 +687,6 @@ def suites(env: Env, baseline: Path | None):
          "gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Ipsp "
          "tools/test_batt_osd.c -o /tmp/t_batt_osd && /tmp/t_batt_osd"),
 
-        # The GE text atlas cache (psp/ge_atlas_cache.h): steady frames,
-        # dirty-page invalidation, the consumed-map handoff, shared
-        # char_bases, overflow reset and the bank-bucketed order.
-        ("ge_atlas", True, lambda: None,
-         "gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Ipsp "
-         "tools/test_ge_atlas.c -o /tmp/t_ge_atlas && /tmp/t_ge_atlas"),
-
         ("sleep_power", True, lambda: None, (
           "python3 tools/tests/test_psp_runtime.py && "
           "python3 tools/tests/test_power_callback.py && "

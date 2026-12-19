@@ -2768,51 +2768,6 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
 | `gpsp_adhoc.elf` | 7 770 136 | md5 `9da03650572f2670a773f29a239f3ffc` |
 
-### Шаг 6.1 (Astra Step 5, часть 1) — постоянный кэш тайлов GE T4/T8 и однопроходная выдача по банкам
-
-Мотивация (PSP Street, Stage 5.8): в Metroid Fusion Performance (266 MHz, sharp) `gu_us = 4.92 ms` (до 6.0), из них `ge_bld = 3.11 ms` (63%). `ge_ppu_atlas_build()` каждый кадр стирал `g_ge_slot4/8`, заново копировал все видимые тайлы и сбрасывал 32–96 KiB dcache, даже когда BG VRAM почти не менялась; затем `ge_ppu_bg_layer()` до 16 раз сканировал все `n` тайлов.
-
-- **Генерации страниц VRAM (`gba_memory.c`, `video_me_log.h`, `merend.d.inc.c`)**:
-  - `uint32_t g_vram_page_gen[VRAM_DIRTY_PAGES]` определён рядом с `vram_clean` в `gba_memory.c` (доступен и в сборках без `ME_MIDFRAME_LOG`); в `video_me_log.h` и `video_psp.c` только `extern`.
-  - `me_vram_map_consumed()` перед `vram_clean[p] = 1` делает `g_vram_page_gen[p]++`; пути `#else` в `merend.d.inc.c` (два места) увеличивают генерации всех грязных страниц перед `memset(vram_clean, 1, ...)`.
-  - Эффективная генерация страницы: `eff = gen[p] + (vram_clean[p] == 0)`. Грязная страница гарантированно промахивается один раз, после handoff попадает в кэш; savestate/reset с `vram_clean[p] == 0` тоже промахиваются.
-- **Постоянный кэш T4/T8 (`gpsp/psp/ge_atlas_cache.h`, `video_psp.c`)**:
-  - Ключ — физический offset BG VRAM (`(char_base + tile * 32/64) & 0xFFFF`): `slot4[2048]`/`gen4[2048]` для 4 bpp, `slot8[1024]`/`gen8[1024]` для 8 bpp. Один и тот же тайл из разных BG с общим `char_base` занимает один слот.
-  - `ge_atlas_cache_set_pool()` инвалидирует кэш при смене базы/ёмкости атласа (Mode 0 против Mode 1/2 с affine map); `vid_ge_ppu_atlas_reset()` вызывается из `me_rend_teardown()` при смене ROM/teardown.
-  - `ge_ppu_atlas_build()` больше не стирает атлас каждый кадр. Считаются `page_eff[64]`; HIT не копирует, STALE переиспользует слот и перекопирует, NEW выделяет слот. Грязные строки атласа отмечаются битом на 32 слота.
-  - При переполнении атлас очищается ровно один раз и кадр перестраивается заново; если и это не помещается — `GE_WHY_ATLAS`, как раньше.
-  - Dcache сбрасывается только для грязных строк (`ge_ppu_atlas_wb()`); в устойчивом кадре для T4/T8 — 0 writeback.
-  - `A/B kill-switch`: `GE_TILE_CACHE` (по умолчанию 1); при 0 кэш инвалидируется каждый кадр (старое поведение).
-- **Выдача тайлов (`video_psp.c`)**:
-  - `ge_ppu_bg_layer()` берёт слот по физическому offset (`slot4[off>>5]`, `slot8[off>>6]`).
-  - Для 4 bpp: один линейный проход `ge_bucket_banks()` (устойчивая counting sort) заполняет `bcnt[16]`/`boff[16]`/`g_ge_order[]`; каждая непустая банка выдаётся непрерывным срезом. `ge_ppu_tile_batch()` больше не фильтрует по `tiles[i].bank == bank`; порядок тайлов внутри банки, `GE_PPU_TILE_CHUNK = 400`, `ge_ppu_room()` и `sceGuScissor()` прежние — вывод GE побитово тот же.
-- **Новый host-тест `test_ge_atlas.c`** (через `ge_atlas_cache.h`): устойчивый кадр (0 копий, `dirty_rows == 0`), грязная страница (перекопируются только её тайлы), handoff после `me_vram_map_consumed()`, дедупликация общего `char_base`, переполнение с одним сбросом, `invalidate()`/смена pool, и совпадение банковой последовательности со старым multi-pass сканом.
-
-Тесты (Docker `gcc:13`):
-- `test_ge_atlas` (новый): `ok`.
-- `test_ge_ppu`: `ok`.
-- `test_clock_gov`: `PASS`.
-- `test_batt_osd`: `ok`.
-- `test_me_alpha_noop`: `ok`.
-- `test_scale2x`: `PASS`.
-- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught` (в `test_ff_pipeline.c` добавлен стаб `g_vram_page_gen`).
-- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
-- `test_session_reset.py`: `PASS`.
-- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
-
-Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
-- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся, страница не потрачена; slack: `fe_head=744`, `fe_common=224`, `fe_tail=0`, `core=0`, `ro=1342`, `frame_loop=1476`). `layout_lock.py write release` перезаписал только не-пиновые якоря: `pace_frame`, `me_replay_lines`, `_ZL10pipe_latchv#1`, `gbab_rom_branch_hash`, `rom_branch_hash`.
-- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных `mips_stub.S: .space repeat count is zero`), `4 program headers, 3 PT_LOAD`.
-- Свободная куча PSP-1000: 10 704 284 B (образ 13 392 268 B, floor 4 194 304 B) — без новых страниц.
-- `gbadhoc_me.prx` **побайтно идентичен** сборке 5.8 (`26433c36…b0f946`): код ME не менялся.
-- В ELF проверена строка `stage6.1-77f09d7`.
-
-| Артефакт | Размер, B | SHA256 |
-|---|---:|---|
-| `EBOOT.PBP` | 3 432 445 | `840381bfb32d2f75a676d99469f0a73be064c228da9e5a2afa697951d70b0cd5` |
-| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
-| `gpsp_adhoc.elf` | 7 775 772 | md5 `db506584fb0097aebca0732daa99d679` |
-
 
 
 
