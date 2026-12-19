@@ -7267,6 +7267,7 @@ static u32 smc_reuse_win_flushes, smc_reuse_last_full, smc_reuse_full_seen;
 static u32 smc_reuse_win_xlat, smc_reuse_win_hits, smc_reuse_win_n;
 static u32 smc_reuse_find_on = 1;
 extern u32 smc_reuse_xlat, smc_reuse_hits, smc_reuse_paused;
+extern u32 smc_reuse_mode_w;
 static void smc_reuse_window(void)
 {
   /* The spare invariant makes reuse exact everywhere: no arming needed.
@@ -7281,6 +7282,14 @@ static void smc_reuse_window(void)
    * and it depends only on frame_counter and the translation history, so a
    * twin and a console decide alike. */
   smc_reuse_armed = 1;
+  /* Mode 3 keeps recording and lookup continuously enabled: smc_reuse_rec_on
+   * must never drop to 0 mid-session, or smc_reuse_log_site() would silently
+   * skip jal sites while smc_reuse_commit() still records the block. */
+  if ((smc_reuse_mode_w & 0xFF) == 3) {
+    smc_reuse_rec_on = 1;
+    smc_reuse_find_on = 1;
+    return;
+  }
   if ((u32)(frame_counter - smc_reuse_win_frame) >= SMC_REUSE_ARM_FRAMES) {
     u32 x = smc_reuse_xlat - smc_reuse_win_xlat;
     u32 h = smc_reuse_hits - smc_reuse_win_hits;
@@ -7617,6 +7626,7 @@ static void smc_reuse_commit(u32 start, u32 end, u32 thumb, u32 reason,
   smc_reuse_rec *r;
   smc_reuse_exit *xe;
 
+  u32 rec_was_on = smc_reuse_rec_on;
   smc_reuse_env_ok();
   smc_reuse_vptr += (u32)(p - first);
   smc_reuse_water = p;
@@ -7628,8 +7638,9 @@ static void smc_reuse_commit(u32 start, u32 end, u32 thumb, u32 reason,
     return;
   }
   smc_reuse_skip_key = 1;
-  if (!smc_reuse_armed || !smc_reuse_mode ||
-      (!smc_reuse_rec_on && smc_reuse_mode != 3))
+  /* Block-wide invariant: never record a block whose jal site log was off
+   * while the body was emitted (even if smc_reuse_window() just re-enabled it). */
+  if (!smc_reuse_armed || !smc_reuse_mode || !rec_was_on || !smc_reuse_rec_on)
     return;
 #if !defined(SMC_REUSE_IMMP_MUTANT)
   if (!thumb && immp_blk_learned) {    /* R1: the body may be patched later */

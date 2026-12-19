@@ -85,6 +85,12 @@ int  me_host_input_done(void);   /* v2: ME consumed the live inputs */
  * work area in its desc and drew nothing (me/me_mbox.h).  Ask once the
  * command is idle, before presenting its stage. */
 int  me_host_render_refused(void);
+/* v4: sequence number of the last posted command, explicit render_ok_seq
+ * confirmation (done_seq == seq && render_ok_seq == seq && refused_seq != seq),
+ * and the ME's ME_ERR_* code for the last render command. */
+unsigned int me_host_cmd_seq(void);
+int  me_host_render_ok(unsigned int seq);
+unsigned int me_host_render_error(void);
 /* v3: have the ME write back and drop its whole D-cache, and wait for it
  * (bounded by timeout_us).  Returns 0 when it is done, -1 if the engine is
  * down, busy or did not answer in time -- in which case the caller must NOT

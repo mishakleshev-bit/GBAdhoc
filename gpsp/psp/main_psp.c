@@ -79,6 +79,7 @@ static const char *online_build_id(void)
 #include "home_host.h"
 #include "sleep_q.h"
 #include "me/me_mbox.h"   /* me_render_desc, ME_UNCACHED — for the render bench */
+#include "mer_commit.h"
 #include "config_psp.h"
 #include "clock_gov.h"
 #include "perf_store.h"

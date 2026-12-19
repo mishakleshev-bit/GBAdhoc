@@ -29,12 +29,23 @@
 #define ME_MBOX_H
 
 #define ME_MBOX_MAGIC   0x4D454F4Bu   /* "MEOK": ME writes this at boot */
-/* v3: the renderer's work area is handed over in the render desc (below), the
- * ME reports a refused render, and ME_CMD_SYNC exists.  The bump is what keeps
- * a v2 EBOOT from driving a v3 module: its 28-byte desc has no work fields, so
- * the module would read whatever followed it in memory.  A mismatched pair
- * fails the boot handshake and the app renders on the main CPU. */
-#define ME_MBOX_VERSION 3
+/* v4: explicit render_ok_seq / render_error confirmation fields appended to
+ * me_mbox (preserving all v3 offsets), plus ME_ERR_* error codes and strict
+ * invalidate-before-read / snapshot / validation in me_render_glue.cc.
+ * A mismatched PRX/EBOOT pair fails the boot handshake cleanly without
+ * touching any v4 field. */
+#define ME_MBOX_VERSION 4
+
+enum
+{
+   ME_ERR_NONE = 0,
+   ME_ERR_DESC,
+   ME_ERR_FLAGS,
+   ME_ERR_INPUT,
+   ME_ERR_OUTPUT,
+   ME_ERR_SCALE2X,
+   ME_ERR_WORK
+};
 
 /* Commands.  Keep the set tiny; every entry is code resident in the PRX. */
 #define ME_CMD_NOP        0
@@ -248,7 +259,21 @@ typedef struct me_mbox
     * brightness fields, so ME_MBOX_VERSION stays 3 and an older host simply
     * never reads it. */
    volatile unsigned int mfb_why;
+   /* --- v4: explicit render confirmation & error code --------------------
+    * render_ok_seq is written = seq by the ME only after output writeback
+    * and sync complete on a valid render; refused_seq = seq and render_error
+    * = ME_ERR_* on any refusal.  Appended preserving all v3 offsets. */
+   volatile unsigned int render_ok_seq;
+   volatile unsigned int render_error;
 } me_mbox;
+
+#ifdef __cplusplus
+static_assert(sizeof(me_render_desc) <= 128, "me_render_desc too large");
+static_assert(sizeof(me_mbox) <= 128, "me_mbox too large");
+#else
+_Static_assert(sizeof(me_render_desc) <= 128, "me_render_desc too large");
+_Static_assert(sizeof(me_mbox) <= 128, "me_mbox too large");
+#endif
 
 /* Uncached alias helper — valid for user main-RAM pointers on both cores. */
 #define ME_UNCACHED(p) ((void *)(0x40000000u | (unsigned int)(p)))

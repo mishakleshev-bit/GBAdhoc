@@ -2470,6 +2470,50 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 156 786 | `b999d9bdb341b4b8c57923363a12245aba880375e10094fb63f4c0ade8723cff` |
 | `gpsp_adhoc.elf` | 7 747 224 | md5 `94a047795e47aed20874cdab1b57283a` |
 
+### Шаг 5.2 — Поставка 2: Mailbox v4, устранение гонки `0x81 → 0x01`, инвариант `SMC_REUSE_MODE=3` (`ASTRA_IMPLEMENTATION.md` §3, `ASTRA_AUDIT.md` §4)
+
+- **Спецификации в репозитории**: добавлены `ASTRA_AUDIT.md` и `ASTRA_IMPLEMENTATION.md` (`perf_log.csv` оставлен неотслеживаемым).
+- **Шаг 2A — ABI Mailbox v4 (`me_mbox.h`, `me/main.c`, `me_host.h`, `me_host.c`, `merend.d.inc.c`)**:
+  - `ME_MBOX_VERSION` поднят с `3` до `4` с сохранением всех смещений v3.
+  - В конец `me_mbox` добавлены `render_ok_seq` и `render_error` с перечислением `ME_ERR_NONE/DESC/FLAGS/INPUT/OUTPUT/SCALE2X/WORK`.
+  - Добавлены статические проверки `sizeof(me_render_desc) <= 128` и `sizeof(me_mbox) <= 128`.
+  - Рукопожатие `me_host.c` отклоняет несовпадающий/старый PRX до обращения к новым полям v4; в `me_post()` добавлен `sync` перед записью `cmd_seq`; добавлены `me_host_cmd_seq()`, `me_host_render_ok()` и `me_host_render_error()`.
+  - Heap fallback для `g_mer_desc` в `merend.d.inc.c` выделяет полные 128 B с выравниванием 64 B.
+- **Шаг 2B — Invalidate-before-read, snapshot, валидация и безопасный коммит stage (`me_render_glue.cc`, `mer_commit.h`, `merend.b.inc.c`, `merend.c.inc.c`, `merend.d.inc.c`, `display.c.inc.c`)**:
+  - В `me_render_run()`: проверка ненулевого выровненного `addr = mb->arg0 & ~0x40000000u`, затем `me_inv(addr, sizeof(me_render_desc))` + `sync` строго до чтения любых полей, затем явное копирование в локальный не-`volatile` `me_render_local d`.
+  - Дизассемблер `psp-objdump` (`me_render_glue.o`) подтверждает: `cache 0x19` по обеим 64-байтным линиям дескриптора и `sync` выполняются до первого `lw` из `a2`; после загрузки 17 полей указатель `a2` немедленно перезаписывается.
+  - Строгая валидация всех 5 путей (`ME 1x`, `ME sharp only`, `ME sharp + rewind 1x`, `GE → ME sharp 0x81` и `color preview` с `scale2x_magic == 0`); отказ по неизвестному ядру, неверным флагам, невыровненным указателям, перекрытию буферов `FROM_OUT`, пустым входам и малой рабочей области через единый `me_render_refuse(mb, seq, err)`.
+  - При успехе (после writeback + `sync`) выставляются `render_error = ME_ERR_NONE` и `render_ok_seq = seq`.
+  - На хосте сборка `g_mer_desc` (включая `FROM_OUT`) объединена в один writeback + `sync`; флаги `g_mer_stage_1x_valid`/`2x_valid` при `post` сбрасываются и выставляются только в обоих путях retirement (`me_rend_retire_if_idle()` и `me_rend_frame()`) через общий заголовок `psp/mer_commit.h` (`mer_commit_check()`) после подтверждения `done_seq == seq && render_ok_seq == seq && refused_seq != seq`.
+  - Для попадания в slack `fe_common` без сдвига пинов холодный `me_rend_redraw` вынесен в `.text.fe_cold2`.
+- **Шаг 2C — Инвариант записи `SMC_REUSE_MODE=3` (`gpsp/cpu_threaded.c`)**:
+  - В `smc_reuse_window()` для режима 3 (`(smc_reuse_mode_w & 0xFF) == 3`) `smc_reuse_rec_on` и `smc_reuse_find_on` зафиксированы в `1`, чтобы `smc_reuse_log_site()` не отключался посреди блока.
+  - В `smc_reuse_commit()` запоминается `rec_was_on = smc_reuse_rec_on` до `smc_reuse_window()`, и коммит отказывается записывать любой блок, если журнал сайтов был выключен во время генерации тела (либо после вызова окна).
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: обновлён до `stage5.2-$(git rev-parse --short HEAD ...)` (в ELF: `stage5.2-1fbd438`).
+
+Тесты (Docker `gcc:13`):
+- `test_clock_gov`: `PASS`.
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+- ME module twin (`mtm_driver.c`, `mtm_v4_checks()`): `PASS` (все 13 кейсов: `0x00→0x01`, `0x01→0x81`, `0x81→0x01`, `0x01→0x00`, rewind 1x+2x, color preview при `scale2x_magic == 0`, отказы: unknown kernel, misaligned `scale2x_out`, null input, bad work size, flags without magic, misaligned desc, overlapping `FROM_OUT`, с проверкой `render_ok_seq`/`refused_seq`/`render_error`).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся, страница не потрачена; `layout_lock.py write release` обновил 1 не-пин запись: `at pace_frame` `0x09c4 -> 0x08a4`; `size frame_loop` остался `22596`).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ в EBOOT и ME PRX, `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 712 476 B (образ 13 384 076 B, floor 4 194 304 B).
+- В ELF проверена строка `stage5.2-1fbd438`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `5e2d1ed38cbf8f49da9af86195a08a3294b87c310819600fda35210ac8643200` |
+| `gbadhoc_me.prx` | 157 082 | `2d37a778ded20ce469fe8c525bae91d17382f5ee0b47377626396c26b479a7cc` |
+| `gpsp_adhoc.elf` | 7 749 936 | md5 `e21e3e4bfad35f04c3f91e9b2b9714e7` |
+
+
 
 
 

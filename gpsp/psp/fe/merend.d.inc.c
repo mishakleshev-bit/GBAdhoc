@@ -192,7 +192,7 @@ static int me_rend_init(void)
          g_mer_stage[i] = (uint16_t *)memalign(64, MER_STAGE_PITCH * 161 * 2);
    }
    if (!g_mer_desc)
-      g_mer_desc = (me_render_desc *)memalign(64, sizeof(me_render_desc));
+      g_mer_desc = (me_render_desc *)memalign(64, 128);
    if (!g_mer_work)
       g_mer_work = memalign(64, ME_WORK_BYTES);
    if (!g_mer_cap[0] || !g_mer_cap[1] || !g_mer_stage[0] || !g_mer_stage[1] ||
@@ -395,25 +395,38 @@ static void me_rend_fill_desc(int out, int ge_from_out)
    {
       unsigned mode = mer_2x_mode();
       int own = 1;
+      unsigned char exp_1x = 0, exp_2x = 0;
 #ifdef REWIND
       own = g_mer_stage[out] == g_mer_stage_own[out];
 #endif
       g_mer_desc->scale2x_magic = ME_SCALE2X_MAGIC;
-      if (mode && g_mer_stage_2x[out])
+      if (ge_from_out)
+      {
+         /* GE already drew the 1x picture into g_mer_stage[out]: ask ME for
+          * the sharp 2x pass only (0x81).  Assembled in one writeback+sync. */
+         g_mer_desc->scale2x_en    = ME_SCALE2X_SHARP | ME_SCALE2X_FROM_OUT;
+         g_mer_desc->scale2x_out   = (unsigned)g_mer_stage_2x[out];
+         g_mer_desc->scale2x_pitch = MER_STAGE2X_PITCH;
+         g_mer_desc->out           = (unsigned)g_mer_stage[out];
+         exp_1x = 1;
+         exp_2x = ME_SCALE2X_SHARP;
+         g_mer_full_copy = 1;   /* the ME did not consume the VRAM mirror */
+      }
+      else if (mode && g_mer_stage_2x[out])
       {
          g_mer_desc->scale2x_en    = mode;
          g_mer_desc->scale2x_out   = (unsigned)g_mer_stage_2x[out];
          g_mer_desc->scale2x_pitch = MER_STAGE2X_PITCH;
-         g_mer_stage_2x_valid[out] = (int)mode;
+         exp_2x = (unsigned char)mode;
          if (own)
          {
             g_mer_desc->out = 0u;   /* 2x only: no 1x write-out */
-            g_mer_stage_1x_valid[out] = 0;
+            exp_1x = 0;
          }
          else
          {
             g_mer_desc->out = (unsigned)g_mer_stage[out];
-            g_mer_stage_1x_valid[out] = 1;
+            exp_1x = 1;
          }
       }
       else
@@ -421,14 +434,24 @@ static void me_rend_fill_desc(int out, int ge_from_out)
          g_mer_desc->scale2x_en    = ME_SCALE2X_OFF;
          g_mer_desc->scale2x_out   = 0u;
          g_mer_desc->scale2x_pitch = 0u;
-         g_mer_stage_2x_valid[out] = 0;
          g_mer_desc->out = (unsigned)g_mer_stage[out];
-         g_mer_stage_1x_valid[out] = 1;
+         exp_1x = 1;
+         exp_2x = 0;
       }
+      /* Never mark a stage valid before the ME confirms completion (v4). */
+      g_mer_stage_1x_valid[out] = 0;
+      g_mer_stage_2x_valid[out] = 0;
+      g_mer_pend_info.stage       = (unsigned char)out;
+      g_mer_pend_info.work_gen    = g_mer_work_gen;
+      g_mer_pend_info.expect_1x   = exp_1x;
+      g_mer_pend_info.expect_2x   = exp_2x;
+      g_mer_pend_info.command_seq = 0;
+      g_mer_pend_info.active      = 0;
    }
    g_mer_stage_mode[out] = video_color_mode;
    g_mer_stage_cap[out]  = (unsigned)g_mer_cur;
    sceKernelDcacheWritebackRange(g_mer_desc, sizeof(*g_mer_desc));
+   __asm__ volatile("sync" ::: "memory");
 }
 
 /* Complete frames actually rendered in the current fps window (ME: a retired
@@ -538,11 +561,17 @@ static __attribute__((noinline)) void me_rend_retire_if_idle(void)
    if (!me_host_idle())
       return;
    perf_me_idle();
-   if (me_host_render_refused())
+   if (!mer_commit_check(&g_mer_pend_info, g_mer_pending, g_mer_work_gen,
+                         me_host_render_ok(g_mer_pend_info.command_seq),
+                         me_host_render_refused()))
    {
+      g_mer_pend_info.active = 0;
       me_rend_teardown("refused");     /* see step 1 of me_rend_frame */
       return;
    }
+   g_mer_stage_1x_valid[g_mer_pending] = g_mer_pend_info.expect_1x;
+   g_mer_stage_2x_valid[g_mer_pending] = g_mer_pend_info.expect_2x;
+   g_mer_pend_info.active = 0;
 #ifdef REWIND
    /* (a stage drawn for a frame the rewind re-ran is not for the screen:
     * it retires without becoming the one to present) */
@@ -641,11 +670,17 @@ static void me_rend_frame(int emulated)
           * work area in the desc (me/me_mbox.h, refused_seq).  The stage
           * holds no frame, so it is never promoted; the core draws again
           * from the next frame, as after any other teardown. */
-         if (me_host_render_refused())
+         if (!mer_commit_check(&g_mer_pend_info, g_mer_pending, g_mer_work_gen,
+                               me_host_render_ok(g_mer_pend_info.command_seq),
+                               me_host_render_refused()))
          {
+            g_mer_pend_info.active = 0;
             me_rend_teardown("refused");
             goto present;
          }
+         g_mer_stage_1x_valid[g_mer_pending] = g_mer_pend_info.expect_1x;
+         g_mer_stage_2x_valid[g_mer_pending] = g_mer_pend_info.expect_2x;
+         g_mer_pend_info.active = 0;
 #ifdef REWIND
          /* (see me_rend_retire_if_idle: a re-run frame's stage) */
          if (g_mer_priv[g_mer_pending])
@@ -754,19 +789,12 @@ static void me_rend_frame(int emulated)
          }
       }
       me_rend_fill_desc(out, ge_from_out);
-      if (ge_from_out)
-      {
-         /* The 1x stage holds the GE's picture: ask for the 2x kernel only. */
-         g_mer_desc->out        = (unsigned)g_mer_stage[out];
-         g_mer_desc->scale2x_en = ME_SCALE2X_SHARP | ME_SCALE2X_FROM_OUT;
-         g_mer_stage_1x_valid[out] = 1;
-         g_mer_full_copy = 1;   /* the ME did not consume the VRAM mirror */
-         sceKernelDcacheWritebackRange(g_mer_desc, sizeof(*g_mer_desc));
-      }
       {
          unsigned post_t0 = (unsigned)sceKernelGetSystemTimeLow();
          if (me_host_post_render((unsigned)ME_UNCACHED(g_mer_desc)) == 0)
          {
+            g_mer_pend_info.command_seq = me_host_cmd_seq();
+            g_mer_pend_info.active      = 1;
             perf_me_posted(post_t0);
             /* 3. Hand the capture buffer over and resume: wait for the ME to
              * finish reading the live arrays before emulation is allowed to

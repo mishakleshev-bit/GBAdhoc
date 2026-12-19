@@ -23,6 +23,7 @@ static int       g_mer_stage_2x_valid[2];
  * again -- a menu, a screenshot, a look switched back -- rebuilds it from the
  * 2x stage with mer_stage_1x_from_2x(). */
 static int       g_mer_stage_1x_valid[2];
+static mer_pending_info_t g_mer_pend_info;
 static void      mer_stage_1x_from_2x(int st);   /* defined below */
 /* me_rend_init carves 128 bytes for the desc (me_mbox.h): the appended
  * Scale2x fields must keep it inside. */

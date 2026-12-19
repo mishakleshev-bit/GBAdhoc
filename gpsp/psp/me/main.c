@@ -176,7 +176,10 @@ static void me_dispatch(volatile me_mbox *mb)
     * not.  The renderer must not believe anything it remembers about it. */
    me_render_boot();
 
+   mb->render_ok_seq = 0;
+   mb->render_error  = ME_ERR_NONE;
    mb->version = ME_MBOX_VERSION;
+   asm volatile("sync" ::: "memory");
    mb->magic   = ME_MBOX_MAGIC;
    seen = mb->cmd_seq;
    mb->done_seq = seen;

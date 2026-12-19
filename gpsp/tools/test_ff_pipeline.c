@@ -8,6 +8,7 @@
 #include <string.h>
 #include "../psp/config_psp.h"
 #include "../psp/ff_gate.h"
+#include "../psp/mer_commit.h"
 
 #define MER_INPUT_US 50000u
 #define MER_RETIRE_US 9000u
@@ -59,6 +60,9 @@ static void *g_mer_stage_2x[2] = { &g_mer_stage_2x_frame[0],
 static int g_mer_stage_2x_valid[2];
 static unsigned mer_2x_mode(void) { return 0; }
 static int g_mer_stage_1x_valid[2];
+static mer_pending_info_t g_mer_pend_info;
+static unsigned g_mer_work_gen = 1;
+static unsigned g_cmd_seq;
 static void mer_stage_1x_from_2x(int st) { (void)st; }
 static void vid_draw_prestaged_2x(const void *a, unsigned b, unsigned c,
                                   const void *d)
@@ -72,6 +76,11 @@ static const char *teardown_why = "ff_render_wedge";
 static unsigned sceKernelGetSystemTimeLow(void) { now += 100; return now; }
 static int me_host_idle(void) { return now >= done_at; }
 static int me_host_render_refused(void) { return refused; }
+static unsigned me_host_cmd_seq(void) { return g_cmd_seq; }
+static int me_host_render_ok(unsigned seq)
+{
+   return !refused && seq != 0u && seq == g_cmd_seq;
+}
 static int me_host_up(void) { return g_me_rend; }
 static int me_host_input_done(void) { return 1; }
 static void mer_note_sum(void) {}
@@ -94,6 +103,12 @@ static void me_rend_fill_desc(int out, int ge_from_out)
    (void)ge_from_out;
    assert(me_host_idle());
    assert(out != g_mer_ready);
+   g_mer_pend_info.stage       = (unsigned char)out;
+   g_mer_pend_info.work_gen    = g_mer_work_gen;
+   g_mer_pend_info.expect_1x   = 1;
+   g_mer_pend_info.expect_2x   = 0;
+   g_mer_pend_info.command_seq = 0;
+   g_mer_pend_info.active      = 0;
 }
 static void perf_gu_add(unsigned us) { (void)us; }
 static unsigned perf_gu_begin(void) { return 0; }
@@ -104,6 +119,7 @@ static int me_host_post_render(unsigned desc)
    (void)desc;
    assert(me_host_idle());
    posts++;
+   g_cmd_seq++;
    done_at = now + latency;
    return 0;
 }

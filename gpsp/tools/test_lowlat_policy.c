@@ -184,6 +184,8 @@ static int vid_flip_latched(void)
 
 static int me_host_idle(void) { return !me_busy || t_now >= me_done; }
 static int me_host_render_refused(void) { return 0; }
+static unsigned me_host_cmd_seq(void) { return 1u; }
+static int me_host_render_ok(unsigned seq) { return seq != 0u; }
 static void me_rend_teardown(const char *w) { (void)w; assert(!"teardown"); }
 static void mer_note_sum(void) { }
 /* perf_log.csv's counters (Step 3.0 / Stage 5.1): summed, never asserted here. */
@@ -221,6 +223,10 @@ static int pcfg_ff_mode(void) { return PCFG_FF_3X; }
 static unsigned fe_host_frame_count(void) { return 0; }
 /* ...and the multiplier ceiling's draw rule (1.5x / 2x) to these */
 #include "../psp/ff_gate.h"
+#include "../psp/mer_commit.h"
+static mer_pending_info_t g_mer_pend_info;
+static unsigned g_mer_work_gen = 1;
+static int g_mer_stage_1x_valid[2], g_mer_stage_2x_valid[2];
 static ff_gate_t g_ff_gate_st;
 static uint64_t net_now_us(void) { return 0; }
 static struct { int ff_mult_x10; } g_pcfg = { 30 };
@@ -269,6 +275,7 @@ static void reset_world(int ll)
    memset(ever_shown, 0, sizeof(ever_shown));
    n_vb_rec = 0;
    g_drew = 0; g_mer_ready = g_mer_pending = g_mer_last_presented = -1;
+   g_mer_pend_info.active = 0;
    g_vc_target = 0;
    memset(pacing_tel.lat_hist, 0, sizeof(pacing_tel.lat_hist));
    pacing_tel.lat_over = 0;
@@ -293,11 +300,18 @@ static void me_post(int frame, unsigned rend_us)
          advance_to(me_done);       /* step 1 spins for a late render */
       g_mer_ready   = g_mer_pending;
       g_mer_pending = -1;
+      g_mer_pend_info.active = 0;
    }
    {
       int out = (g_mer_ready == 0) ? 1 : 0;
       g_mer_stage_frame[out] = frame;
       g_mer_pending = out;
+      g_mer_pend_info.command_seq = 1u;
+      g_mer_pend_info.work_gen    = g_mer_work_gen;
+      g_mer_pend_info.stage       = (unsigned char)out;
+      g_mer_pend_info.expect_1x   = 1;
+      g_mer_pend_info.expect_2x   = 0;
+      g_mer_pend_info.active      = 1;
       g_mer_stage_pvc[out] = g_lat_poll_vc;
       g_mer_stage_seq[out] = g_lat_seq;
       me_busy = 1;

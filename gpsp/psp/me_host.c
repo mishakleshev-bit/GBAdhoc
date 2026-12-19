@@ -77,8 +77,9 @@ static int me_fake_thread(SceSize args, void *argp)
          seen = seq;
          if (mb->cmd == ME_CMD_RENDER)
          {
-            mb->refused_seq = seq;
-            mb->input_seq   = seq;
+            mb->render_error = ME_ERR_WORK;
+            mb->refused_seq  = seq;
+            mb->input_seq    = seq;
          }
          mb->result   = 0;
          mb->done_seq = seq;
@@ -381,6 +382,7 @@ static void me_post(unsigned cmd, unsigned a0, unsigned a1, unsigned a2,
    g_mb->cmd  = cmd;
    g_mb->arg0 = a0; g_mb->arg1 = a1; g_mb->arg2 = a2;
    g_mb->arg3 = a3; g_mb->arg4 = a4; g_mb->arg5 = a5;
+   __asm__ volatile("sync" ::: "memory");
    g_mb->cmd_seq = g_mb->cmd_seq + 1;   /* the ME acts on this write */
 }
 
@@ -399,6 +401,24 @@ int me_host_input_done(void)
 int me_host_render_refused(void)
 {
    return g_mb && g_mb->refused_seq == g_mb->cmd_seq;
+}
+
+unsigned int me_host_cmd_seq(void)
+{
+   return g_mb ? g_mb->cmd_seq : 0u;
+}
+
+int me_host_render_ok(unsigned int seq)
+{
+   return g_mb && seq != 0u &&
+          g_mb->done_seq == seq &&
+          g_mb->render_ok_seq == seq &&
+          g_mb->refused_seq != seq;
+}
+
+unsigned int me_host_render_error(void)
+{
+   return g_mb ? g_mb->render_error : ME_ERR_NONE;
 }
 
 int me_host_sync(unsigned timeout_us)

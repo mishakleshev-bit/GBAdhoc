@@ -22,6 +22,7 @@
 static const unsigned char g_all_clean[VRAM_DIRTY_PAGES + 64]
    __attribute__((aligned(64))) = { [0 ... VRAM_DIRTY_PAGES - 1] = 1 };
 
+__attribute__((section(".text.fe_cold2"), noinline))
 static int me_rend_redraw(unsigned mode, uint16_t *out, unsigned *sum)
 {
    unsigned st = (unsigned)g_mer_ready, t0;
@@ -75,13 +76,15 @@ static int me_rend_redraw(unsigned mode, uint16_t *out, unsigned *sum)
    g_mer_desc->scale2x_pitch = 0u;
    g_mer_stage_2x_valid[st ^ 1] = 0;
    sceKernelDcacheWritebackRange(g_mer_desc, sizeof(*g_mer_desc));
+   __asm__ volatile("sync" ::: "memory");
    if (me_host_post_render((unsigned)ME_UNCACHED(g_mer_desc)) != 0)
       return -1;
    t0 = (unsigned)sceKernelGetSystemTimeLow();
    while (!me_host_idle() &&
           (unsigned)sceKernelGetSystemTimeLow() - t0 < 200000u)
       ;
-   if (!me_host_idle() || me_host_render_refused())
+   if (!me_host_idle() || me_host_render_refused() ||
+       !me_host_render_ok(me_host_cmd_seq()))
       return -2;
    *sum = me_host_result();
    return 0;

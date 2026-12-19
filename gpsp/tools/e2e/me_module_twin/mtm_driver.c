@@ -70,7 +70,10 @@ extern void mep_me_render_boot(void);
 #define OFF_OUT    0x070000u              /* 256-pixel pitch stage           */
 #define OFF_WORK_A 0x090000u
 #define OFF_WORK_B 0x0E0000u
+#define OFF_OUT_2X 0x140000u              /* 512 x 321 RGB565 (0x50400 B)    */
 #define STAGE_PITCH 256u
+#define STAGE2X_PITCH ME_SCALE2X_PITCH
+#define STAGE2X_BYTES (STAGE2X_PITCH * (2u * ME_SCALE2X_H + 1u) * 2u)
 
 static unsigned char *g_lo;
 static me_mbox g_mb;
@@ -126,25 +129,180 @@ static void mtm_scramble(unsigned work)
    }
 }
 
-static unsigned mtm_post(unsigned work, unsigned work_bytes, int with_map)
+static unsigned mtm_post_ex(unsigned work, unsigned work_bytes, int with_map,
+                            unsigned out, unsigned s2x_magic, unsigned s2x_en,
+                            unsigned s2x_out, unsigned s2x_pitch,
+                            unsigned vram_ptr, unsigned oam_ptr,
+                            unsigned pal_ptr, unsigned cap_ptr)
 {
    me_render_desc *d = (me_render_desc *)(g_lo + OFF_DESC);
-   d->vram       = MTM_LO + OFF_VRAM;
-   d->oam        = MTM_LO + OFF_OAM;
-   d->palette    = MTM_LO + OFF_PAL;
-   d->capture    = MTM_LO + OFF_CAP;
-   d->out        = MTM_LO + OFF_OUT;
-   d->out_pitch  = STAGE_PITCH;
-   d->vram_clean = with_map ? MTM_LO + OFF_CLEAN : 0u;
-   d->work       = work;
-   d->work_bytes = work_bytes;
-   d->work_gen   = g_gen;
-   g_mb.cmd      = ME_CMD_RENDER;
-   g_mb.arg0     = (MTM_LO + OFF_DESC) | 0x40000000u;   /* as ME_UNCACHED() */
-   g_mb.cmd_seq  = ++g_seq;
-   g_mb.result   = mep_me_render_run(&g_mb, g_seq);
-   g_mb.done_seq = g_seq;
+   memset(d, 0, sizeof(*d));
+   d->vram          = vram_ptr;
+   d->oam           = oam_ptr;
+   d->palette       = pal_ptr;
+   d->capture       = cap_ptr;
+   d->out           = out;
+   d->out_pitch     = STAGE_PITCH;
+   d->vram_clean    = with_map ? MTM_LO + OFF_CLEAN : 0u;
+   d->work          = work;
+   d->work_bytes    = work_bytes;
+   d->work_gen      = g_gen;
+   d->scale2x_magic = s2x_magic;
+   d->scale2x_en    = s2x_en;
+   d->scale2x_out   = s2x_out;
+   d->scale2x_pitch = s2x_pitch;
+   g_mb.cmd         = ME_CMD_RENDER;
+   g_mb.arg0        = (MTM_LO + OFF_DESC) | 0x40000000u;   /* as ME_UNCACHED() */
+   g_mb.cmd_seq     = ++g_seq;
+   g_mb.result      = mep_me_render_run(&g_mb, g_seq);
+   g_mb.done_seq    = g_seq;
    return g_mb.result;
+}
+
+static unsigned mtm_post(unsigned work, unsigned work_bytes, int with_map)
+{
+   return mtm_post_ex(work, work_bytes, with_map,
+                      MTM_LO + OFF_OUT, 0u, 0u, 0u, 0u,
+                      MTM_LO + OFF_VRAM, MTM_LO + OFF_OAM,
+                      MTM_LO + OFF_PAL, MTM_LO + OFF_CAP);
+}
+
+/* Stage 5.2 (Mailbox v4): verify 0x81 <-> 0x01 <-> 0x00 transitions, rewind
+ * 1x+2x, color preview (scale2x_magic=0), and explicit ME_ERR_* refusals. */
+int mtm_v4_checks(void)
+{
+   unsigned out_a = MTM_LO + OFF_OUT;
+   unsigned out_2x = MTM_LO + OFF_OUT_2X;
+   unsigned vr = MTM_LO + OFF_VRAM, oa = MTM_LO + OFF_OAM;
+   unsigned pa = MTM_LO + OFF_PAL, ca = MTM_LO + OFF_CAP;
+   unsigned sum;
+   int bad = 0;
+
+   if (!g_lo)
+      mtm_init();
+
+   /* 1. 0x00 (ME 1x) -> 0x01 (ME sharp only, out=0) */
+   memset(g_lo + OFF_OUT, 0x11, STAGE_PITCH * 160 * 2);
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, out_a,
+               ME_SCALE2X_MAGIC, ME_SCALE2X_OFF, 0u, 0u, vr, oa, pa, ca);
+   if (g_mb.render_ok_seq != g_seq || g_mb.refused_seq == g_seq ||
+       g_mb.render_error != ME_ERR_NONE)
+      bad++;
+
+   memset(g_lo + OFF_OUT_2X, 0x22, STAGE2X_BYTES);
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, 0u,
+               ME_SCALE2X_MAGIC, ME_SCALE2X_SHARP, out_2x, STAGE2X_PITCH,
+               vr, oa, pa, ca);
+   if (g_mb.render_ok_seq != g_seq || g_mb.refused_seq == g_seq ||
+       g_mb.render_error != ME_ERR_NONE ||
+       g_lo[OFF_OUT_2X] == 0x22)
+      bad++;
+
+   /* 2. 0x01 -> 0x81 (GE-generated 1x source -> ME sharp 2x) */
+   memset(g_lo + OFF_OUT, 0x3C, STAGE_PITCH * 160 * 2);
+   memset(g_lo + OFF_OUT_2X, 0x44, STAGE2X_BYTES);
+   sum = mtm_post_ex(0u, 0u, 0, out_a,
+                     ME_SCALE2X_MAGIC, ME_SCALE2X_SHARP | ME_SCALE2X_FROM_OUT,
+                     out_2x, STAGE2X_PITCH, 0u, 0u, 0u, 0u);
+   if (g_mb.render_ok_seq != g_seq || g_mb.refused_seq == g_seq ||
+       g_mb.render_error != ME_ERR_NONE || sum == 0u ||
+       g_lo[OFF_OUT_2X] == 0x44)
+      bad++;
+
+   /* 3. 0x81 -> 0x01 (the stale-cache race transition, out=0) */
+   memset(g_lo + OFF_OUT_2X, 0x55, STAGE2X_BYTES);
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, 0u,
+               ME_SCALE2X_MAGIC, ME_SCALE2X_SHARP, out_2x, STAGE2X_PITCH,
+               vr, oa, pa, ca);
+   if (g_mb.render_ok_seq != g_seq || g_mb.refused_seq == g_seq ||
+       g_mb.render_error != ME_ERR_NONE ||
+       g_lo[OFF_OUT_2X] == 0x55)
+      bad++;
+
+   /* 4. 0x01 -> 0x00 (back to 1x) */
+   memset(g_lo + OFF_OUT, 0x66, STAGE_PITCH * 160 * 2);
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, out_a,
+               ME_SCALE2X_MAGIC, ME_SCALE2X_OFF, 0u, 0u, vr, oa, pa, ca);
+   if (g_mb.render_ok_seq != g_seq || g_mb.refused_seq == g_seq ||
+       g_mb.render_error != ME_ERR_NONE ||
+       g_lo[OFF_OUT] == 0x66)
+      bad++;
+
+   /* 5. Rewind 1x + 2x (both outputs populated) */
+   memset(g_lo + OFF_OUT, 0x77, STAGE_PITCH * 160 * 2);
+   memset(g_lo + OFF_OUT_2X, 0x88, STAGE2X_BYTES);
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, out_a,
+               ME_SCALE2X_MAGIC, ME_SCALE2X_SHARP, out_2x, STAGE2X_PITCH,
+               vr, oa, pa, ca);
+   if (g_mb.render_ok_seq != g_seq || g_mb.refused_seq == g_seq ||
+       g_mb.render_error != ME_ERR_NONE ||
+       g_lo[OFF_OUT] == 0x77 || g_lo[OFF_OUT_2X] == 0x88)
+      bad++;
+
+   /* 6. Color preview (scale2x_magic == 0, 1x output) */
+   memset(g_lo + OFF_OUT, 0x99, STAGE_PITCH * 160 * 2);
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, out_a,
+               0u, 0u, 0u, 0u, vr, oa, pa, ca);
+   if (g_mb.render_ok_seq != g_seq || g_mb.refused_seq == g_seq ||
+       g_mb.render_error != ME_ERR_NONE ||
+       g_lo[OFF_OUT] == 0x99)
+      bad++;
+
+   /* 7. Refusal: unknown kernel */
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, out_a,
+               ME_SCALE2X_MAGIC, 0x05u, out_2x, STAGE2X_PITCH, vr, oa, pa, ca);
+   if (g_mb.refused_seq != g_seq || g_mb.render_ok_seq == g_seq ||
+       g_mb.input_seq != g_seq || g_mb.render_error != ME_ERR_SCALE2X)
+      bad++;
+
+   /* 8. Refusal: misaligned scale2x_out */
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, 0u,
+               ME_SCALE2X_MAGIC, ME_SCALE2X_SHARP, out_2x + 4u, STAGE2X_PITCH,
+               vr, oa, pa, ca);
+   if (g_mb.refused_seq != g_seq || g_mb.render_ok_seq == g_seq ||
+       g_mb.input_seq != g_seq || g_mb.render_error != ME_ERR_SCALE2X)
+      bad++;
+
+   /* 9. Refusal: null live input */
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, out_a,
+               0u, 0u, 0u, 0u, 0u, oa, pa, ca);
+   if (g_mb.refused_seq != g_seq || g_mb.render_ok_seq == g_seq ||
+       g_mb.input_seq != g_seq || g_mb.render_error != ME_ERR_INPUT)
+      bad++;
+
+   /* 10. Refusal: bad work size */
+   mtm_post_ex(g_work, ME_WORK_BYTES - 64u, 0, out_a,
+               0u, 0u, 0u, 0u, vr, oa, pa, ca);
+   if (g_mb.refused_seq != g_seq || g_mb.render_ok_seq == g_seq ||
+       g_mb.input_seq != g_seq || g_mb.render_error != ME_ERR_WORK)
+      bad++;
+
+   /* 11. Refusal: non-zero scale2x_en without magic */
+   mtm_post_ex(g_work, ME_WORK_BYTES, 0, out_a,
+               0u, ME_SCALE2X_SHARP, out_2x, STAGE2X_PITCH, vr, oa, pa, ca);
+   if (g_mb.refused_seq != g_seq || g_mb.render_ok_seq == g_seq ||
+       g_mb.input_seq != g_seq || g_mb.render_error != ME_ERR_FLAGS)
+      bad++;
+
+   /* 12. Refusal: misaligned desc arg0 */
+   g_mb.cmd     = ME_CMD_RENDER;
+   g_mb.arg0    = ((MTM_LO + OFF_DESC) + 4u) | 0x40000000u;
+   g_mb.cmd_seq = ++g_seq;
+   g_mb.result  = mep_me_render_run(&g_mb, g_seq);
+   g_mb.done_seq = g_seq;
+   if (g_mb.refused_seq != g_seq || g_mb.render_ok_seq == g_seq ||
+       g_mb.input_seq != g_seq || g_mb.render_error != ME_ERR_DESC)
+      bad++;
+
+   /* 13. Refusal: overlapping FROM_OUT buffers */
+   mtm_post_ex(0u, 0u, 0, out_a,
+               ME_SCALE2X_MAGIC, ME_SCALE2X_SHARP | ME_SCALE2X_FROM_OUT,
+               out_a, STAGE2X_PITCH, 0u, 0u, 0u, 0u);
+   if (g_mb.refused_seq != g_seq || g_mb.render_ok_seq == g_seq ||
+       g_mb.input_seq != g_seq || g_mb.render_error != ME_ERR_OUTPUT)
+      bad++;
+
+   return bad;
 }
 
 /* One vcount-160 post.  `cap` is the frame's me_capture_frame, `log_off` the
@@ -214,6 +372,8 @@ unsigned mtm_frame(const void *vram, const void *oam, const void *pal,
             mtm_post(bad[i][0], bad[i][1], !g_full_copy);
             g_refusals++;
             if (g_mb.refused_seq != g_seq || g_mb.input_seq != g_seq ||
+                g_mb.render_ok_seq == g_seq ||
+                g_mb.render_error != ME_ERR_WORK ||
                 g_lo[OFF_OUT] != 0x5A || g_lo[OFF_OUT + STAGE_PITCH * 160 * 2 - 1] != 0x5A)
                g_refusal_bad++;
          }
@@ -223,7 +383,8 @@ unsigned mtm_frame(const void *vram, const void *oam, const void *pal,
    }
 
    sum = mtm_post(g_work, ME_WORK_BYTES, !g_full_copy);
-   if (g_mb.refused_seq == g_seq || g_mb.input_seq != g_seq)
+   if (g_mb.refused_seq == g_seq || g_mb.input_seq != g_seq ||
+       g_mb.render_ok_seq != g_seq || g_mb.render_error != ME_ERR_NONE)
    {
       fprintf(stderr, "mtm: a valid render was refused at frame %lu\n", frame);
       exit(3);
