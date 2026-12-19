@@ -2512,6 +2512,59 @@ void tile_render_layers(u32 start, u32 end, dsttype *dst_ptr, u32 enabled_layers
 // which similarly uses an indexed color for rendering but recording one
 // color for the background and another one for the object layer.
 
+/* @extract:begin me:alpha_noop */
+static const u8 active_layers[] = {
+  0x1F,   // Mode 0, Tile BG0-3 and OBJ
+  0x17,   // Mode 1, Tile BG0-2 and OBJ
+  0x1C,   // Mode 2, Tile BG2-3 and OBJ
+  0x14,   // Mode 3, BMP  BG2 and OBJ
+  0x14,   // Mode 4, BMP  BG2 and OBJ
+  0x14,   // Mode 5, BMP  BG2 and OBJ
+  0,      // Unused
+  0,
+};
+
+/* 1 when alpha blending cannot change a pixel of this span: no semi-transparent
+ * OBJ, a tile mode, and either EVA >= 16 with EVB == 0, no visible first
+ * target, or no second target that can exist under a visible first one.
+ * BLDCNT bits name layers that the mode and the window may switch off, so the
+ * check is made against the layers actually visible here. */
+static inline bool me_alpha_proven_noop(
+    u32 dispcnt, u32 enable_flags, u32 bldcnt, u32 bldalpha, bool obj_blend)
+{
+  if (obj_blend)
+    return false;
+
+  const u32 mode = dispcnt & 7u;
+
+  /* First version: tile modes only. */
+  if (mode > 2u)
+    return false;
+
+  const u32 eva = bldalpha & 31u;
+  const u32 evb = (bldalpha >> 8) & 31u;
+
+  if (eva >= 16u && evb == 0u)
+    return true;
+
+  const u32 visible = ((dispcnt >> 8) & 0x1Fu) &
+                      active_layers[mode] & (enable_flags & 0x1Fu);
+
+  const u32 first = bldcnt & 0x1Fu;
+  const u32 second = (bldcnt >> 8) & 0x3Fu;
+
+  if (!(first & visible))
+    return true;
+
+  /* 0x20 keeps backdrop as a possible second target. */
+  const u32 possible_second = visible | 0x20u;
+  if (!(second & possible_second))
+    return true;
+
+  return false;
+}
+/* @extract:end me:alpha_noop */
+
 static void render_w_effects(
   u32 start, u32 end, u16* scanline, u32 enable_flags,
   const layer_render_struct *renderers
@@ -2570,6 +2623,20 @@ static void render_w_effects(
 
   case COL_EFFECT_BLEND:
     {
+#ifdef ME_PRX_BUILD
+      // Blend targets that cannot exist on this line make the whole pass a
+      // no-op; render directly instead of stacking and merging it.
+      if (me_alpha_proven_noop(
+              read_ioreg(REG_DISPCNT),
+              enable_flags,
+              bldcnt,
+              read_ioreg(REG_BLDALPHA),
+              obj_blend))
+      {
+        renderers->fullcolor(start, end, scanline, enable_flags);
+        return;
+      }
+#endif
       // If no layers are 1st or 2nd target, no effect will really happen.
       bool some_1st_tgt = (read_ioreg(REG_BLDCNT) & 0x003F) != 0;
       bool some_2nd_tgt = (read_ioreg(REG_BLDCNT) & 0x3F00) != 0;
@@ -2875,17 +2942,6 @@ static void render_scanline_window(u16 *scanline)
     break;
   }
 }
-
-static const u8 active_layers[] = {
-  0x1F,   // Mode 0, Tile BG0-3 and OBJ
-  0x17,   // Mode 1, Tile BG0-2 and OBJ
-  0x1C,   // Mode 2, Tile BG2-3 and OBJ
-  0x14,   // Mode 3, BMP  BG2 and OBJ
-  0x14,   // Mode 4, BMP  BG2 and OBJ
-  0x14,   // Mode 5, BMP  BG2 and OBJ
-  0,      // Unused
-  0,
-};
 
 /* ---- RASTER_PROF: mid-frame input-change census (measurement only) -------
  * Answers the one question that decides the ME renderer's input interface:

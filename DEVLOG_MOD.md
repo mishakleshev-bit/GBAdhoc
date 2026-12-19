@@ -2557,6 +2557,40 @@ Release-сборка (закреплённый образ `pspdev/pspdev@sha256:
 | `gbadhoc_me.prx` | 157 226 | `876723f27e71700e2d36ff72b2bfcca9bf26fe1396909ce4b5a179550fd47fa0` |
 | `gpsp_adhoc.elf` | 7 760 148 | md5 `22b4dbb45ffc1e7dfeb549b8af0f8c47` |
 
+### Шаг 5.4 — Поставка 4: устранение доказанно пустого `stacked + merge_blend` в `render_w_effects()` (`ASTRA_IMPLEMENTATION.md` §8.2–8.5, §9.3)
+
+- **`me_alpha_proven_noop()` (`gpsp/video.cc`)**:
+  - Единственная таблица `active_layers[]` перенесена выше `render_w_effects()` (новый extract-регион `me:alpha_noop`); вторая копия семантики режимов не создавалась.
+  - Чистый helper возвращает `true` только если: нет полупрозрачного OBJ (`obj_blend`), режим 0–2, и либо `EVA >= 16 && EVB == 0`, либо среди реально видимых слоёв (`DISPCNT`, `active_layers[mode]`, оконная маска `enable_flags & 0x1F`) нет first target, либо нет возможного second target (`visible | 0x20` — backdrop остаётся возможной подложкой).
+  - Внутри `case COL_EFFECT_BLEND` под `#ifdef ME_PRX_BUILD`: при доказанном no-op сразу выполняется `renderers->fullcolor(start, end, scanline, enable_flags); return;`, минуя `tmp_buf[240]`, `renderers->stacked()` и `merge_blend()`.
+  - Brighten/darken, `obj_blend == true` (ST OBJ), `render_affine_background`, `render_scanline_text_fast`, `render_object` и шаблоны `merge_blend` не изменены.
+- **Размер `video.o` (ME, `-Os`, `psp-size`)**: `.text` `120 182 -> 120 294` B (**+112 B**, предел +128). Шаблоны не размножались; `gbadhoc_me.prx` `157 226 -> 157 362` B.
+- **Новый host-тест (`gpsp/tools/test_me_alpha_noop.cc`, `gpsp/tools/tests/test_me_alpha_noop.py`)**: извлекает `me:alpha_noop` и проверяет матрицу EVA {0,1,15,16,17,31} × EVB {0,1,8,16,31} для режимов 0–2, консервативный отказ для режимов 3–5, Mario Kart `BLDCNT=0x2C42`, BG3-first в Mode 1, отключение слоя через DISPCNT и окно, backdrop как second target и как единственный first target, OBJ window и ST OBJ.
+- **`PERF_TAG` (`gpsp/tools/build.sh`)**: обновлён до `stage5.4-$(git rev-parse --short HEAD ...)` (в ELF: `stage5.4-d547f5b`).
+
+Тесты (Docker `gcc:13`):
+- `test_me_alpha_noop`: `ok`.
+- `test_clock_gov`: `PASS`.
+- `test_ge_ppu`: `ok`.
+- `test_scale2x`: `PASS`.
+- `run_ff_tests.py`: `PASS: ff cadence mutants 12/12 caught`.
+- `test_lowlat_policy.py`: `PASS` (все 11 сценариев + 8/8 мутантов).
+- `test_session_reset.py`: `PASS`.
+- ME module twin (`mtm_v4_checks()`): `PASS` (0 bad).
+- `ci_greps.py --rules R6`: `T11: green` (0 нарушений).
+
+Release-сборка (закреплённый образ `pspdev/pspdev@sha256:b22811072ea0721d7f6c666a5a279b6def2b0cd95892b819d9570f8ffc4452c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; ни один пин не сдвинулся, страница не потрачена; slack: `fe_head=100`, `fe_common=68`, `fe_tail=0`, `core=0`, `ro=182`).
+- `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++ (только 10 ассемблерных предупреждений `mips_stub.S: .space repeat count is zero` от binutils), `4 program headers, 3 PT_LOAD`.
+- Свободная куча PSP-1000: 10 712 476 B (образ 13 384 076 B, floor 4 194 304 B).
+- В ELF проверена строка `stage5.4-d547f5b`.
+
+| Артефакт | Размер, B | SHA256 |
+|---|---:|---|
+| `EBOOT.PBP` | 3 432 445 | `bd6d47019767631e3f40387e06384b4e5872e32abb9754f97abffa5302d06665` |
+| `gbadhoc_me.prx` | 157 362 | `26433c368ce2902bebd290c4bd9c3f2c2bfd6dea02d2cb90033b9e15ceb0f946` |
+| `gpsp_adhoc.elf` | 7 760 148 | md5 `8654dd6bf51b56fec486293cecd0227d` |
+
 
 
 

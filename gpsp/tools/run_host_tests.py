@@ -674,6 +674,12 @@ def suites(env: Env, baseline: Path | None):
           "python3 tools/tests/test_me_video_fast.py")
          % (sdk, sdk, sdk, sdk)),
 
+        # video.cc's alpha no-op proof (me_alpha_proven_noop): the tile-mode
+        # limit, the coefficient matrix, target availability against the
+        # active_layers table, the window mask, backdrop and ST OBJ.
+        ("me_alpha_noop", True, lambda: None,
+         "python3 tools/tests/test_me_alpha_noop.py"),
+
         ("sleep_power", True, lambda: None, (
           "python3 tools/tests/test_psp_runtime.py && "
           "python3 tools/tests/test_power_callback.py && "
