@@ -69,6 +69,8 @@ static int lat_swap(int early)
     * has no latch to confirm and must not count as unknown. */
    pres_submit(vc, g_bb_new != 0);
    if (g_bb_new)
+      eco_note_present(&g_eco, vc);   /* the exact VBlank it latches at */
+   if (g_bb_new)
    {
       TEL(unsigned d = vc + 1u - g_bb_pvc;   /* latch vblank - poll vblank */
           pacing_tel.lat_hist[d < 7u ? d : 7u]++);

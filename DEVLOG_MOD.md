@@ -2923,6 +2923,22 @@ Release-сборка (pinned `pspdev/pspdev@sha256:b228…52c0`):
 - PSP-1000 heap 10 704 284 B; `gbadhoc_me.prx` побайтно идентичен (`26433c36…b0f946`).
 - `EBOOT.PBP` SHA256 `d035955c86b80a11fcda5c4884c8d8a1655c523cd247b4ebab4d78629e9880e9`; ELF md5 `ea4ff8cb37225b4c655095fbe022918d`.
 
+### Шаг 6.5a — Eco cadence gate: презентация ровно через 2 VBlank
+
+На PSP Street в Eco (`schema=4`) наблюдался `1-3-1-3`: `vb1=28.3%, vb2=46.4%, vb3=21.4%` (Metroid Fusion), `16.9/65.3/15.8%` (Mario Kart). Быстрый кадр ME успевал retire-нуться на SKIP-итерации и презентовался через 1 VBlank, медленный откладывался на 2; после позднего кадра ранний давал `dv=1`, затем снова `dv=3`.
+
+- **`eco_policy.h`**: в `eco_state_t` добавлены `last_present_vc`/`have_present_vc` (сброс в `eco_reset()`), чистые `eco_defer_present(e, vc)` (держит новый кадр, если с последней презентации прошло < 2 VBlank) и `eco_note_present(e, vc)`.
+- **`merend.d.inc.c`**: в `me_rend_present()` после `eco_skip_reblit()` новый кадр (`g_mer_ready != g_mer_last_presented`) при `eco_defer_present(&g_eco, sceDisplayGetVcount())` откладывается на 1 VBlank. Два ME-stage гарантируют, что отложенный stage не перезапишется: следующий post идёт в другой stage, а презентация происходит в начале следующего DRAW-кадра.
+- **`pacing.c.inc.c`**: в `lat_swap()` после успешного `vid_swap()` при `g_bb_new` вызывается `eco_note_present(&g_eco, vc)` — фиксируется точный VBlank, на котором защёлкнется новое изображение.
+- **Сброс**: `have_present_vc` очищается в `perf_mark_discont()`, `perf_session_reset()` и через `eco_reset()` на старте цикла/смене режима/загрузке состояния/возврате.
+- **`test_clock_gov.c`**: модель чередующихся быстрых/медленных завершений ME доказывает, что после gate интервалы ровно `2,2,2,2…`, ни одного `dv == 1`; `fresh_required` и неактивный Eco обходят gate.
+- **`PERF_TAG`**: `stage6.5a-...`.
+
+Тесты (Docker `gcc:13`): `test_clock_gov` PASS, `test_batt_osd` ok, `test_me_alpha_noop` ok, `test_ge_ppu` ok, `test_scale2x` PASS, FF 12/12, lowlat 11+8/8, `test_session_reset` PASS, `ci_greps R6` green.
+
+Release-сборка (pinned): `layout.lock [release] OK` (77 записей, 0 отличий; пины не сдвинуты; `fe_common=156`, `ro=46`; перезаписаны только не-пиновые `size frame_loop` и `at pace_frame`), `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++, heap 10 704 284 B, `gbadhoc_me.prx` идентичен (`26433c36…b0f946`).
+`EBOOT.PBP` SHA256 `6e56cc81b3c9cc2b620a2942d9af75a1bd22027518dd5515965aae4dc7adc890`; ELF md5 `029d4545e9456b997654a75f80812f5a`.
+
 
 
 

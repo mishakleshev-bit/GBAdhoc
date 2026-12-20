@@ -521,6 +521,41 @@ static void test_calm_eco_metroid(void)
    assert(g.probe_until_us != 0u);
 }
 
+static void test_eco_present_cadence(void)
+{
+   eco_state_t e;
+   unsigned vc, last;
+   int dv1 = 0;
+
+   memset(&e, 0, sizeof(e));
+   e.active = 1;
+   eco_note_present(&e, 10u);
+   last = 10u;
+   /* A fast ME completion would present at every odd vblank; the gate must
+    * hold it one back so every confirmed image is exactly two VBlanks on. */
+   for (vc = 11u; vc < 40u; vc++)
+   {
+      unsigned dv;
+      if (eco_defer_present(&e, vc))
+         continue;
+      dv = vc - last;
+      if (dv == 1u)
+         dv1++;
+      assert(dv == 2u);
+      last = vc;
+      eco_note_present(&e, vc);
+   }
+   assert(dv1 == 0);
+   assert(last == 38u);
+
+   /* fresh_required and inactive bypass the gate. */
+   e.fresh_required = 1;
+   assert(eco_defer_present(&e, last + 1u) == 0);
+   e.fresh_required = 0;
+   e.active = 0;
+   assert(eco_defer_present(&e, last + 1u) == 0);
+}
+
 static void test_eco_policy_helpers(void)
 {
    eco_state_t e;
@@ -572,6 +607,7 @@ int main(void)
    test_fps_boundary_jitter();
    test_up_hold_before_scale_down();
    test_calm_eco_metroid();
+   test_eco_present_cadence();
    test_eco_policy_helpers();
    printf("PASS: test_clock_gov (probe governor, backoff, Eco pair, ME gap, DFR 299 MHz, ME idle spin, eco_policy)\n");
    return 0;

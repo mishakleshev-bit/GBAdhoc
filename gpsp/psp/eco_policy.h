@@ -14,6 +14,8 @@ typedef struct eco_state
    unsigned char phase;          /* 0 = DRAW, 1 = SKIP */
    unsigned char skip_this;
    unsigned char fresh_required;
+   unsigned char have_present_vc;
+   unsigned      last_present_vc; /* the VBlank a new image was submitted at */
 } eco_state_t;
 
 static inline void eco_reset(eco_state_t *e)
@@ -23,6 +25,25 @@ static inline void eco_reset(eco_state_t *e)
    e->phase = 0;
    e->skip_this = 0;
    e->fresh_required = 0;
+   e->have_present_vc = 0;
+}
+
+/* Eco presents one image every two VBlanks: a submit less than two after the
+ * last one is held for the next, so fast (1-vblank) and slow (2-vblank) ME
+ * completions both settle to an exact 2,2,2,2 cadence. */
+static inline int eco_defer_present(const eco_state_t *e, unsigned vc)
+{
+   return e && e->active && !e->fresh_required &&
+          e->have_present_vc && (int)(vc - e->last_present_vc) < 2;
+}
+
+static inline void eco_note_present(eco_state_t *e, unsigned vc)
+{
+   if (e && e->active)
+   {
+      e->last_present_vc = vc;
+      e->have_present_vc = 1;
+   }
 }
 
 static inline void eco_advance_after_frame(eco_state_t *e, unsigned advanced)

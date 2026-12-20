@@ -401,6 +401,7 @@ static void perf_mark_discont(void)
    g_gov_max_frame_us = 0;
    g_stut_20 = g_stut_34 = 0;
    pres_reset();
+   g_eco.have_present_vc = 0;
    gov_reanchor();
 }
 
@@ -420,6 +421,7 @@ static void perf_session_reset(void)
    g_gov_max_frame_us = 0;
    g_stut_20 = g_stut_34 = 0;
    pres_reset();
+   g_eco.have_present_vc = 0;
    g_perf_sec = 0;
    g_perf_gu_depth = 0;
    g_perf_gu_t0 = 0;
