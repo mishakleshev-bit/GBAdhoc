@@ -184,7 +184,7 @@ at   _ZL12ml_line_bodym                 0x01c0
 # A cold text, tables, data, the guard block, bss
 at   me_replay_lines                    0x1d00
 at   _ZL10pipe_latchv#1                 0x07c0
-at   netpacket_iface                    0x0d38
+at   netpacket_iface                    0x0d58
 at   gbahot_start                       0x0000
 at   reg                                0x1b00
 at   _gp                                0x11f0

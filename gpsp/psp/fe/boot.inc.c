@@ -243,7 +243,7 @@ static __attribute__((noinline, section(".text.fe_cold.boot_run"))) int boot_run
    boot_mark("arena");
    vid_init();
    psp_display_apply("boot");
-   vid_set_night_tint(g_pcfg.night_tint);
+   vid_set_night_tint(0);   /* blue-light filter always starts Off */
    ui_brightness_apply();
    audio_start();
 /* @extract:end vol:boot_apply */

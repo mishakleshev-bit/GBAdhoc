@@ -354,9 +354,9 @@ void pcfg_load_doc(const char *ini_path, fe_ini_doc *doc)
    g_pcfg.filter = pcfg_filter_clamp(g_pcfg.filter);
    /* The blue-light filter: 0 off .. 10 = 100 %.  Clamped, so a hand edit
     * cannot ask the overlay for a colour outside its curve. */
-   g_pcfg.night_tint = (int)fe_ini_get_int(cfg_path, "night_tint", 0);
-   if (g_pcfg.night_tint < 0 || g_pcfg.night_tint > 10)
-      g_pcfg.night_tint = 0;
+   g_pcfg.night_tint = (int)fe_ini_get_int(cfg_path, "night_tint", 5);
+   if (g_pcfg.night_tint < 1 || g_pcfg.night_tint > 10)
+      g_pcfg.night_tint = 5;   /* 0/invalid: the saved strength, not "off" */
    /* The header's battery text: percent, voltage, or both. */
    g_pcfg.batt_disp = (int)fe_ini_get_int(cfg_path, "batt_disp", 0);
    if (g_pcfg.batt_disp < 0 || g_pcfg.batt_disp > 2)
@@ -442,7 +442,7 @@ static int pcfg_validate(const char *when)
    PCFG_CHK(core_phase,           0, 3, 2);
    PCFG_CHK(blit_mode,            0, VID_BLIT_MODES - 1, VID_BLIT_CACHED);
    PCFG_CHK(gu_defer,             0, 1, 0);
-   PCFG_CHK(night_tint,            0, 10, 0);
+   PCFG_CHK(night_tint,            1, 10, 5);
    PCFG_CHK(batt_disp,            0, 2, 0);
    PCFG_CHK(batt_osd,             0, 4, 0);
    PCFG_CHK(brightness,          0, 100, 0);

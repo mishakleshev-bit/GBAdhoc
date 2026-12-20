@@ -1675,24 +1675,11 @@ static int ov_battery(int xr, int y, int x_min)
    return 1;
 }
 
-/* The last night-filter level the shortcut turned on: what "on" restores
- * after "off".  Not saved -- the shortcut never rewrites CONFIG.INI. */
-static int g_night_last;
-
 int ui_night_toggle(void)
 {
-   int cur = vid_night_tint(), lvl;
-   if (cur > 0)
-   {
-      g_night_last = cur;
-      vid_set_night_tint(0);
-      return 0;
-   }
-   lvl = g_night_last > 0 ? g_night_last
-       : g_pcfg.night_tint > 0 ? g_pcfg.night_tint : 5;
-   g_night_last = lvl;
-   vid_set_night_tint(lvl);
-   return lvl;
+   int level = vid_night_tint() ? 0 : g_pcfg.night_tint;
+   vid_set_night_tint(level);
+   return level;
 }
 
 /* Both brightness layers at once: the ME's hardware PWM and the software
@@ -2064,9 +2051,9 @@ static void cht_page_reset(void);
  * layout.  SET_CHANNEL is no config.ini key: it is the PSP's own Ad hoc
  * channel setting (adhoc_ch_*), the Wireless screen's row. */
 enum {
-       /* Display: exactly six rows. */
+       /* Display rows. */
        SET_SCALE, SET_FILTER, SET_EFFECT, SET_GBPAL, SET_AMBIENT,
-       SET_NIGHT_TINT,
+       SET_NIGHT_FILTER, SET_NIGHT_TINT,
        /* System: exactly eight rows. */
        SET_VOLUME, SET_BRIGHTNESS, SET_CPUCLK, SET_FPS, SET_BATT_DISP,
        SET_BATT_OSD, SET_THEME, SET_SHELL, SET_RENDERER,
@@ -2142,10 +2129,20 @@ static const char ui_renderer_value[3][8]
 static const char ui_renderer_info[]
    __attribute__((section(".text.ui_tables"))) =
    "GBA graphics: Auto, ME only or CPU. ME/CPU changes need a restart.";
+static const char ui_night_label[]
+   __attribute__((section(".text.ui_tables"))) = "Blue-light filter";
+static const char ui_night_strength_label[]
+   __attribute__((section(".text.ui_tables"))) = "Blue-light strength";
+static const char ui_night_info_on[]
+   __attribute__((section(".text.ui_tables"))) = "Warm filter for night play.";
+static const char ui_night_info_off[]
+   __attribute__((section(".text.ui_tables"))) = "Off: the picture as drawn.";
+static const char ui_night_strength_info[]
+   __attribute__((section(".text.ui_tables"))) = "How strong the blue-light filter is.";
 static const char *const set_label[SET_COUNT]
    __attribute__((section(".text.ui_tables"))) = {
    "Video scale", "Smoothing", "Screen effect", "Colour", "Ambient bars",
-   "Blue-light filter",
+   ui_night_label, ui_night_strength_label,
    "Volume", "Brightness", "CPU clock", "FPS counter", "Battery display",
    "Side battery", "Theme", "Menu style", ui_renderer_label,
 #ifdef REWIND
@@ -2630,10 +2627,19 @@ static void settings_adjust(int id, int dir)
                             VID_SMOOTH_MODES, g_pcfg.effect, g_pcfg.color);
       psp_display_apply("menu_smooth");
       break;
+   case SET_NIGHT_FILTER:
+      /* Live On/Off; "On" is never written to CONFIG.INI. */
+      ui_night_toggle();
+      break;
    case SET_NIGHT_TINT:
-      /* Live preview: the overlay is drawn at the swap of this very menu. */
-      g_pcfg.night_tint = (g_pcfg.night_tint + 11 + dir) % 11;
-      vid_set_night_tint(g_pcfg.night_tint);
+      /* The saved strength (10..100 %); live when the filter is on. */
+      g_pcfg.night_tint += dir < 0 ? -1 : 1;
+      if (g_pcfg.night_tint < 1)
+         g_pcfg.night_tint = 1;
+      if (g_pcfg.night_tint > 10)
+         g_pcfg.night_tint = 10;
+      if (vid_night_tint())
+         vid_set_night_tint(g_pcfg.night_tint);
       break;
    case SET_BATT_DISP:
       g_pcfg.batt_disp = (g_pcfg.batt_disp + 3 + dir) % 3;
@@ -2872,7 +2878,8 @@ static const char *build_line(void)
 #define SET_BAND_W  460
 #define SET_BAND_H  20
 #define SET_PIP_X0  (444 - SC_COUNT * 10)   /* 6 px pips, 10 apart, to 440 */
-static void set_item(int y, int sel, int enabled, const char *label,
+static __attribute__((section(".text.unlikely")))
+void set_item(int y, int sel, int enabled, const char *label,
                      const char *value, int mark, int band_h)
 {
    int xr = mark ? 428 : 440;
@@ -2923,8 +2930,11 @@ static const char *set_value(int id, char *v, size_t n)
       s = g_pcfg.scale == VID_SCALE_INT2 ? "sharp (2x)"
                                          : vid_smooth_name(g_pcfg.smooth);
       break;
+   case SET_NIGHT_FILTER:
+      s = vid_night_tint() ? "On" : "Off";
+      break;
    case SET_NIGHT_TINT:
-      s = pcfg_night_name(g_pcfg.night_tint);
+      snprintf(t, sizeof(t), "%d%%", g_pcfg.night_tint * 10);
       break;
    case SET_BATT_DISP:
       s = g_pcfg.batt_disp == 1 ? "Voltage"
@@ -3060,10 +3070,10 @@ static const char *set_info(int id, char *f, size_t n)
              : g_pcfg.smooth == VID_SMOOTH_BILINEAR
                 ? "Bilinear: soft, blended pixels."
                 : "Nearest: hard pixels, exactly as drawn.";
+   case SET_NIGHT_FILTER:
+      return vid_night_tint() ? ui_night_info_on : ui_night_info_off;
    case SET_NIGHT_TINT:
-      return g_pcfg.night_tint
-                ? "Warm filter for night play: takes the blue out."
-                : "Off: the picture as drawn.";
+      return ui_night_strength_info;
    case SET_BATT_DISP:
       return "The battery text: percent, voltage, or both.";
    case SET_BATT_OSD:
@@ -3106,25 +3116,24 @@ static const char *set_info(int id, char *f, size_t n)
    }
    case SET_CPUCLK:
    {
-      /* A CFW clock setting can refuse ours: say what is really running. */
+      /* A CFW clock setting can refuse ours: say what is really running.
+       * psp_clock_near, not ==, so a 299 MHz reading is the 300 step. */
       int want = psp_clock_mode(), mhz = psp_clock_actual();
       if (want == PCFG_CLOCK_AUTO || want == PCFG_CLOCK_ECO)
       {
          if (psp_clock_held())
-            snprintf(f, n, "Your CFW keeps the clock at %d MHz.", mhz);
+            snprintf(f, n, "Your CFW holds the clock at %d MHz.", mhz);
          else if (want == PCFG_CLOCK_AUTO)
-            snprintf(f, n, "Performance: %d MHz now. Full 60 FPS, auto 75-333 MHz.", mhz);
+            snprintf(f, n, "Auto 75-333 MHz. Targets full frame rate.");
          else
-            snprintf(f, n, "Eco: %d MHz now. Steady 30 FPS to save battery, auto 75-333 MHz.", mhz);
+            snprintf(f, n, "Auto 75-333 MHz. 30 FPS at full game speed.");
       }
-      else if (want != PCFG_CLOCK_SYSTEM && mhz != want)
-         snprintf(f, n, "Your CFW keeps the clock at %d MHz.", mhz);
       else if (want == PCFG_CLOCK_SYSTEM)
-         snprintf(f, n, mhz < 333
-                  ? "System: %d MHz, your CFW's. Heavy games need 333."
-                  : "System: %d MHz, as your firmware or CFW set it.", mhz);
+         snprintf(f, n, "Uses the clock set by your firmware.");
+      else if (mhz > 0 && (mhz < want - 3 || mhz > want + 3))
+         snprintf(f, n, "Your CFW holds the clock at %d MHz.", mhz);
       else
-         snprintf(f, n, "Heavy games and link play need 333 MHz.");
+         snprintf(f, n, "Fixed CPU clock. Higher speeds use more power.");
       return f;
    }
    case SET_FPS:     return NULL;
@@ -3459,6 +3468,8 @@ static const ctl_row CTL_ROWS[] = {
    { CR_ACT, 1, CTL_SC_FF, NULL, NULL },
    { CR_ACT, 1, CTL_SC_VIDEO, NULL, NULL },
    { CR_ACT, 1, CTL_SC_NIGHT, NULL, NULL },
+   { CR_ACT, 1, CTL_SC_BRIGHT_DN, NULL, NULL },
+   { CR_ACT, 1, CTL_SC_BRIGHT_UP, NULL, NULL },
    { CR_ACT, 1, CTL_SC_SAVE, NULL, NULL },
    { CR_ACT, 1, CTL_SC_LOAD, NULL, NULL },
    { CR_ACT, 1, CTL_SC_SHOT, NULL, NULL },
@@ -3573,13 +3584,45 @@ static int ctl_row_pos(int idx)
    return n;
 }
 
-static int ctl_pitch(void)
+/* At most this many rows a column; the rest scroll around the cursor.  At
+ * ten the pitch is 18 px, still clear of a 16 px chip. */
+#define CTL_VIS_MAX 10
+/* Cold page helpers: they run only while Settings > Controls is open, and
+ * this section fills the gap before the frame_loop pin. */
+#define CTL_COLD __attribute__((section(".text.unlikely")))
+static CTL_COLD int ctl_col_n(int col)
+{
+   int i, n = 0;
+   for (i = 0; i < CTL_ROWS_N; i++)
+      if (CTL_ROWS[i].col == col && ctl_row_shown(i))
+         n++;
+   return n;
+}
+
+/* First visible row of a column: the cursor's window, clamped to the end. */
+static CTL_COLD int ctl_col_first(int col)
+{
+   int n = ctl_col_n(col), pos, f;
+   if (n <= CTL_VIS_MAX)
+      return 0;
+   pos = CTL_ROWS[g_cursor].col == col ? ctl_row_pos(g_cursor) : 0;
+   f = pos - CTL_VIS_MAX / 2;
+   if (f < 0)
+      f = 0;
+   if (f > n - CTL_VIS_MAX)
+      f = n - CTL_VIS_MAX;
+   return f;
+}
+
+static CTL_COLD int ctl_pitch(void)
 {
    int n[2] = { 0, 0 }, i, most, p;
    for (i = 0; i < CTL_ROWS_N; i++)
       if (ctl_row_shown(i))
          n[CTL_ROWS[i].col]++;
    most = n[0] > n[1] ? n[0] : n[1];
+   if (most > CTL_VIS_MAX)
+      most = CTL_VIS_MAX;
    if (most < 2)
       return CTL_PITCH_MAX;
    p = (CTL_LAST_Y - CTL_ROW_Y0) / (most - 1);
@@ -4249,6 +4292,7 @@ static ui_action screen_controls(unsigned edges, unsigned pad)
    for (c = 0; c < 2; c++)
    {
       int cx = CTL_COLS[c].x, cw = CTL_COLS[c].w;
+      int first = ctl_col_first(c);
       int lx = cx + vid_text_w(CTL_COLS[c].title) + FE_FONT_W;
       vid_text(cx, CTL_COL_Y, CTL_COLS[c].title, C_ACCENT);
       vid_rect(lx, CTL_COL_Y + FE_FONT_H / 2, cx + cw - 10 - lx, 1,
@@ -4256,10 +4300,13 @@ static ui_action screen_controls(unsigned edges, unsigned pad)
       for (i = 0; i < CTL_ROWS_N; i++)
       {
          const ctl_row *ri = &CTL_ROWS[i];
-         int y, sel = (i == g_cursor), xr = cx + cw - 10, n, w;
+         int y, pos, sel = (i == g_cursor), xr = cx + cw - 10, n, w;
          if (ri->col != c || !ctl_row_shown(i))
             continue;
-         y = CTL_ROW_Y0 + ctl_row_pos(i) * pitch;
+         pos = ctl_row_pos(i);
+         if (pos < first || pos >= first + CTL_VIS_MAX)
+            continue;
+         y = CTL_ROW_Y0 + (pos - first) * pitch;
          if (sel)
          {
             int by = vid_band_y(y, pitch + 1);

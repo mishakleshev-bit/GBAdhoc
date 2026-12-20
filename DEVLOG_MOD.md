@@ -2935,6 +2935,24 @@ Release-сборка (pinned `pspdev/pspdev@sha256:b228…52c0`):
 - Release-сборка (pinned): `layout.lock [release] OK` (77 записей, 0 отличий; перезаписаны только не-пиновые `size frame_loop` и `at pace_frame`), `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++, `gbadhoc_me.prx` идентичен (`26433c36…b0f946`).
   `EBOOT.PBP` SHA256 `924d8926aaa2e6b766a1d1754ef21752413bbbbefbecfa65acfe1603a7ca4ac0`; ELF md5 `ec23cc31d5bcbcf0f2177ae35f6dca6c`.
 
+### Шаг 6.6c — Финальный UX: Blue-light On/Off, яркость в Shortcuts, описания CPU clock
+
+- **Renderer** (`Settings > System`) остаётся как аварийный переключатель `Auto / ME only / CPU`.
+- **Blue-light filter**:
+  - `g_pcfg` не расширялся. `night_tint` остаётся сохранённой силой 1..10 (=10..100%); при загрузке значения `< 1` или `> 10` мигрируют в `5` (50%), `PCFG_CHK(night_tint, 1, 10, 5)`.
+  - Живое состояние On/Off — `vid_night_tint() != 0`; `vid_set_night_tint(0)` на холодном старте в `boot.inc.c` всегда выключает фильтр. `ui_night_toggle()` упрощён и не хранит `g_night_last`.
+  - На странице Display две строки: **Blue-light filter** (`Off`/`On`, живой toggle, On не пишется в CONFIG.INI) и **Blue-light strength** (`10%`..`100%`, сохраняется в `night_tint`, при включённом фильтре применяется сразу). Строки настройки и их подписи лежат в `.text.ui_tables`.
+  - `vid_set_night_dim()` не изменён.
+- **Brightness shortcuts**: `CTL_SC_BRIGHT_DN`/`CTL_SC_BRIGHT_UP` добавлены в `CTL_ROWS` сразу под `CTL_SC_NIGHT`. Колонки прокручиваются окном `CTL_VIS_MAX = 10` строк вокруг курсора (pitch снова 18 px, без уменьшения шрифта/чипа); хелперы окна — в `.text.unlikely`, `set_item()` тоже, чтобы не выйти за `fe_common`.
+- **CPU clock описания** (`ui_psp.c`):
+  - Сравнение `mhz != want` заменено на допуск ±3 MHz (без внешнего `psp_clock_near`, чтобы не тянуть `clock_gov.h` в `ui_psp.c`): 299 MHz больше не выдаётся за CFW, держащий 300.
+  - Тексты: `"Auto 75-333 MHz. Targets full frame rate."`, `"Auto 75-333 MHz. 30 FPS at full game speed."`, `"Fixed CPU clock. Higher speeds use more power."`, `"Uses the clock set by your firmware."`, `"Your CFW holds the clock at %d MHz."`.
+
+Финальная проверка (Docker `gcc:13`): `test_clock_gov` PASS, `test_batt_osd` ok, `test_me_alpha_noop` ok, `test_ge_ppu` ok, `test_scale2x` PASS, FF 12/12, lowlat 11+8/8, `test_session_reset` PASS, `ci_greps R6` green. `grep perf_log_v2 gpsp/psp/` — 0; `git diff 7962aa9 -- gpsp/psp/me/` пуст.
+
+Release-сборка (pinned): `layout.lock [release] OK` (77 записей, 0 отличий; slack: `frame_loop=1604`, `fe_head=2296`, `fe_common=104`, `fe_tail=0`, `core=0`, `ro=2466`; перезаписан только не-пиновый `netpacket_iface`), `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++, heap PSP-1000 **10 761 628 B**, `gbadhoc_me.prx` идентичен.
+`EBOOT.PBP` SHA256 `2ade85c4513e35a6db100dac72968b6c12cee5540125fda030dbfb5c1b648bc8`; ELF md5 `ce95679a6553305df6e3e6ce92ab59ef`.
+
 
 
 
