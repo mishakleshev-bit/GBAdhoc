@@ -512,12 +512,6 @@ static __attribute__((noinline)) void me_rend_present(void)
    if (eco_skip_reblit(g_eco.active, g_eco.fresh_required,
                        g_mer_ready == g_mer_last_presented))
       return; /* Eco: no new image since last blit; keep LCD frame. */
-   /* Eco 1-of-2: hold a new image one VBlank when it would latch only one
-    * after the last one.  The next iteration presents it before a new post,
-    * and the two ME stages mean nothing is overwritten meanwhile. */
-   if (g_mer_ready != g_mer_last_presented &&
-       eco_defer_present(&g_eco, sceDisplayGetVcount()))
-      return;
    g_eco.fresh_required = 0;
    if (g_mer_ready != g_mer_last_presented)
    {

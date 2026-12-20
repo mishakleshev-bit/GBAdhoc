@@ -81,7 +81,6 @@ static int me_host_render_refused(void) { return refused; }
 static unsigned me_host_cmd_seq(void) { return g_cmd_seq; }
 static struct { unsigned command_seq; unsigned char active, sharp_only; }
    g_perf_inflight;
-static unsigned sceDisplayGetVcount(void) { return 0; }
 static int me_host_render_ok(unsigned seq)
 {
    return !refused && seq != 0u && seq == g_cmd_seq;
