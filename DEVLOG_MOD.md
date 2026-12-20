@@ -2939,6 +2939,25 @@ Release-сборка (pinned `pspdev/pspdev@sha256:b228…52c0`):
 Release-сборка (pinned): `layout.lock [release] OK` (77 записей, 0 отличий; пины не сдвинуты; `fe_common=156`, `ro=46`; перезаписаны только не-пиновые `size frame_loop` и `at pace_frame`), `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++, heap 10 704 284 B, `gbadhoc_me.prx` идентичен (`26433c36…b0f946`).
 `EBOOT.PBP` SHA256 `6e56cc81b3c9cc2b620a2942d9af75a1bd22027518dd5515965aae4dc7adc890`; ELF md5 `029d4545e9456b997654a75f80812f5a`.
 
+### Шаг 6.5b — Один проход по tilemap и O(n) раскладка 4bpp по банкам
+
+На PSP Street (fixed 222 MHz, sharp, Auto) `ge_emit_exclusive_us = 3.29 ms` (Metroid Fusion) и `3.38 ms` (Pokémon Emerald) при `ge_atlas_us = 1.16 / 0.89 ms` и `ge_room_sync_us = 0`. Две причины: `ge_ppu_atlas_build()` обходил tilemap, а `ge_ppu_bg_layer()` обходил его заново для каждого window rect; затем для 4bpp каждый активный банк заново сканировал все `n` тайлов дважды.
+
+- **Intra-frame staging (`video_psp.c`)**:
+  - `ge_ppu_atlas_build()` для каждого `(band, bg)` делает ОДИН `ge_ppu_bg_band()`, резолвит `slot[tile]` сразу и складывает готовые тайлы в `g_ge_stage[4096]` (обычный `.bss`); запись `g_ge_stage_rec[band][bg]` хранит `start/count/staged`.
+  - `ge_ppu_bg_layer()` для любого window rect берёт уже готовый список и только ставит scissor; при переполнении staging (или нулевом списке) слой прозрачно откатывается на прежний обход `ge_ppu_bg_band()` + слоты. Кадр, который раньше проходил, не отказывается.
+  - Состояние строго внутри кадра: записи пересоздаются в начале каждого `ge_ppu_atlas_build()`, никакой инвалидации между кадрами нет.
+- **O(n) банки**:
+  - `ge_ppu_bucket()` — устойчивая counting sort по `bank` на месте: `bank_cnt[16]`, `bank_off[16]`, каждый банк непрерывен.
+  - `ge_ppu_tile_batch()` теперь рисует непрерывный срез (`GE_PPU_TILE_CHUNK = 400`) без `tiles[j].bank == bank` в внутреннем цикле; порядок тайлов внутри банка прежний, координаты/UV не менялись.
+- **Размещение**: `ge_ppu_bucket`, `ge_ppu_tile_batch`, `ge_ppu_bm_quad` перенесены в `.text.unlikely` (разрыв перед `frame_loop`), `perf_csv_reanchor` — в `fe_head`; пины удержаны. Перезаписан только не-пиновый `pace_frame`.
+- **`PERF_TAG`**: `stage6.5b-...`.
+
+Тесты (Docker `gcc:13`): `test_clock_gov` PASS, `test_batt_osd` ok, `test_me_alpha_noop` ok, `test_ge_ppu` ok (включая multi-band/window/4bpp/8bpp/blend фикстуры), `test_scale2x` PASS, FF 12/12, lowlat 11+8/8, `test_session_reset` PASS, `ci_greps R6` green.
+
+Release-сборка (pinned): `layout.lock [release] OK` (77 записей, 0 отличий; пины не сдвинуты; slack: `frame_loop=72`, `fe_head=180`, `fe_common=36`, `fe_tail=0`, `core=0`, `ro=42`), `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++, heap PSP-1000 10 663 324 B (floor 4 194 304), `gbadhoc_me.prx` идентичен (`26433c36…b0f946`).
+`EBOOT.PBP` SHA256 `4b8998a02ffc30ead64d24ba2354fadcd36d4483e383dd592d979a349e6dd725`; ELF md5 `830b0b28b13e1cef1f6ba6068c0023f2`.
+
 
 
 

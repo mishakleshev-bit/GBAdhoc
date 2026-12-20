@@ -131,7 +131,7 @@ static void gov_after_switch(int normal_play)
 static vid_ge_ppu_prof g_csv_ge_prev;
 static unsigned g_csv_me81_lo, g_csv_me81_hi, g_csv_me81_n;
 
-static __attribute__((section(".text.unlikely"))) void perf_csv_reanchor(void)
+static void perf_csv_reanchor(void)
 {
    vid_ge_ppu_get_prof(&g_csv_ge_prev);
    g_csv_me81_lo = g_me81_lo_sum;

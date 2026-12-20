@@ -3032,6 +3032,23 @@ static uint16_t   g_ge_slot4[4][1024];
 static uint16_t   g_ge_slot8[4][1024];
 static int        g_ge_n4, g_ge_n8;
 static ge_ppu_tile g_ge_tiles[GE_PPU_TILE_MAX];
+/* Intra-frame staging: ge_ppu_atlas_build() walks each (band, bg) once,
+ * resolves the atlas slot and keeps the prepared tiles here; every window
+ * rect of that band then emits the same list.  Purely per-frame: no
+ * cross-frame state and nothing to invalidate.  A frame bigger than the
+ * pool falls back to walking on demand for the layers that do not fit. */
+#define GE_STAGE_MAX 4096
+typedef struct ge_stage_rec
+{
+   uint16_t start, count;
+   uint8_t  staged, bucketed;
+   uint16_t bank_off[16], bank_cnt[16];
+} ge_stage_rec;
+static ge_ppu_tile  g_ge_stage[GE_STAGE_MAX];
+static ge_stage_rec g_ge_stage_rec[GE_PPU_MODE0_MAX_BANDS][4];
+static unsigned     g_ge_stage_n;
+static int          g_ge_band;
+static ge_ppu_tile  g_ge_bucket_tmp[GE_PPU_TILE_MAX];
 static uint32_t   g_ge_t4_abgr[256];
 /* This frame's slice of the pool: the two text atlases and the affine maps,
  * laid out by ge_ppu_pool_layout (Step 4.3b). */
@@ -3525,7 +3542,8 @@ GE_PPU_COMPACT void ge_ppu_bm_bind(const ge_ppu_plan *plan, const uint8_t *vram,
 }
 
 /* The Mode 3/5 bitmap quad, rows [y0, y1), from the converted buffer. */
-GE_PPU_COMPACT void ge_ppu_bm_quad(int w, int h, int y0, int y1)
+static __attribute__((section(".text.unlikely"), noinline, optimize("Os")))
+void ge_ppu_bm_quad(int w, int h, int y0, int y1)
 {
    if (y0 >= h)
       return;
@@ -3705,26 +3723,20 @@ static GE_PPU_HOT void ge_ppu_tile_emit(ge_tile_vtx *v, const ge_ppu_tile *t)
    v[1].x = q.x1; v[1].y = q.y1; v[1].z = 0;
 }
 
-/* Draw the tiles of one bank (-1 = all, for 8 bpp) as chunked GU_SPRITES
- * calls (max 400 tiles per call so no reservation exceeds the list cap),
- * clipped to `c`. */
+/* Draw one contiguous slice (already homogeneous by bank; -1 = 8 bpp) as
+ * chunked GU_SPRITES calls (max 400 tiles per call so no reservation exceeds
+ * the list cap), clipped to `c`.  No per-tile bank test is left here. */
 #define GE_PPU_TILE_CHUNK 400
-static GE_PPU_HOT void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int bank,
-                                         const ge_clip *c)
+static __attribute__((section(".text.unlikely"), noinline, optimize("O2")))
+void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int bank,
+                       const ge_clip *c)
 {
    int i = 0;
    while (i < n)
    {
       ge_tile_vtx *v;
-      int start = i, cnt = 0, w = 0, j;
-      while (i < n && cnt < GE_PPU_TILE_CHUNK)
-      {
-         if (bank < 0 || tiles[i].bank == bank)
-            cnt++;
-         i++;
-      }
-      if (!cnt)
-         break;
+      int cnt = n - i > GE_PPU_TILE_CHUNK ? GE_PPU_TILE_CHUNK : n - i;
+      int j;
       /* 2 vertices of 10 B (u,v,x,y,z) = 5 words a tile, plus the draw call. */
       ge_ppu_room(32 + cnt * 6);
       /* ge_ppu_room may have restarted the list (its scissor is the screen). */
@@ -3734,13 +3746,38 @@ static GE_PPU_HOT void ge_ppu_tile_batch(const ge_ppu_tile *tiles, int n, int ba
       else
          sceGuClutMode(GU_PSM_8888, 0, 0xFFu, 0);
       v = (ge_tile_vtx *)sceGuGetMemory((unsigned)cnt * 2u * sizeof(ge_tile_vtx));
-      for (j = start; j < i; j++)
-         if (bank < 0 || tiles[j].bank == bank)
-            ge_ppu_tile_emit(v + 2 * w++, &tiles[j]);
+      for (j = 0; j < cnt; j++)
+         ge_ppu_tile_emit(v + 2 * j, &tiles[i + j]);
       sceGuDrawArray(GU_SPRITES,
                      GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
                      cnt * 2, 0, v);
+      i += cnt;
    }
+}
+
+/* Stable counting sort by palette bank, in place: bank b ends up contiguous
+ * at [bank_off[b], bank_off[b] + bank_cnt[b]). */
+static __attribute__((section(".text.unlikely"), optimize("Os")))
+void ge_ppu_bucket(ge_ppu_tile *tiles, int n,
+                   uint16_t bank_off[16], uint16_t bank_cnt[16])
+{
+   uint16_t next[16];
+   int i, b;
+   for (b = 0; b < 16; b++)
+      bank_cnt[b] = 0;
+   for (i = 0; i < n; i++)
+      bank_cnt[tiles[i].bank & 15u]++;
+   bank_off[0] = 0;
+   for (b = 1; b < 16; b++)
+      bank_off[b] = (uint16_t)(bank_off[b - 1] + bank_cnt[b - 1]);
+   for (b = 0; b < 16; b++)
+      next[b] = bank_off[b];
+   for (i = 0; i < n; i++)
+   {
+      b = tiles[i].bank & 15u;
+      g_ge_bucket_tmp[next[b]++] = tiles[i];
+   }
+   memcpy(tiles, g_ge_bucket_tmp, (size_t)n * sizeof(*tiles));
 }
 
 /* One text BG layer of the clip rect, alpha-blended when `blend` (the layer
@@ -3751,28 +3788,38 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
                             const uint32_t bg_abgr[256], int blend,
                             unsigned eva_col, unsigned evb_col)
 {
-   int n = ge_ppu_bg_band(plan, ir, vram, bg, c->y0, c->y1, g_ge_tiles,
-                         GE_PPU_TILE_MAX);
-   const uint16_t *slot;
-   uint16_t bank_mask = 0;
-   int i;
-   if (n <= 0)
-      return;
-   /* The walk names GBA tiles; the GE samples the atlas by slot. */
-   if (plan->bg_is8bpp[bg])
+   ge_stage_rec *sr = &g_ge_stage_rec[g_ge_band][bg];
+   ge_ppu_tile *tiles;
+   uint16_t boff[16], bcnt[16];
+   int n, i;
+
+   if (sr->staged && sr->count)
    {
-      slot = g_ge_slot8[bg];
-      for (i = 0; i < n; i++)
-         g_ge_tiles[i].tile = slot[g_ge_tiles[i].tile];
+      /* The atlas pass already walked this band and resolved every slot. */
+      tiles = g_ge_stage + sr->start;
+      n = sr->count;
    }
    else
    {
-      slot = g_ge_slot4[bg];
-      for (i = 0; i < n; i++)
+      const uint16_t *slot;
+      n = ge_ppu_bg_band(plan, ir, vram, bg, c->y0, c->y1, g_ge_tiles,
+                         GE_PPU_TILE_MAX);
+      if (n <= 0)
+         return;
+      /* The walk names GBA tiles; the GE samples the atlas by slot. */
+      if (plan->bg_is8bpp[bg])
       {
-         g_ge_tiles[i].tile = slot[g_ge_tiles[i].tile];
-         bank_mask |= (uint16_t)(1u << g_ge_tiles[i].bank);
+         slot = g_ge_slot8[bg];
+         for (i = 0; i < n; i++)
+            g_ge_tiles[i].tile = slot[g_ge_tiles[i].tile];
       }
+      else
+      {
+         slot = g_ge_slot4[bg];
+         for (i = 0; i < n; i++)
+            g_ge_tiles[i].tile = slot[g_ge_tiles[i].tile];
+      }
+      tiles = g_ge_tiles;
    }
    ge_ppu_room(320);            /* the CLUT upload below has no room check */
    if (blend)
@@ -3785,7 +3832,7 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
       ge_ppu_clut_use(GE_CLUT_BG_T8, bg_abgr);
       ge_ppu_tex_t8();
       sceGuTexFlush();
-      ge_ppu_tile_batch(g_ge_tiles, n, -1, c);
+      ge_ppu_tile_batch(tiles, n, -1, c);
    }
    else
    {
@@ -3797,9 +3844,21 @@ GE_PPU_COMPACT void ge_ppu_bg_layer(const ge_ppu_plan *plan,
       }
       ge_ppu_tex_t4();
       sceGuTexFlush();
+      if (tiles == g_ge_stage)
+      {
+         if (!sr->bucketed)
+         {
+            ge_ppu_bucket(tiles, n, sr->bank_off, sr->bank_cnt);
+            sr->bucketed = 1;
+         }
+         memcpy(boff, sr->bank_off, sizeof(boff));
+         memcpy(bcnt, sr->bank_cnt, sizeof(bcnt));
+      }
+      else
+         ge_ppu_bucket(tiles, n, boff, bcnt);
       for (bank = 0; bank < 16; bank++)
-         if (bank_mask & (1u << bank))
-            ge_ppu_tile_batch(g_ge_tiles, n, bank, c);
+         if (bcnt[bank])
+            ge_ppu_tile_batch(tiles + boff[bank], bcnt[bank], bank, c);
    }
    if (blend)
       sceGuDisable(GU_BLEND);
@@ -3872,6 +3931,8 @@ static GE_PPU_HOT int ge_ppu_atlas_build(const ge_ppu_plan *plan,
    int b, bg;
 
    g_ge_n4 = g_ge_n8 = 0;
+   g_ge_stage_n = 0;
+   memset(g_ge_stage_rec, 0, sizeof(g_ge_stage_rec));
    for (bg = 0; bg < 4; bg++)
    {
       if (!(plan->bg_mask & (1u << bg)) || (plan->aff_mask & (1u << bg)))
@@ -3890,6 +3951,7 @@ static GE_PPU_HOT int ge_ppu_atlas_build(const ge_ppu_plan *plan,
          int is8, n, t;
          uint16_t *slot;
          uint8_t *atlas;
+         ge_stage_rec *sr;
          if (!(plan->bg_mask & (1u << bg)))
             continue;
          if (plan->aff_mask & (1u << bg))
@@ -3899,21 +3961,39 @@ static GE_PPU_HOT int ge_ppu_atlas_build(const ge_ppu_plan *plan,
                             GE_PPU_TILE_MAX);
          if (n < 0)
             return -1;
+         sr = &g_ge_stage_rec[b][bg];
+         if (n > 0 && g_ge_stage_n + (unsigned)n <= GE_STAGE_MAX)
+         {
+            sr->staged = 1;
+            sr->start  = (uint16_t)g_ge_stage_n;
+            sr->count  = 0;
+         }
          slot = is8 ? g_ge_slot8[bg] : g_ge_slot4[bg];
          atlas = is8 ? g_ge_t8 : g_ge_t4;
          for (t = 0; t < n; t++)
          {
             unsigned tile = g_ge_tiles[t].tile;
-            int s;
-            if (slot[tile] != 0xFFFF)
-               continue;
-            if ((is8 ? g_ge_n8 : g_ge_n4) >= (is8 ? g_ge_t8_slots : g_ge_t4_slots))
-               return -1;
-            s = is8 ? g_ge_n8++ : g_ge_n4++;
-            slot[tile] = (uint16_t)s;
-            ge_ppu_tile_copy(vram, (uint32_t)plan->bg_char_base[bg] * 0x4000u,
-                             tile, is8, (unsigned)s, atlas);
+            int s = slot[tile];
+            if (s == 0xFFFF)
+            {
+               if ((is8 ? g_ge_n8 : g_ge_n4) >=
+                   (is8 ? g_ge_t8_slots : g_ge_t4_slots))
+                  return -1;
+               s = is8 ? g_ge_n8++ : g_ge_n4++;
+               slot[tile] = (uint16_t)s;
+               ge_ppu_tile_copy(vram, (uint32_t)plan->bg_char_base[bg] * 0x4000u,
+                                tile, is8, (unsigned)s, atlas);
+            }
+            if (sr->staged)
+            {
+               ge_ppu_tile *d = &g_ge_stage[g_ge_stage_n + sr->count];
+               *d = g_ge_tiles[t];
+               d->tile = (uint16_t)s;
+               sr->count++;
+            }
          }
+         if (sr->staged)
+            g_ge_stage_n += sr->count;
       }
    }
    return 0;
@@ -4048,6 +4128,7 @@ GE_PPU_COMPACT void ge_ppu_mode0_frame(const ge_ppu_plan *plan,
       ge_ppu_win_rect wr[GE_PPU_WIN_RECTS];
       uint8_t order[8];
       int nw, n, i, w;
+      g_ge_band = b;   /* the atlas staging record for this band */
 
       if (b)
       {
