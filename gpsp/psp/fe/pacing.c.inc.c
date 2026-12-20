@@ -37,7 +37,6 @@ static int lat_swap(int early)
    }
    {
       unsigned gu_t0 = perf_gu_begin();
-      pres_submit(vc, g_bb_new != 0);
       r   = vid_swap();
       perf_gu_end(gu_t0);
    }
@@ -66,6 +65,9 @@ static int lat_swap(int early)
    }
    else
       TEL(pacing_tel.lat_post++);
+   /* Only a real submit is a cadence image: a held frame (r == 0, above)
+    * has no latch to confirm and must not count as unknown. */
+   pres_submit(vc, g_bb_new != 0);
    if (g_bb_new)
    {
       TEL(unsigned d = vc + 1u - g_bb_pvc;   /* latch vblank - poll vblank */
