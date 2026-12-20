@@ -126,6 +126,21 @@ static void gov_after_switch(int normal_play)
       g_vc_target = sceDisplayGetVcount();
 }
 
+/* CSV-window baselines for the monotonic GE / ME-0x81 sums, and the present
+ * cadence histograms of the window being filled. */
+static vid_ge_ppu_prof g_csv_ge_prev;
+static unsigned g_csv_me81_lo, g_csv_me81_hi, g_csv_me81_n;
+
+static __attribute__((section(".text.unlikely"))) void perf_csv_reanchor(void)
+{
+   vid_ge_ppu_get_prof(&g_csv_ge_prev);
+   g_csv_me81_lo = g_me81_lo_sum;
+   g_csv_me81_hi = g_me81_hi_sum;
+   g_csv_me81_n  = g_me81_n;
+   g_pres_vb1 = g_pres_vb2 = g_pres_vb3 = g_pres_vb4plus = 0;
+   g_pres_latch_unknown = 0;
+}
+
 __attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
 static int clock_gov_step_cold(const clock_gov_input_t *in)
 {
@@ -245,6 +260,7 @@ void perf_window_tick(void)
       g_perf_csv_snap = snap;
       g_perf_max_frame_us = 0;
       g_stut_20 = g_stut_34 = 0;
+      perf_csv_reanchor();
       return;
    }
    el = now - g_perf_csv_snap.now_us;
@@ -256,6 +272,7 @@ void perf_window_tick(void)
       g_perf_csv_snap = snap;
       g_perf_max_frame_us = 0;
       g_stut_20 = g_stut_34 = 0;
+      perf_csv_reanchor();
       return;
    }
    frames = snap.totals.emu_done  - g_perf_csv_snap.totals.emu_done;
@@ -264,10 +281,6 @@ void perf_window_tick(void)
    mhz    = (unsigned)scePowerGetCpuClockFrequency();
 
    vid_ge_ppu_get_prof(&gp);
-   if (g_mer_ge_why != 0)
-      memset(&gp, 0, offsetof(vid_ge_ppu_prof, bldc));
-   if (g_mer_ge_why == ~0u)
-      gp.bldc = 0;
 
    row.t_s          = ++g_perf_sec;
    row.emu_fps      = perf_rate_scale(frames, el, 1000u);
@@ -278,19 +291,33 @@ void perf_window_tick(void)
    row.me_upper_us  = (unsigned)(snap.totals.me_upper_us - g_perf_csv_snap.totals.me_upper_us) / frames;
    row.gu_us        = (unsigned)(snap.totals.gu_host_us - g_perf_csv_snap.totals.gu_host_us) / frames;
    row.max_frame_us = g_perf_max_frame_us;
-   row.smc          = snap.smc - g_perf_csv_snap.smc;
-   row.dma          = snap.dma - g_perf_csv_snap.dma;
    row.ge_why       = g_mer_ge_why;
-   row.ge_chk       = gp.chk_us;
-   row.ge_dec       = gp.dec_us;
-   row.ge_bld       = gp.bld_us;
-   row.ge_end       = gp.end_us;
-   row.ge_bands     = gp.bands;
-   row.ge_nobj      = gp.nobj;
-   row.ge_aff       = gp.aff_n;
-   row.ge_syncs     = gp.syncs;
-   row.ge_opv       = gp.obj_pv;
-   row.ge_bldc      = gp.bldc;
+   {
+      /* True averages over the frames the GE accepted in this window. */
+      unsigned acc  = gp.accepted - g_csv_ge_prev.accepted;
+      unsigned tacc = gp.tile_accepted - g_csv_ge_prev.tile_accepted;
+      row.ge_chk = acc ? (gp.chk_sum - g_csv_ge_prev.chk_sum) / acc : 0u;
+      row.ge_dec = acc ? (gp.dec_sum - g_csv_ge_prev.dec_sum) / acc : 0u;
+      row.ge_bld = acc ? (gp.bld_sum - g_csv_ge_prev.bld_sum) / acc : 0u;
+      row.ge_end = acc ? (gp.end_sum - g_csv_ge_prev.end_sum) / acc : 0u;
+      row.ge_emit_us = acc
+         ? (gp.emit_sum - g_csv_ge_prev.emit_sum) / acc : 0u;
+      row.ge_room_sync_us = acc
+         ? (gp.room_sync_sum - g_csv_ge_prev.room_sync_sum) / acc : 0u;
+      row.ge_atlas_us = tacc
+         ? (gp.atlas_sum - g_csv_ge_prev.atlas_sum) / tacc : 0u;
+      row.ge_syncs = gp.sync_sum - g_csv_ge_prev.sync_sum;
+      g_csv_ge_prev = gp;
+   }
+   {
+      unsigned n = g_me81_n - g_csv_me81_n;
+      row.me81_n = (uint16_t)(n > 0xFFFFu ? 0xFFFFu : n);
+      row.me81_lower_us = n ? (g_me81_lo_sum - g_csv_me81_lo) / n : 0u;
+      row.me81_upper_us = n ? (g_me81_hi_sum - g_csv_me81_hi) / n : 0u;
+      g_csv_me81_lo = g_me81_lo_sum;
+      g_csv_me81_hi = g_me81_hi_sum;
+      g_csv_me81_n  = g_me81_n;
+   }
    row.ge_attempt   = snap.totals.ge_attempt - g_perf_csv_snap.totals.ge_attempt;
    row.ge_accept    = snap.totals.ge_accept  - g_perf_csv_snap.totals.ge_accept;
    row.mhz          = (uint16_t)mhz;
@@ -300,13 +327,18 @@ void perf_window_tick(void)
    row.bld_mode     = (int8_t)(g_pcfg.console == FE_CONSOLE_GBA ? (int)((io_registers[0x28] >> 6) & 3) : -1);
    row.clock_mode   = (uint8_t)cmode;
    row.smooth       = (uint8_t)g_pcfg.smooth;
-   row.stut_20      = g_stut_20;
-   row.stut_34      = g_stut_34;
+   row.present_vb1  = g_pres_vb1;
+   row.present_vb2  = g_pres_vb2;
+   row.present_vb3  = g_pres_vb3;
+   row.present_vb4plus = g_pres_vb4plus;
+   row.latch_unknown   = g_pres_latch_unknown;
    row.gov_reason   = (uint8_t)g_gov.last_reason;
    row.pad[0]       = 0;
    perf_ring_push(&row);
    g_perf_max_frame_us = 0;
    g_stut_20 = g_stut_34 = 0;
+   g_pres_vb1 = g_pres_vb2 = g_pres_vb3 = g_pres_vb4plus = 0;
+   g_pres_latch_unknown = 0;
    g_perf_csv_snap = snap;
 }
 
@@ -521,7 +553,9 @@ void frame_loop(loop_t *L, const session_ctx *S)
       if (pacing_tel.lat_check &&
           (int)(sceDisplayGetVcount() - g_lat_sub_vc) >= 1)
       {
-         if (vid_flip_latched())
+         int latched = vid_flip_latched();
+         pres_latch_note(sceDisplayGetVcount(), latched);
+         if (latched)
             pacing_tel.lat_l1++;
          else
             pacing_tel.lat_l0++;

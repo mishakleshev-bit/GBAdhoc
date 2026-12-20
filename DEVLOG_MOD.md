@@ -2898,6 +2898,31 @@ Release-сборка (pinned `pspdev/pspdev@sha256:b228…52c0`):
 - PSP-1000 heap 10 704 284 B; `gbadhoc_me.prx` побайтно идентичен (`26433c36…b0f946`).
 - `EBOOT.PBP` SHA256 `ea9c2d229aadbda3bb9f90c7cabf5f50945295e9b354f53b4c0f95ba821c7b7f`; ELF md5 `888d90f1129938753e590852e48acd66`.
 
+### Шаг 6.4b — Lite-профилирование (`schema=4`, `perf_row_t` 112 B)
+
+Пять диагностических метрик Stage 6.4 Lite без новых файлов, без роста `perf_row_t` и без изменений ME PRX.
+
+- **`perf_row_t` (`perf_store.h`, `perf_store.c`)**: остаётся **112 B** (`_Static_assert(sizeof == 112)`); перепрофилированы поля без читателей: `smc -> ge_atlas_us`, `dma -> ge_emit_us`, `ge_bands -> ge_room_sync_us`, `ge_aff -> me81_lower_us`, `ge_opv -> me81_upper_us`, `ge_bldc -> me81_n + latch_unknown`, `stut_20/34 -> present_vb1/2`, `ge_nobj -> present_vb3 + present_vb4plus`. Заголовок CSV обновлён, `# session schema=4`.
+- **GE sub-таймеры (`video_psp.c`, `video_psp.h`)**:
+  - `ge_atlas_us`: время `ge_ppu_atlas_build()` только для tile modes, с прежней обработкой `atlas_rc`.
+  - `ge_room_sync_us`: длительность `sceGuSync(0,0)` в `ge_ppu_room()`, накопитель сбрасывается вместе с `g_ge_ppu_syncs` в начале списка.
+  - `ge_emit_us`: от `te` перед `sceGuStart()` до существующего `t3`, минус время room-sync (с клампом).
+  - `vid_ge_ppu_prof` теперь хранит монотонные суммы (`chk/dec/bld/end/atlas/emit/room_sync/sync`, `accepted`, `tile_accepted`); `perf_window_tick()` берёт unsigned-дельты и делит на дельту принятых кадров (для атласа — на tile-кадры). `ge_bld`, `ge_chk`, `ge_dec`, `ge_end` стали настоящими средними, `ge_syncs` — суммой за окно.
+- **ME Sharp `0x81` (`merend.d.inc.c`, `pacing.a.inc.c`)**: после успешного `me_host_post_render()` в `g_perf_inflight` записываются `command_seq` и `sharp_only = ge_from_out`; `perf_me_idle()` учитывает `lo/hi/n` только при подтверждённых `me_host_render_ok()` и отсутствии отказа, затем очищает состояние. В CSV `me81_lower_us`, `me81_upper_us`, `me81_n` — средние и число за окно.
+- **Физический Eco cadence (`pacing.c.inc.c`, `loop.inc.c`, `pacing.a.inc.c`)**:
+  - Перед `vid_swap()` сохраняются `pending_new = (g_bb_new != 0)` и `pending_sub_vc = vc`.
+  - В обоих местах проверки latch при подтверждённом `vid_flip_latched()` и однозначном `vc - pending_sub_vc == 1` считается `dv` между новыми изображениями: `present_vb1/2/3/4plus`; `dv == 0`, поздний latch, отсутствие latch или перезапись неподтверждённого submit дают `latch_unknown` и сбрасывают последовательность.
+  - `pres_reset()` вызывается из `perf_mark_discont()` и `perf_session_reset()`; гистограммы сбрасываются после каждой CSV-строки и при переякоривании окна.
+- **Размещение**: `pres_*`, `perf_csv_reanchor()` и прежние холодные помощники лежат в `.text.unlikely`, заполняя разрыв перед `frame_loop`; новых файлов и изменений `gpsp/psp/me/` нет.
+
+Тесты (Docker `gcc:13`): `test_clock_gov` PASS (включая `sizeof(perf_row_t) <= 128`), `test_batt_osd` ok, `test_me_alpha_noop` ok, `test_ge_ppu` ok, `test_scale2x` PASS, FF 12/12, lowlat 11 сценариев + 8/8 мутантов, `test_session_reset` PASS, `ci_greps R6` green.
+
+Release-сборка (pinned `pspdev/pspdev@sha256:b228…52c0`):
+- `layout.lock [release] OK` (77 записей, 0 отличий; пины не сдвинуты; slack: `frame_loop=740`, `fe_head=208`, `fe_common=164`, `fe_tail=0`, `core=0`, `ro=46`; перезаписаны только не-пиновые `size frame_loop` `23192 -> 23212` и `at pace_frame` `0x0840 -> 0x0850`).
+- `abi_asserts weaknm [release]: ok`; 0 предупреждений C/C++.
+- PSP-1000 heap 10 704 284 B; `gbadhoc_me.prx` побайтно идентичен (`26433c36…b0f946`).
+- `EBOOT.PBP` SHA256 `d035955c86b80a11fcda5c4884c8d8a1655c523cd247b4ebab4d78629e9880e9`; ELF md5 `ea4ff8cb37225b4c655095fbe022918d`.
+
 
 
 

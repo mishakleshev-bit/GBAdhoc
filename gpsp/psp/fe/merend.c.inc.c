@@ -60,6 +60,8 @@ static void me_rend_teardown(const char *why)
    if (!g_me_rend)
       return;
    g_me_rend = 0;
+   g_perf_inflight.active = 0; /* no half-measured ME span survives */
+   g_perf_inflight.sharp_only = 0;
 #ifdef REWIND
    /* The stages are the engine's own again: whoever frees or re-uses them
     * next must not find a rewind slot there. */

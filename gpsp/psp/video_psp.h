@@ -249,16 +249,18 @@ int vid_ge_ppu_render_mode4(const void *ioregs, const void *affine_seed,
  *         or 0 if none. Unlike the phase split it is recorded on fallback. */
 typedef struct vid_ge_ppu_prof
 {
-   unsigned chk_us;
-   unsigned dec_us;
-   unsigned bld_us;
-   unsigned end_us;
-   unsigned bands;
-   unsigned nobj;
-   unsigned aff_n;
-   unsigned syncs;
-   unsigned obj_pv;
-   unsigned bldc;
+   /* Monotonic sums since boot; delta them per CSV window. */
+   unsigned chk_sum;
+   unsigned dec_sum;
+   unsigned bld_sum;
+   unsigned end_sum;
+   unsigned atlas_sum;
+   unsigned emit_sum;
+   unsigned room_sync_sum;
+   unsigned sync_sum;
+   unsigned accepted;
+   unsigned tile_accepted;
+   unsigned bldc;       /* latest attempt's blend refusal, not a sum */
 } vid_ge_ppu_prof;
 void vid_ge_ppu_get_prof(vid_ge_ppu_prof *out);
 

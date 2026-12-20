@@ -27,7 +27,9 @@ static int lat_swap(int early)
    if (pacing_tel.lat_check && (int)(vc - g_lat_sub_vc) >= 1)
    {
       /* (the loop-top check never sees a post-vblank swap's latch) */
-      if (vid_flip_latched())
+      int latched = vid_flip_latched();
+      pres_latch_note(vc, latched);
+      if (latched)
          pacing_tel.lat_l1++;
       else
          pacing_tel.lat_l0++;
@@ -35,6 +37,7 @@ static int lat_swap(int early)
    }
    {
       unsigned gu_t0 = perf_gu_begin();
+      pres_submit(vc, g_bb_new != 0);
       r   = vid_swap();
       perf_gu_end(gu_t0);
    }

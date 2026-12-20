@@ -91,7 +91,7 @@ void perf_store_flush(const char *base_dir)
       fputs(PERF_CSV_V2_HEADER, f);
    if (g_sess_pending)
    {
-      fprintf(f, "# session schema=3 build=%s time=%s clock_mode=%d "
+      fprintf(f, "# session schema=4 build=%s time=%s clock_mode=%d "
               "smooth=%d game=%s\n",
               g_sess_build, g_sess_time, g_sess_clock_mode,
               g_sess_smooth, g_sess_game);
@@ -108,24 +108,25 @@ void perf_store_flush(const char *base_dir)
       const perf_row_t *r = &g_perf_ring[(start + i) % PERF_RING_ROWS];
       unsigned me_busy = (unsigned)((r->me_lower_us + r->me_upper_us) / 2u);
       fprintf(f, "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,0x%x,"
-              "%u,%u,%u,%u,%u,%u,%u,%u,%u,0x%x,"
+              "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
               "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
               (unsigned)r->t_s, (unsigned)r->mhz, (unsigned)r->smooth,
               (unsigned)r->emu_fps, (unsigned)r->drw_fps,
               (unsigned)r->core_us, (unsigned)r->me_wait_us,
               me_busy, (unsigned)r->gu_us,
-              (unsigned)r->smc, (unsigned)r->dma,
+              (unsigned)r->ge_atlas_us, (unsigned)r->ge_emit_us,
               (int)r->gba_mode, (int)r->bld_mode, (unsigned)r->ge_why,
               (unsigned)r->ge_chk, (unsigned)r->ge_dec,
               (unsigned)r->ge_bld, (unsigned)r->ge_end,
-              (unsigned)r->ge_bands, (unsigned)r->ge_nobj,
-              (unsigned)r->ge_aff, (unsigned)r->ge_syncs,
-              (unsigned)r->ge_opv, (unsigned)r->ge_bldc,
+              (unsigned)r->ge_room_sync_us, (unsigned)r->present_vb3,
+              (unsigned)r->present_vb4plus, (unsigned)r->me81_lower_us,
+              (unsigned)r->ge_syncs, (unsigned)r->me81_upper_us,
+              (unsigned)r->me81_n, (unsigned)r->latch_unknown,
               (unsigned)r->clock_mode, (unsigned)r->bus_mhz,
               (unsigned)r->target_mhz, (unsigned)r->me_lower_us,
               (unsigned)r->me_upper_us, (unsigned)r->max_frame_us,
               (unsigned)r->ge_attempt, (unsigned)r->ge_accept,
-              (unsigned)r->stut_20, (unsigned)r->stut_34,
+              (unsigned)r->present_vb1, (unsigned)r->present_vb2,
               (unsigned)r->gov_reason);
    }
    g_perf_count = 0;

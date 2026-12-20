@@ -251,7 +251,9 @@ typedef struct perf_inflight_t
 {
    uint32_t post_us;
    uint32_t last_busy_us;
+   uint32_t command_seq;   /* the posted render command */
    uint8_t  active;
+   uint8_t  sharp_only;    /* the 0x81 ME-2x-only route */
 } perf_inflight_t;
 
 typedef struct perf_snapshot_t
@@ -289,6 +291,76 @@ static uint32_t g_perf_max_frame_us;
 static unsigned g_gov_max_frame_us;
 static uint16_t g_stut_20;
 static uint16_t g_stut_34;
+
+/* ME Sharp (0x81) confirmed-render bounds, monotonic. */
+static unsigned g_me81_lo_sum, g_me81_hi_sum, g_me81_n;
+
+/* PHYSICAL Eco CADENCE: vblank distance between confirmed new images.
+ * pending_new/pending_sub_vc describe the submit whose latch is awaited. */
+static unsigned g_pres_last_image_vc;
+static unsigned g_pres_pending_sub_vc;
+static unsigned g_pres_pending_new;
+static unsigned g_pres_have_last;
+static uint16_t g_pres_vb1, g_pres_vb2, g_pres_vb3, g_pres_vb4plus;
+static uint16_t g_pres_latch_unknown;
+
+static __attribute__((section(".text.unlikely"))) void pres_reset(void)
+{
+   g_pres_pending_new = 0;
+   g_pres_have_last = 0;
+}
+
+/* A latch check: `latched` is vid_flip_latched() at vc. */
+static __attribute__((section(".text.unlikely")))
+void pres_latch_note(unsigned vc, int latched)
+{
+   unsigned image_vc, dv;
+   if (!g_pres_pending_new)
+      return;
+   g_pres_pending_new = 0;
+   if (!latched || (int)(vc - g_pres_pending_sub_vc) != 1)
+   {
+      g_pres_latch_unknown++;
+      g_pres_have_last = 0;
+      return;
+   }
+   image_vc = g_pres_pending_sub_vc + 1u;
+   if (!g_pres_have_last)
+   {
+      g_pres_last_image_vc = image_vc;
+      g_pres_have_last = 1;
+      return;
+   }
+   dv = image_vc - g_pres_last_image_vc;
+   if (dv == 1u)
+      g_pres_vb1++;
+   else if (dv == 2u)
+      g_pres_vb2++;
+   else if (dv == 3u)
+      g_pres_vb3++;
+   else if (dv >= 4u)
+      g_pres_vb4plus++;
+   else
+   {
+      g_pres_latch_unknown++;
+      g_pres_have_last = 0;
+      return;
+   }
+   g_pres_last_image_vc = image_vc;
+}
+
+/* A new submit: if the last one was never confirmed, it is unknown. */
+static __attribute__((section(".text.unlikely")))
+void pres_submit(unsigned vc, int new_image)
+{
+   if (g_pres_pending_new)
+   {
+      g_pres_latch_unknown++;
+      g_pres_have_last = 0;
+   }
+   g_pres_pending_new = new_image ? 1u : 0u;
+   g_pres_pending_sub_vc = vc;
+}
 static uint32_t g_perf_sec;
 static unsigned g_perf_gu_depth;
 static unsigned g_perf_gu_t0;
@@ -328,6 +400,7 @@ static void perf_mark_discont(void)
    g_perf_max_frame_us = 0;
    g_gov_max_frame_us = 0;
    g_stut_20 = g_stut_34 = 0;
+   pres_reset();
    gov_reanchor();
 }
 
@@ -346,6 +419,7 @@ static void perf_session_reset(void)
    g_perf_max_frame_us = 0;
    g_gov_max_frame_us = 0;
    g_stut_20 = g_stut_34 = 0;
+   pres_reset();
    g_perf_sec = 0;
    g_perf_gu_depth = 0;
    g_perf_gu_t0 = 0;
@@ -401,6 +475,8 @@ static void perf_me_posted(unsigned t0)
    g_perf_totals.me_post++;
    g_perf_inflight.post_us = t0;
    g_perf_inflight.last_busy_us = t0;
+   g_perf_inflight.command_seq = 0;
+   g_perf_inflight.sharp_only = 0;
    g_perf_inflight.active = 1;
 }
 
@@ -424,11 +500,25 @@ static void perf_me_idle(void)
       g_perf_inflight.last_busy_us = now;
       return;
    }
+   {
+      unsigned lo = g_perf_inflight.last_busy_us - g_perf_inflight.post_us;
+      unsigned hi = now - g_perf_inflight.post_us;
+      /* Only a confirmed successful 0x81 render: the Sharp-only route. */
+      if (g_perf_inflight.sharp_only &&
+          me_host_render_ok(g_perf_inflight.command_seq) &&
+          !me_host_render_refused())
+      {
+         g_me81_lo_sum += lo;
+         g_me81_hi_sum += hi;
+         g_me81_n++;
+      }
+   }
    g_perf_totals.me_lower_us +=
       (uint32_t)(g_perf_inflight.last_busy_us - g_perf_inflight.post_us);
    g_perf_totals.me_upper_us +=
       (uint32_t)(now - g_perf_inflight.post_us);
    g_perf_inflight.active = 0;
+   g_perf_inflight.sharp_only = 0;
 }
 
 /* Cold: store session metadata in RAM for perf_log_v2.csv (zero file I/O). */
