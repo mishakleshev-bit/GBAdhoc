@@ -2923,6 +2923,18 @@ Release-сборка (pinned `pspdev/pspdev@sha256:b228…52c0`):
 - PSP-1000 heap 10 704 284 B; `gbadhoc_me.prx` побайтно идентичен (`26433c36…b0f946`).
 - `EBOOT.PBP` SHA256 `d035955c86b80a11fcda5c4884c8d8a1655c523cd247b4ebab4d78629e9880e9`; ELF md5 `ea4ff8cb37225b4c655095fbe022918d`.
 
+### Шаг 6.6a/6.6b — Откат экспериментов 6.5, удаление CSV-телеметрии и чистый FPS
+
+- **6.6a**: Stage 6.5a/6.5b откачены. На PSP Street 6.5b дал Metroid +0.40 ms (`ge_bld` 4.49 -> 4.89) и 0 в Emerald; 6.5a дал 67 ms (`vb4+`) стуттеры в Eco. Код Stage 6.4a (корректность) сохранён.
+- **6.6b**:
+  - Удалены `perf_store.c/.h`, `perf_log_v2.csv` RAM ring, `perf_window_tick()`, `perf_log_session()`, выгрузка CSV из power/teardown, `PERF_TAG`/`PERF_BUILD_TAG` и все CSV-only переменные (`g_perf_csv_snap`, `g_perf_max_frame_us`, `g_stut_*`, `g_me81_*`, `g_pres_*`, `g_ge_ppu_prof`, `g_ge_room_sync_us`, `vid_ge_ppu_get_prof()`).
+  - Governor-зависимости сохранены: `g_perf_totals`, `g_perf_drawn`, `g_perf_inflight`, `g_gov_snap`, `g_gov_aux`, `g_gov_miss`, `g_gov_max_frame_us`, `perf_take_snapshot()`, `perf_core_finish()`, `perf_frame_note()`, `perf_mark_discont()`, `perf_session_reset()`, `gov_reanchor()`, `clock_gov_window_tick()`; `perf_mark_discont()` остался в `menu_open()`.
+  - FPS overlay: 2 Hz-сглаживание и защита от разрывов сохранены, строка теперь `"59.7"` или в Eco `"59.7 (29.9)"` без MHz и C/M/G. Пятистрочная телеметрия в боковой панели удалена; `batt_fps_compact()` округляет десятые (`"59.7 (29.9)" -> "60/30"`).
+  - `perf_row_t`/schema=4 и его тесты удалены; `test_ff_pipeline.c`/`test_lowlat_policy.c` очищены от CSV-стабов; из cutlist убраны `perf_log_session`/`perf_window_tick`.
+  - Освобождённое место: `.bss` RAM ring 56 KiB -> PSP-1000 heap **10 761 628 B**; `frame_loop` gap 740 -> 1964 B, `ro` gap 42 -> 2286 B.
+- Release-сборка (pinned): `layout.lock [release] OK` (77 записей, 0 отличий; перезаписаны только не-пиновые `size frame_loop` и `at pace_frame`), `abi_asserts weaknm [release]: ok`, 0 предупреждений C/C++, `gbadhoc_me.prx` идентичен (`26433c36…b0f946`).
+  `EBOOT.PBP` SHA256 `924d8926aaa2e6b766a1d1754ef21752413bbbbefbecfa65acfe1603a7ca4ac0`; ELF md5 `ec23cc31d5bcbcf0f2177ae35f6dca6c`.
+
 
 
 

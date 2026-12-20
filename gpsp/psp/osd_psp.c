@@ -190,26 +190,24 @@ static void batt_mini_draw(int x, int y, const char *s, uint16_t col)
    }
 }
 
-static void batt_mini_center(int x, int y, int w, const char *s, uint16_t col)
+static __attribute__((section(".text.fe_cold2"), noinline))
+void batt_mini_center(int x, int y, int w, const char *s, uint16_t col)
 {
    batt_mini_draw(x + (w - batt_mini_w(s)) / 2, y, s, col);
 }
 
-/* The side plate: battery, and the FPS / telemetry chip stacked vertically
- * when it parses.  Returns 1 when the FPS went into the plate (so the big
- * top-left chip must not be drawn over the game), 0 otherwise. */
+/* The side plate: battery, and the FPS chip's compact text when there is
+ * one.  Returns 1 when the FPS went into the plate (so the big top-left chip
+ * must not be drawn), 0 otherwise. */
 /* Cold: drawn only while the OSD is up.  .text.unlikely fills the gap before
  * the frame_loop pin, so growing the side plate moves no pin. */
 __attribute__((section(".text.unlikely.osdbatt"), noinline))
 static int osd_side_batt(void)
 {
    char l1[20], l2[20], fps[12];
-   char perf[BATT_PERF_LINES][BATT_PERF_LEN];
-   const char *ln[8];
-   uint16_t lc[8];
    const char *b = NULL;
-   int pct, mv, plugged, w, h, bar, x, y, col, i, n = 0;
-   int fps_on = 0, perf_n = 0, plate_w, plate_h, yy;
+   int pct, mv, plugged, w, h, bar, bw, bh, x, y, col;
+   int fps_on = 0, fps_w = 0, plate_w, plate_h, yy;
    int corner = g_pcfg.batt_osd;
 
    if (!corner)
@@ -241,66 +239,56 @@ static int osd_side_batt(void)
    }
    else
       snprintf(l1, sizeof(l1), "%d%%", pct);
-   col = !plugged && pct <= BATT_OSD_LOW ? BATT_OSD_RED
-       : plugged ? BATT_OSD_GREEN : BATT_OSD_GRAY;
-
-   /* The full telemetry (FPS, MHz, C/M/G) takes the plate when it parses;
-    * the bench suffixes are not this format.  Otherwise the plain FPS chip
-    * keeps its old compact line, and never swallows a diagnostic overlay
-    * that includes MHz. */
-   if (chip_fps_txt[0] && !g_pcfg.bench_mode)
-      perf_n = batt_perf_lines(chip_fps_txt, perf);
-   if (!perf_n && chip_fps_txt[0] &&
-       !strstr(chip_fps_txt, "MHz") &&
+   bw = batt_mini_w(l1);
+   if (b && batt_mini_w(b) > bw)
+      bw = batt_mini_w(b);
+   bh = b ? BATT_MINI_H * 2 + 2 : BATT_MINI_H;
+   /* The FPS joins the plate only when its own line fits the bar. */
+   if (chip_fps_txt[0] && !g_pcfg.bench_mode &&
        batt_fps_compact(chip_fps_txt, fps, sizeof(fps)) > 0)
    {
-      if (batt_osd_x(bar, batt_mini_w(fps)))
+      int fw = batt_mini_w(fps);
+      if (batt_osd_x(bar, fw))
+      {
+         fps_w = fw;
          fps_on = 1;
+      }
    }
-
-   if (corner <= 2)
-   {
-      /* Top corners: battery on top, then FPS, MHz, C, M, G underneath. */
-      ln[n] = l1; lc[n++] = (uint16_t)col;
-      if (b) { ln[n] = b; lc[n++] = (uint16_t)col; }
-      if (perf_n)
-         for (i = 0; i < perf_n; i++) { ln[n] = perf[i]; lc[n++] = BATT_OSD_GRAY; }
-      else if (fps_on)
-      { ln[n] = fps; lc[n++] = BATT_OSD_GRAY; }
-   }
-   else
-   {
-      /* Bottom corners: telemetry on top, battery hugging the bottom edge. */
-      if (perf_n)
-         for (i = 0; i < perf_n; i++) { ln[n] = perf[i]; lc[n++] = BATT_OSD_GRAY; }
-      else if (fps_on)
-      { ln[n] = fps; lc[n++] = BATT_OSD_GRAY; }
-      ln[n] = l1; lc[n++] = (uint16_t)col;
-      if (b) { ln[n] = b; lc[n++] = (uint16_t)col; }
-   }
-
-   plate_w = 0;
-   for (i = 0; i < n; i++)
-   {
-      int tw = batt_mini_w(ln[i]);
-      if (tw > plate_w)
-         plate_w = tw;
-   }
+   plate_w = bw > fps_w ? bw : fps_w;
    x = batt_osd_x(bar, plate_w);
    if (!x)                                  /* cannot fit with its margins */
       return 0;
-   plate_h = n * BATT_MINI_H + (n - 1) * 3;
+   plate_h = bh + (fps_on ? BATT_MINI_H + 3 : 0);
    y = batt_osd_y(VID_SCR_H, plate_h, corner);
    if (corner == 2 || corner == 4)           /* right-hand bar */
       x += VID_SCR_W - bar;
    vid_rect(x - 2, y - 2, plate_w + 4, plate_h + 4, 0x0000, 130);
-   yy = y;
-   for (i = 0; i < n; i++)
+   col = !plugged && pct <= BATT_OSD_LOW ? BATT_OSD_RED
+       : plugged ? BATT_OSD_GREEN : BATT_OSD_GRAY;
+   if (corner <= 2)
    {
-      batt_mini_center(x, yy, plate_w, ln[i], lc[i]);
-      yy += BATT_MINI_H + 3;
+      /* Top corners: battery at the very top, FPS under it. */
+      yy = y;
+      batt_mini_center(x, yy, plate_w, l1, (uint16_t)col);
+      if (b)
+         batt_mini_center(x, yy + BATT_MINI_H + 2, plate_w, b, (uint16_t)col);
+      if (fps_on)
+         batt_mini_center(x, yy + bh + 3, plate_w, fps, BATT_OSD_GRAY);
    }
-   return perf_n ? 1 : fps_on;
+   else
+   {
+      /* Bottom corners: FPS on top, battery hugging the bottom edge. */
+      yy = y;
+      if (fps_on)
+      {
+         batt_mini_center(x, yy, plate_w, fps, BATT_OSD_GRAY);
+         yy += BATT_MINI_H + 3;
+      }
+      batt_mini_center(x, yy, plate_w, l1, (uint16_t)col);
+      if (b)
+         batt_mini_center(x, yy + BATT_MINI_H + 2, plate_w, b, (uint16_t)col);
+   }
+   return fps_on;
 }
 
 __attribute__((section(".text.fe_cold"), noinline))

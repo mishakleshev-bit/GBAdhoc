@@ -32,7 +32,7 @@ extern "C" {
 #define GOV_STEADY_US        17500u    /* ~57.1 FPS: blocks scale-down */
 #define GOV_UP_HOLD_US       10000000u /* 10 s before calm counting resumes */
 
-/* Why the governor last moved (logged in perf_log_v2.csv). */
+/* Why the governor last moved. */
 enum
 {
    GOV_RSN_HOLD = 0,

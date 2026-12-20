@@ -7,7 +7,6 @@
 static void menu_open(void)
 {
    perf_mark_discont();
-   perf_store_flush(g_dir_base);
    wake_snapshot();
    ui_set_backdrop(g_wake_have ? g_wake_frame : NULL,
                    (int)g_wake_w, (int)g_wake_h);

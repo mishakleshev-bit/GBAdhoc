@@ -177,10 +177,6 @@ static int vid_swap(void)
    bb_filled = 0;
    return 1;
 }
-static void pres_latch_note(unsigned vc, int latched)
-{ (void)vc; (void)latched; }
-static void pres_submit(unsigned vc, int new_image)
-{ (void)vc; (void)new_image; }
 static int vid_flip_latched(void)
 {
    return g_flip_addr && disp_buf == g_flip_addr;

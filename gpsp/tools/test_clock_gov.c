@@ -7,7 +7,6 @@
 #include "clock_gov.h"
 #include "config_psp.h"
 #include "eco_policy.h"
-#include "perf_store.h"
 
 static clock_gov_input_t make_in(unsigned now_us, unsigned main_us,
                                  unsigned me_lo, unsigned me_hi)
@@ -368,8 +367,6 @@ static void test_deep_low_entry_and_guard(void)
       assert(g.idx == 2);        /* 133 MHz */
    }
 
-   /* The row budget still holds with the new fields. */
-   assert(sizeof(perf_row_t) <= 128u);
 }
 
 static void run_calm_windows(clock_gov_t *g, clock_gov_input_t *in,

@@ -803,10 +803,6 @@ static void me_rend_frame(int emulated)
             g_mer_pend_info.command_seq = me_host_cmd_seq();
             g_mer_pend_info.active      = 1;
             perf_me_posted(post_t0);
-            /* The 0x81 route: ME runs the 2x kernel only.  Recorded here so
-             * perf_me_idle() can time it once the command is confirmed. */
-            g_perf_inflight.command_seq = g_mer_pend_info.command_seq;
-            g_perf_inflight.sharp_only = (ge_from_out != 0);
             /* 3. Hand the capture buffer over and resume: wait for the ME to
              * finish reading the live arrays before emulation is allowed to
              * write them again.  (The 98 KiB input shadows that skipped this

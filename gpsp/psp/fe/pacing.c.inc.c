@@ -28,7 +28,6 @@ static int lat_swap(int early)
    {
       /* (the loop-top check never sees a post-vblank swap's latch) */
       int latched = vid_flip_latched();
-      pres_latch_note(vc, latched);
       if (latched)
          pacing_tel.lat_l1++;
       else
@@ -65,9 +64,6 @@ static int lat_swap(int early)
    }
    else
       TEL(pacing_tel.lat_post++);
-   /* Only a real submit is a cadence image: a held frame (r == 0, above)
-    * has no latch to confirm and must not count as unknown. */
-   pres_submit(vc, g_bb_new != 0);
    if (g_bb_new)
    {
       TEL(unsigned d = vc + 1u - g_bb_pvc;   /* latch vblank - poll vblank */

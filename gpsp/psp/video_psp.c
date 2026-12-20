@@ -3044,11 +3044,6 @@ static int        g_ge_words;    /* conservative words in the open list    */
 /* The CLUT the GE holds (GE_CLUT_*), -1 = unknown; see ge_ppu_clut_use. */
 enum { GE_CLUT_BG_T8 = 0, GE_CLUT_BG_T4 = 1, GE_CLUT_OBJ = 2 };
 static int        g_ge_clut_cur = -1;
-/* Step 3.4e: the last accepted frame's split, and the list restarts of the
- * frame being drawn (perf_log.csv reads them through vid_ge_ppu_get_prof). */
-static vid_ge_ppu_prof g_ge_ppu_prof;
-static unsigned   g_ge_ppu_syncs;
-static unsigned   g_ge_room_sync_us;   /* this list's sceGuSync total */
 
 static uint16_t g_ge_pal0_cache[512];
 static uint32_t g_ge_bg_abgr_cache[256];
@@ -3201,12 +3196,7 @@ GE_PPU_COMPACT void ge_ppu_room(int words)
       return;
    }
    sceGuFinish();
-   {
-      unsigned ts = (unsigned)sceKernelGetSystemTimeLow();
-      sceGuSync(0, 0);
-      g_ge_room_sync_us += (unsigned)sceKernelGetSystemTimeLow() - ts;
-   }
-   g_ge_ppu_syncs++;
+   sceGuSync(0, 0);
    sceGuStart(GU_DIRECT, gu_next_list());
    ge_ppu_target_begin();
    g_ge_words = 128 + words;
@@ -4124,8 +4114,6 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    uint32_t bg_abgr[256], obj_abgr[256], bg0_abgr;
    uint32_t k;
    unsigned mask, eva, evb, eva_col, evb_col, evy, inv, evy_col, inv_col;
-   unsigned t0, t1, t2, t3, t4;
-   unsigned atlas_us = 0, emit_exclusive = 0, room_sync_us = 0, te;
    int b, used_h = 0;
    int page = (ir[0][GE_REG_DISPCNT] & 0x10u) ? 0xA000 : 0;
 
@@ -4138,10 +4126,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
    in.palette     = palette;
    in.oam         = oam;
 
-   t0 = (unsigned)sceKernelGetSystemTimeLow();
    mask = ge_ppu_check(&in, plan);
-   t1 = (unsigned)sceKernelGetSystemTimeLow();
-   g_ge_ppu_prof.bldc = plan->bldc;
    /* GE texture addresses must be 16-byte aligned. The tile loads also
     * rely on alignment, so check before decoding anything.  Only the
     * Mode 4 bitmap is sampled straight from GBA VRAM; Modes 3/5 sample the
@@ -4156,7 +4141,6 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
        ge_ppu_decode_objs(plan, vram, g_ge_ppu_scratch,
                           GE_PPU_SCR_W, GE_PPU_SCR_H, &used_h) != 0)
       mask |= GE_WHY_OBJ_SCRATCH;
-   t2 = (unsigned)sceKernelGetSystemTimeLow();
    if (mask)
    {
       if (why)
@@ -4239,15 +4223,10 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
             ge_ppu_aff_map_build(plan, b, vram);
             sceKernelDcacheWritebackRange(g_ge_affmap[b - 2], sz * sz);
          }
+      if (ge_ppu_atlas_build(plan, ir, vram) != 0)
       {
-         unsigned ta = (unsigned)sceKernelGetSystemTimeLow();
-         int atlas_rc = ge_ppu_atlas_build(plan, ir, vram);
-         atlas_us = (unsigned)sceKernelGetSystemTimeLow() - ta;
-         if (atlas_rc != 0)
-         {
-            if (why) *why = GE_WHY_ATLAS;
-            return 0;
-         }
+         if (why) *why = GE_WHY_ATLAS;
+         return 0;
       }
       if (g_ge_n4)
          sceKernelDcacheWritebackRange(g_ge_t4,
@@ -4256,10 +4235,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
          sceKernelDcacheWritebackRange(g_ge_t8,
                                        ((unsigned)g_ge_n8 + 31u) / 32u * 2048u);
    }
-   te = (unsigned)sceKernelGetSystemTimeLow();
    sceGuStart(GU_DIRECT, gu_next_list());
-   g_ge_ppu_syncs = 0;
-   g_ge_room_sync_us = 0;
    g_ge_words = 128;
    ge_ppu_target_begin();
 
@@ -4393,13 +4369,6 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
     * the ME's 2x kernel (dst_1x) or present it from this same list. */
    ge_ppu_room(1500);
    ge_ppu_target_end();
-   t3 = (unsigned)sceKernelGetSystemTimeLow();
-   room_sync_us = g_ge_room_sync_us;
-   {
-      unsigned emit_total = t3 - te;
-      emit_exclusive = emit_total >= room_sync_us
-                          ? emit_total - room_sync_us : 0;
-   }
    if (dst_1x)
    {
       /* CPU writers write back the stage and cached readers invalidate it
@@ -4419,29 +4388,7 @@ int vid_ge_ppu_render_mode4(const void *ioregs,
       gu_end_list();
       vid_draw_prestaged(g_ge_ppu_tex, 240, 160);
    }
-   t4 = (unsigned)sceKernelGetSystemTimeLow();
-   /* One accepted frame: the CSV derives true window averages from these
-    * monotonic sums (unsigned deltas between snapshots). */
-   g_ge_ppu_prof.chk_sum      += t1 - t0;
-   g_ge_ppu_prof.dec_sum      += t2 - t1;
-   g_ge_ppu_prof.bld_sum      += t3 - t2;
-   g_ge_ppu_prof.end_sum      += t4 - t3;
-   g_ge_ppu_prof.atlas_sum    += atlas_us;
-   g_ge_ppu_prof.emit_sum     += emit_exclusive;
-   g_ge_ppu_prof.room_sync_sum += room_sync_us;
-   g_ge_ppu_prof.sync_sum     += g_ge_ppu_syncs;
-   g_ge_ppu_prof.accepted++;
-   if (plan->mode <= 2u)
-      g_ge_ppu_prof.tile_accepted++;
    return 1;
-}
-
-/* The latest blend diagnostic and the last accepted frame's phase split. */
-GE_PPU_EXPORT
-void vid_ge_ppu_get_prof(vid_ge_ppu_prof *out)
-{
-   if (out)
-      *out = g_ge_ppu_prof;
 }
 
 

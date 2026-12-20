@@ -148,7 +148,6 @@ static __attribute__((noinline, section(".text.fe_cold.session_end"))) void sess
    mgift_stop(1);      /* drops the AP association and unloads the net modules */
 #endif /* GBADHOC_MGIFT */
    io_thread_stop();   /* ADR-0025: no other thread may touch the .sav */
-   perf_store_flush(g_dir_base);
    ui_return_tick();
    /* A Settings/Controls/Online page still open at a HOME, START+SELECT or
     * wake-quit kept its changes unsaved (F3).  Written here, synchronously,

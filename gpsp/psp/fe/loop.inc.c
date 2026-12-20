@@ -126,21 +126,6 @@ static void gov_after_switch(int normal_play)
       g_vc_target = sceDisplayGetVcount();
 }
 
-/* CSV-window baselines for the monotonic GE / ME-0x81 sums, and the present
- * cadence histograms of the window being filled. */
-static vid_ge_ppu_prof g_csv_ge_prev;
-static unsigned g_csv_me81_lo, g_csv_me81_hi, g_csv_me81_n;
-
-static __attribute__((section(".text.unlikely"))) void perf_csv_reanchor(void)
-{
-   vid_ge_ppu_get_prof(&g_csv_ge_prev);
-   g_csv_me81_lo = g_me81_lo_sum;
-   g_csv_me81_hi = g_me81_hi_sum;
-   g_csv_me81_n  = g_me81_n;
-   g_pres_vb1 = g_pres_vb2 = g_pres_vb3 = g_pres_vb4plus = 0;
-   g_pres_latch_unknown = 0;
-}
-
 __attribute__((section(".text.fe_cold2"), noinline, optimize("Os")))
 static int clock_gov_step_cold(const clock_gov_input_t *in)
 {
@@ -243,114 +228,13 @@ void clock_gov_window_tick(int ff_active, int link_active)
 }
 
 static __attribute__((noinline, section(".text.sorted.fe_perf"), optimize("Os")))
-void perf_window_tick(void)
-{
-   unsigned now = (unsigned)sceKernelGetSystemTimeLow();
-   perf_snapshot_t snap;
-   unsigned el, frames, drw, mhz;
-   vid_ge_ppu_prof gp;
-   perf_row_t row;
-   int cmode;
-
-   if (!now)
-      return;                    /* host stub: no clock to time with */
-   perf_take_snapshot(&snap, now);
-   if (!g_perf_csv_snap.valid)
-   {
-      g_perf_csv_snap = snap;
-      g_perf_max_frame_us = 0;
-      g_stut_20 = g_stut_34 = 0;
-      perf_csv_reanchor();
-      return;
-   }
-   el = now - g_perf_csv_snap.now_us;
-   if (el < 1000000u)
-      return;
-   /* A menu or a stall stretched the window: drop it, re-anchor cleanly. */
-   if (el > 1500000u || snap.totals.emu_done <= g_perf_csv_snap.totals.emu_done)
-   {
-      g_perf_csv_snap = snap;
-      g_perf_max_frame_us = 0;
-      g_stut_20 = g_stut_34 = 0;
-      perf_csv_reanchor();
-      return;
-   }
-   frames = snap.totals.emu_done  - g_perf_csv_snap.totals.emu_done;
-   drw    = snap.totals.draw_done - g_perf_csv_snap.totals.draw_done;
-   cmode  = psp_clock_mode();
-   mhz    = (unsigned)scePowerGetCpuClockFrequency();
-
-   vid_ge_ppu_get_prof(&gp);
-
-   row.t_s          = ++g_perf_sec;
-   row.emu_fps      = perf_rate_scale(frames, el, 1000u);
-   row.drw_fps      = perf_rate_scale(drw, el, 1000u);
-   row.core_us      = (unsigned)(snap.totals.core_exclusive_us - g_perf_csv_snap.totals.core_exclusive_us) / frames;
-   row.me_wait_us   = (unsigned)(snap.totals.me_wait_us - g_perf_csv_snap.totals.me_wait_us) / frames;
-   row.me_lower_us  = (unsigned)(snap.totals.me_lower_us - g_perf_csv_snap.totals.me_lower_us) / frames;
-   row.me_upper_us  = (unsigned)(snap.totals.me_upper_us - g_perf_csv_snap.totals.me_upper_us) / frames;
-   row.gu_us        = (unsigned)(snap.totals.gu_host_us - g_perf_csv_snap.totals.gu_host_us) / frames;
-   row.max_frame_us = g_perf_max_frame_us;
-   row.ge_why       = g_mer_ge_why;
-   {
-      /* True averages over the frames the GE accepted in this window. */
-      unsigned acc  = gp.accepted - g_csv_ge_prev.accepted;
-      unsigned tacc = gp.tile_accepted - g_csv_ge_prev.tile_accepted;
-      row.ge_chk = acc ? (gp.chk_sum - g_csv_ge_prev.chk_sum) / acc : 0u;
-      row.ge_dec = acc ? (gp.dec_sum - g_csv_ge_prev.dec_sum) / acc : 0u;
-      row.ge_bld = acc ? (gp.bld_sum - g_csv_ge_prev.bld_sum) / acc : 0u;
-      row.ge_end = acc ? (gp.end_sum - g_csv_ge_prev.end_sum) / acc : 0u;
-      row.ge_emit_us = acc
-         ? (gp.emit_sum - g_csv_ge_prev.emit_sum) / acc : 0u;
-      row.ge_room_sync_us = acc
-         ? (gp.room_sync_sum - g_csv_ge_prev.room_sync_sum) / acc : 0u;
-      row.ge_atlas_us = tacc
-         ? (gp.atlas_sum - g_csv_ge_prev.atlas_sum) / tacc : 0u;
-      row.ge_syncs = gp.sync_sum - g_csv_ge_prev.sync_sum;
-      g_csv_ge_prev = gp;
-   }
-   {
-      unsigned n = g_me81_n - g_csv_me81_n;
-      row.me81_n = (uint16_t)(n > 0xFFFFu ? 0xFFFFu : n);
-      row.me81_lower_us = n ? (g_me81_lo_sum - g_csv_me81_lo) / n : 0u;
-      row.me81_upper_us = n ? (g_me81_hi_sum - g_csv_me81_hi) / n : 0u;
-      g_csv_me81_lo = g_me81_lo_sum;
-      g_csv_me81_hi = g_me81_hi_sum;
-      g_csv_me81_n  = g_me81_n;
-   }
-   row.ge_attempt   = snap.totals.ge_attempt - g_perf_csv_snap.totals.ge_attempt;
-   row.ge_accept    = snap.totals.ge_accept  - g_perf_csv_snap.totals.ge_accept;
-   row.mhz          = (uint16_t)mhz;
-   row.bus_mhz      = (uint16_t)scePowerGetBusClockFrequency();
-   row.target_mhz   = (uint16_t)(psp_clock_is_adaptive(cmode) ? clock_gov_steps[g_gov.idx] : (int)mhz);
-   row.gba_mode     = (int8_t)(g_pcfg.console == FE_CONSOLE_GBA ? (int)(io_registers[0x00] & 7) : -1);
-   row.bld_mode     = (int8_t)(g_pcfg.console == FE_CONSOLE_GBA ? (int)((io_registers[0x28] >> 6) & 3) : -1);
-   row.clock_mode   = (uint8_t)cmode;
-   row.smooth       = (uint8_t)g_pcfg.smooth;
-   row.present_vb1  = g_pres_vb1;
-   row.present_vb2  = g_pres_vb2;
-   row.present_vb3  = g_pres_vb3;
-   row.present_vb4plus = g_pres_vb4plus;
-   row.latch_unknown   = g_pres_latch_unknown;
-   row.gov_reason   = (uint8_t)g_gov.last_reason;
-   row.pad[0]       = 0;
-   perf_ring_push(&row);
-   g_perf_max_frame_us = 0;
-   g_stut_20 = g_stut_34 = 0;
-   g_pres_vb1 = g_pres_vb2 = g_pres_vb3 = g_pres_vb4plus = 0;
-   g_pres_latch_unknown = 0;
-   g_perf_csv_snap = snap;
-}
-
-static __attribute__((noinline, section(".text.sorted.fe_perf"), optimize("Os")))
 void perf_osd_update(unsigned now)
 {
    perf_snapshot_t snap;
    perf_osd_bucket_t *b;
-   unsigned el, i, n2;
+   unsigned el, i;
    unsigned sum_el4 = 0, sum_emu4 = 0, sum_drw4 = 0;
-   unsigned sum_el2 = 0, sum_core2 = 0, sum_me2 = 0, sum_gu2 = 0;
-   unsigned emu10, draw10, mhz;
+   unsigned emu10, draw10;
    char fbuf[64];
    int fn;
 
@@ -378,39 +262,24 @@ void perf_osd_update(unsigned now)
    b->emu        = snap.totals.emu_done  - g_perf_osd_snap.totals.emu_done;
    b->draw       = snap.totals.draw_done - g_perf_osd_snap.totals.draw_done;
    b->elapsed_us = el;
-   b->core_us    = (unsigned)(snap.totals.core_exclusive_us - g_perf_osd_snap.totals.core_exclusive_us);
-   b->me_mid_us  = ((unsigned)(snap.totals.me_lower_us - g_perf_osd_snap.totals.me_lower_us) +
-                    (unsigned)(snap.totals.me_upper_us - g_perf_osd_snap.totals.me_upper_us)) >> 1;
-   b->gu_us      = (unsigned)(snap.totals.gu_host_us  - g_perf_osd_snap.totals.gu_host_us);
    g_osd_ring_idx = (g_osd_ring_idx + 1u) & 3u;
    if (g_osd_ring_n < 4u)
       g_osd_ring_n++;
 
-   n2 = g_osd_ring_n >= 2u ? 2u : g_osd_ring_n;
    for (i = 0; i < g_osd_ring_n; i++)
    {
       const perf_osd_bucket_t *k = &g_osd_ring[(g_osd_ring_idx + 3u - i) & 3u];
       sum_el4  += k->elapsed_us;
       sum_emu4 += k->emu;
       sum_drw4 += k->draw;
-      if (i < n2)
-      {
-         sum_el2   += k->elapsed_us;
-         sum_core2 += k->core_us;
-         sum_me2   += k->me_mid_us;
-         sum_gu2   += k->gu_us;
-      }
    }
    emu10  = perf_rate_scale(sum_emu4, sum_el4, 10000u);
    draw10 = perf_rate_scale(sum_drw4, sum_el4, 10000u);
-   mhz    = (unsigned)scePowerGetCpuClockFrequency();
-   fn = snprintf(fbuf, sizeof(fbuf), "%u.%u (%u.%u) %uMHz C%u%% M%u%% G%u%%",
-                 emu10 / 10u, emu10 % 10u,
-                 draw10 / 10u, draw10 % 10u,
-                 mhz,
-                 perf_pct_clamped(sum_core2, sum_el2),
-                 perf_pct_clamped(sum_me2,   sum_el2),
-                 perf_pct_clamped(sum_gu2,   sum_el2));
+   if (psp_clock_mode() == PCFG_CLOCK_ECO)
+      fn = snprintf(fbuf, sizeof(fbuf), "%u.%u (%u.%u)",
+                    emu10 / 10u, emu10 % 10u, draw10 / 10u, draw10 % 10u);
+   else
+      fn = snprintf(fbuf, sizeof(fbuf), "%u.%u", emu10 / 10u, emu10 % 10u);
    if (g_pcfg.bench_mode && fn > 0)
    {
       if (gamepak_must_swap() && fn < (int)sizeof(fbuf))
@@ -554,7 +423,6 @@ void frame_loop(loop_t *L, const session_ctx *S)
           (int)(sceDisplayGetVcount() - g_lat_sub_vc) >= 1)
       {
          int latched = vid_flip_latched();
-         pres_latch_note(sceDisplayGetVcount(), latched);
          if (latched)
             pacing_tel.lat_l1++;
          else
@@ -2124,7 +1992,6 @@ void frame_loop(loop_t *L, const session_ctx *S)
          clock_gov_window_tick(g_ff_user || g_ff_uncapped,
                                session || link_session_any());
       }
-      perf_window_tick();
       FE_LP_SET(FELP_LOOP);
    }
    L->exit_code = exit_code;

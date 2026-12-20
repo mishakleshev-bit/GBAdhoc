@@ -223,16 +223,13 @@ static struct fe_input_tel
 static int mer_rewind_busy(void);     /* below, beside the rewind's state */
 static int link_session_any(void);    /* below, beside the link UI */
 
-/* ---- perf_log_v2.csv: monotonic telemetry + RAM ring (Stage 5.1) -------
+/* ---- monotonic telemetry (Stage 5.1) -----------------------------------
  *
  * Three cleanly separated structures:
  *   - perf_totals_t:   monotonic cumulative totals (never zeroed on window close)
  *   - perf_inflight_t: in-flight ME job state (never cleared on window close)
- *   - perf_snapshot_t: independent baselines for CSV (1 s), OSD (0.5 s), gov (0.25 s)
- *
- * Gameplay pushes rows into perf_store's fixed RAM ring (zero fopen/fclose
- * during play); flushing to <base>/perf_log_v2.csv happens only on pause menu
- * open (when count > 0) and session teardown. */
+ *   - perf_snapshot_t: independent baselines for OSD (0.5 s) and governor (0.25 s)
+ */
 typedef struct perf_totals_t
 {
    uint32_t emu_done;
@@ -251,9 +248,7 @@ typedef struct perf_inflight_t
 {
    uint32_t post_us;
    uint32_t last_busy_us;
-   uint32_t command_seq;   /* the posted render command */
    uint8_t  active;
-   uint8_t  sharp_only;    /* the 0x81 ME-2x-only route */
 } perf_inflight_t;
 
 typedef struct perf_snapshot_t
@@ -270,14 +265,10 @@ typedef struct perf_osd_bucket_t
    uint32_t emu;
    uint32_t draw;
    uint32_t elapsed_us;
-   uint32_t core_us;
-   uint32_t me_mid_us;
-   uint32_t gu_us;
 } perf_osd_bucket_t;
 
 static perf_totals_t   g_perf_totals;
 static perf_inflight_t g_perf_inflight;
-static perf_snapshot_t g_perf_csv_snap;
 static perf_snapshot_t g_perf_osd_snap;
 static perf_snapshot_t g_gov_snap;
 static perf_osd_bucket_t g_osd_ring[4];
@@ -286,88 +277,10 @@ static struct
 {
    unsigned pg, fus, xlat, jit;
 } g_osd_bench0;
-static uint32_t g_perf_max_frame_us;
-/* Governor-window peak (250 ms) and the CSV window's stutter counts. */
+/* Governor-window peak (250 ms). */
 static unsigned g_gov_max_frame_us;
-static uint16_t g_stut_20;
-static uint16_t g_stut_34;
-
-/* ME Sharp (0x81) confirmed-render bounds, monotonic. */
-static unsigned g_me81_lo_sum, g_me81_hi_sum, g_me81_n;
-
-/* PHYSICAL Eco CADENCE: vblank distance between confirmed new images.
- * pending_new/pending_sub_vc describe the submit whose latch is awaited. */
-static unsigned g_pres_last_image_vc;
-static unsigned g_pres_pending_sub_vc;
-static unsigned g_pres_pending_new;
-static unsigned g_pres_have_last;
-static uint16_t g_pres_vb1, g_pres_vb2, g_pres_vb3, g_pres_vb4plus;
-static uint16_t g_pres_latch_unknown;
-
-static __attribute__((section(".text.unlikely"))) void pres_reset(void)
-{
-   g_pres_pending_new = 0;
-   g_pres_have_last = 0;
-}
-
-/* A latch check: `latched` is vid_flip_latched() at vc. */
-static __attribute__((section(".text.unlikely")))
-void pres_latch_note(unsigned vc, int latched)
-{
-   unsigned image_vc, dv;
-   if (!g_pres_pending_new)
-      return;
-   g_pres_pending_new = 0;
-   if (!latched || (int)(vc - g_pres_pending_sub_vc) != 1)
-   {
-      g_pres_latch_unknown++;
-      g_pres_have_last = 0;
-      return;
-   }
-   image_vc = g_pres_pending_sub_vc + 1u;
-   if (!g_pres_have_last)
-   {
-      g_pres_last_image_vc = image_vc;
-      g_pres_have_last = 1;
-      return;
-   }
-   dv = image_vc - g_pres_last_image_vc;
-   if (dv == 1u)
-      g_pres_vb1++;
-   else if (dv == 2u)
-      g_pres_vb2++;
-   else if (dv == 3u)
-      g_pres_vb3++;
-   else if (dv >= 4u)
-      g_pres_vb4plus++;
-   else
-   {
-      g_pres_latch_unknown++;
-      g_pres_have_last = 0;
-      return;
-   }
-   g_pres_last_image_vc = image_vc;
-}
-
-/* A new submit: if the last one was never confirmed, it is unknown. */
-static __attribute__((section(".text.unlikely")))
-void pres_submit(unsigned vc, int new_image)
-{
-   if (g_pres_pending_new)
-   {
-      g_pres_latch_unknown++;
-      g_pres_have_last = 0;
-   }
-   g_pres_pending_new = new_image ? 1u : 0u;
-   g_pres_pending_sub_vc = vc;
-}
-static uint32_t g_perf_sec;
 static unsigned g_perf_gu_depth;
 static unsigned g_perf_gu_t0;
-
-#ifndef PERF_BUILD_TAG
-#define PERF_BUILD_TAG "dev"
-#endif
 
 static inline void clock_gov_win_reset(void)
 {
@@ -381,10 +294,6 @@ static void perf_frame_note(unsigned raw)
 {
    if (raw > g_gov_max_frame_us)
       g_gov_max_frame_us = raw;
-   if (raw > 20000u)
-      g_stut_20++;
-   if (raw > 34000u)
-      g_stut_34++;
 }
 
 static void gov_reanchor(void);   /* loop.inc.c */
@@ -392,15 +301,11 @@ static void gov_reanchor(void);   /* loop.inc.c */
 __attribute__((section(".text.fe_cold2"), noinline))
 static void perf_mark_discont(void)
 {
-   g_perf_csv_snap.valid = 0;
    g_perf_osd_snap.valid = 0;
    g_gov_snap.valid = 0;
    g_osd_ring_idx = 0;
    g_osd_ring_n = 0;
-   g_perf_max_frame_us = 0;
    g_gov_max_frame_us = 0;
-   g_stut_20 = g_stut_34 = 0;
-   pres_reset();
    gov_reanchor();
 }
 
@@ -409,18 +314,13 @@ static void perf_session_reset(void)
 {
    memset(&g_perf_totals, 0, sizeof(g_perf_totals));
    memset(&g_perf_inflight, 0, sizeof(g_perf_inflight));
-   memset(&g_perf_csv_snap, 0, sizeof(g_perf_csv_snap));
    memset(&g_perf_osd_snap, 0, sizeof(g_perf_osd_snap));
    memset(&g_gov_snap, 0, sizeof(g_gov_snap));
    memset(g_osd_ring, 0, sizeof(g_osd_ring));
    g_osd_ring_idx = 0;
    g_osd_ring_n = 0;
    memset(&g_osd_bench0, 0, sizeof(g_osd_bench0));
-   g_perf_max_frame_us = 0;
    g_gov_max_frame_us = 0;
-   g_stut_20 = g_stut_34 = 0;
-   pres_reset();
-   g_perf_sec = 0;
    g_perf_gu_depth = 0;
    g_perf_gu_t0 = 0;
 }
@@ -434,8 +334,6 @@ static inline __attribute__((always_inline)) void perf_core_finish(
    unsigned excl = (uint64_t)raw > nested ? (unsigned)((uint64_t)raw - nested) : 0u;
 
    g_perf_totals.core_exclusive_us += excl;
-   if (raw > g_perf_max_frame_us)
-      g_perf_max_frame_us = raw;
    perf_frame_note(raw);
    if (fc_adv == 1u)
       g_perf_totals.emu_done++;
@@ -475,8 +373,6 @@ static void perf_me_posted(unsigned t0)
    g_perf_totals.me_post++;
    g_perf_inflight.post_us = t0;
    g_perf_inflight.last_busy_us = t0;
-   g_perf_inflight.command_seq = 0;
-   g_perf_inflight.sharp_only = 0;
    g_perf_inflight.active = 1;
 }
 
@@ -500,46 +396,11 @@ static void perf_me_idle(void)
       g_perf_inflight.last_busy_us = now;
       return;
    }
-   {
-      unsigned lo = g_perf_inflight.last_busy_us - g_perf_inflight.post_us;
-      unsigned hi = now - g_perf_inflight.post_us;
-      /* Only a confirmed successful 0x81 render: the Sharp-only route. */
-      if (g_perf_inflight.sharp_only &&
-          me_host_render_ok(g_perf_inflight.command_seq) &&
-          !me_host_render_refused())
-      {
-         g_me81_lo_sum += lo;
-         g_me81_hi_sum += hi;
-         g_me81_n++;
-      }
-   }
    g_perf_totals.me_lower_us +=
       (uint32_t)(g_perf_inflight.last_busy_us - g_perf_inflight.post_us);
    g_perf_totals.me_upper_us +=
       (uint32_t)(now - g_perf_inflight.post_us);
    g_perf_inflight.active = 0;
-   g_perf_inflight.sharp_only = 0;
-}
-
-/* Cold: store session metadata in RAM for perf_log_v2.csv (zero file I/O). */
-__attribute__((section(".text.sorted.fe_perf"), noinline, optimize("Os")))
-static void perf_log_session(const char *rom_path)
-{
-   char stamp[40];
-   const char *base = rom_path, *p;
-   ScePspDateTime dt;
-
-   for (p = rom_path; *p; p++)
-      if (*p == '/' || *p == '\\')
-         base = p + 1;
-   if (sceRtcGetCurrentClockLocalTime(&dt) < 0)
-      snprintf(stamp, sizeof(stamp), "0000-00-00 00:00:00");
-   else
-      snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d %02d:%02d:%02d",
-               (int)dt.year, (int)dt.month, (int)dt.day,
-               (int)dt.hour, (int)dt.minute, (int)dt.second);
-   perf_store_session(PERF_BUILD_TAG, stamp, psp_clock_mode(),
-                      g_pcfg.smooth, base);
 }
 
 /* @extract:begin ff:mer_retire_early_active */

@@ -82,13 +82,33 @@ static inline int batt_mini_w(const char *s)
    return w > 0 ? w - 1 : 0;
 }
 
-/* The FPS chip's text compressed for the side plate: the first integer, then
- * either "F" or, when a "(drawn)" follows, "/drawn".  "60(60) fps" -> "60F",
- * "59 fps" -> "59F", "44(21) fps" -> "44/21".  Returns the length written
+/* The FPS chip's text compressed for the side plate: the first number
+ * rounded to an integer, then, when a different "(drawn)" follows, "/drawn".
+ * Tenths are parsed, not truncated: "59.7" -> "60", "59.7 (29.9)" -> "60/30",
+ * "60(60) fps" -> "60", "44(21) fps" -> "44/21".  Returns the length written
  * (0 when there is no leading number). */
+static inline unsigned batt_num10(const char **pp)
+{
+   const char *p = *pp;
+   unsigned v = 0, f = 0;
+   while (*p >= '0' && *p <= '9')
+      v = v * 10u + (unsigned)(*p++ - '0');
+   if (*p == '.')
+   {
+      p++;
+      if (*p >= '0' && *p <= '9')
+         f = (unsigned)(*p++ - '0');
+      while (*p >= '0' && *p <= '9')
+         p++;
+   }
+   *pp = p;
+   return v * 10u + f;
+}
+
 static inline int batt_fps_compact(const char *s, char *out, size_t n)
 {
-   int a = 0, b = -1, k, slash;
+   unsigned a10, b10 = 0;
+   int ar, b = -1, k;
    size_t o = 0;
    char tmp[8];
 
@@ -98,26 +118,33 @@ static inline int batt_fps_compact(const char *s, char *out, size_t n)
       s++;
    if (*s < '0' || *s > '9')
       return 0;
-   while (*s >= '0' && *s <= '9')
-      a = a * 10 + (*s++ - '0');
+   a10 = batt_num10(&s);
    while (*s == ' ')
       s++;
-   if (*s == '(' && s[1] >= '0' && s[1] <= '9')
+   if (*s == '(')
    {
-      b = 0;
-      for (s++; *s >= '0' && *s <= '9'; s++)
-         b = b * 10 + (*s - '0');
+      s++;
+      if (*s >= '0' && *s <= '9')
+      {
+         b10 = batt_num10(&s);
+         b = 1;
+      }
    }
-   slash = b >= 0 && b != a;   /* decided before a is consumed below */
+   ar = (int)((a10 + 5u) / 10u);
+   if (b >= 0)
+      b = (int)((b10 + 5u) / 10u);
    k = 0;
-   do
    {
-      tmp[k++] = (char)('0' + a % 10);
-      a /= 10;
-   } while (a);
+      int a = ar;
+      do
+      {
+         tmp[k++] = (char)('0' + a % 10);
+         a /= 10;
+      } while (a);
+   }
    while (k > 0 && o + 1 < n)
       out[o++] = tmp[--k];
-   if (slash)
+   if (b >= 0 && b != ar)
    {
       if (o + 1 < n)
          out[o++] = '/';
@@ -130,60 +157,8 @@ static inline int batt_fps_compact(const char *s, char *out, size_t n)
       while (k > 0 && o + 1 < n)
          out[o++] = tmp[--k];
    }
-   else if (o + 1 < n)
-      out[o++] = 'F';
    out[o] = '\0';
    return (int)o;
-}
-
-#define BATT_PERF_LINES 5
-#define BATT_PERF_LEN   8
-
-static inline void batt_pct_line(char *o, char tag, unsigned v)
-{
-   if (v > 100u)
-      v = 100u;
-   if (v == 100u)
-      snprintf(o, BATT_PERF_LEN, "%c100", tag);
-   else
-      snprintf(o, BATT_PERF_LEN, "%c%u%%", tag, v);
-}
-
-/* The 2 Hz telemetry chip, split into the side plate's five lines:
- *   "59.7 (59.7) 266MHz C61% M74% G12%"
- *     -> "60F", "266M", "C61%", "M74%", "G12%"
- * (drawn differs -> "60/30"; 100% -> "C100" to stay 23 px wide).
- * Returns BATT_PERF_LINES on success, 0 when the text is not this format
- * (the plain "60(60) fps" chip keeps using batt_fps_compact). */
-static inline int batt_perf_lines(const char *s,
-                                  char out[BATT_PERF_LINES][BATT_PERF_LEN])
-{
-   unsigned ew, ef, dw, df, mhz, cpu, me, ge, emu, drw;
-   int i;
-
-   if (!s || !out)
-      return 0;
-   if (sscanf(s, "%u.%u (%u.%u) %uMHz C%u%% M%u%% G%u%%",
-              &ew, &ef, &dw, &df, &mhz, &cpu, &me, &ge) != 8)
-      return 0;
-   emu = (ew * 10u + ef + 5u) / 10u;
-   drw = (dw * 10u + df + 5u) / 10u;
-   /* Bounded so the lines are provably shorter than BATT_PERF_LEN. */
-   emu = emu > 999u ? 999u : emu;
-   drw = drw > 999u ? 999u : drw;
-   mhz = mhz > 999u ? 999u : mhz;
-   if (drw != emu)
-      snprintf(out[0], BATT_PERF_LEN, "%u/%u", emu, drw);
-   else
-      snprintf(out[0], BATT_PERF_LEN, "%uF", emu);
-   snprintf(out[1], BATT_PERF_LEN, "%uM", mhz);
-   batt_pct_line(out[2], 'C', cpu);
-   batt_pct_line(out[3], 'M', me);
-   batt_pct_line(out[4], 'G', ge);
-   for (i = 0; i < BATT_PERF_LINES; i++)
-      if (batt_mini_w(out[i]) > 28)
-         return 0;
-   return BATT_PERF_LINES;
 }
 
 /* Text x inside a bar `bar_w` wide: centred, but never closer than 4 px to

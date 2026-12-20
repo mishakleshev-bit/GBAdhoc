@@ -1054,9 +1054,6 @@ static __attribute__((noinline, section(".text.fe_cold.session_load"))) int sess
     * owns that RAM); the writer thread only writes the copy it is handed
     * (fe_host.c, gb_save_flush_periodic). */
    io_thread_start();
-   /* A fresh game starts its own perf_log_v2 RAM ring session: metadata in
-    * RAM (zero file I/O here), counters and snapshots at zero. */
-   perf_log_session(rom_path);
    perf_session_reset();
    g_perf_drawn = 0;
    eco_reset(&g_eco);

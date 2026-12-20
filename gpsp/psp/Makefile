@@ -60,7 +60,7 @@ GB_OBJS = ../gbcore/gbcore_dual.o \
 # The menus' clock (ui_clock.c): last in this group, so its code takes bytes
 # from the gap before pin fe_tail and moves no pinned or GB code.
 GB_OBJS += ui_clock.o
-FE_TAIL_OBJS = perf_store.o
+FE_TAIL_OBJS =
 
 # Vendored TGB Dual (GB/GBC; gbcore/tgbdual/, from MasterBoy).  Its flags are
 # scoped to its own objects and assigned after the build.mak include, beside
@@ -155,10 +155,6 @@ ifneq ($(filter-out clean clean-%,$(or $(MAKECMDGOALS),all)),)
 $(error EXTRA_DEFS has no -DGPSP_PLAYABLE: build with tools/build.sh <profile>; the bare-make flavour was removed (code-health A-5))
 endif
 endif
-# PERF_TAG: the build stamp in perf_log.csv's `# session` line.  tools/build.sh
-# passes it; a direct make falls back to the short commit, or "dev" where git
-# is not visible (the docker build mounts gpsp only).
-PERF_TAG ?= step4.3-$(shell git -C $(CURDIR)/../.. rev-parse --short HEAD 2>/dev/null || echo dev)
 
 # -g: line tables for tools/cachemap (docs/CACHE-MAP.md).  Debug info never
 # changes code, and the EBOOT is packed from the STRIPPED elf: the release
@@ -171,9 +167,6 @@ PERF_TAG ?= step4.3-$(shell git -C $(CURDIR)/../.. rev-parse --short HEAD 2>/dev
 CFLAGS   = -O2 -g -G0 -Wall -Wextra -MMD -MP $(PIXFMT_DEF) $(EXTRA_DEFS) \
            -include fe_features.h
 ASFLAGS  = $(CFLAGS)
-# The session line of perf_log.csv carries this string (pacing.a); PERF_TAG
-# comes from tools/build.sh so a docker build still names its commit.
-CFLAGS  += -DPERF_BUILD_TAG=\"$(PERF_TAG)\"
 
 # Layout pinning (docs/LAYOUT-PINNING.md), built in since code-health A-7: link
 # the hot path FIRST in .text, in the order psp/layout/hot.ord gives (generated

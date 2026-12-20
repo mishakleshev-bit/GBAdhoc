@@ -381,7 +381,6 @@ F	perf_gu_add#1	pacing	pacing.a	1	static void perf_gu_add(unsigned us) { g_perf.
 F	perf_me_posted#1	pacing	pacing.a	1	static void perf_me_posted(unsigned t0)
 F	perf_me_idle#1	pacing	pacing.a	1	static void perf_me_idle(void)
 F	perf_log_write#1	pacing	pacing.a	1	__attribute__((section(".text.sorted.fe_perf"), noinline))
-F	perf_log_session#1	pacing	pacing.a	2	__attribute__((section(".text.sorted.fe_perf"), noinline))
 F	mer_retire_early_active#1	pacing	pacing.a	1	static int mer_retire_early_active(void)
 F	mer_lowlat_active#1	pacing	pacing.a	1	static __attribute__((noinline)) int mer_lowlat_active(void)
 F	us_to_vblank#1	pacing	pacing.a	1	static int us_to_vblank(unsigned now)
@@ -941,7 +940,6 @@ F	session_load#1	session	session	1	static __attribute__((noinline, section(".tex
 F	session_net_up#1	session	session	1	static __attribute__((noinline, section(".text.fe_cold.session_net_up"))) int session_net_up(
 F	session_pre_loop#1	session	session	1	static __attribute__((noinline, section(".text.fe_cold.session_pre_loop"))) void session_pre_loop(
 F	perf_window_reset#1	loop	loop	1	static void perf_window_reset(void)
-F	perf_window_tick#1	loop	loop	1	static __attribute__((noinline, section(".text.sorted.fe_perf"))) void perf_window_tick(void)
 F	frame_loop#1	loop	loop	1	static __attribute__((noinline, noclone, section(".text.startup.fe_frame_loop")))
 F	loop_reset#1	loop	loop	1	static inline __attribute__((always_inline)) void loop_reset(loop_t *L, const boot_ctx *bc,
 F	main#1	shell	shell.b	1	int main(int argc, char *argv[])

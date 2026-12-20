@@ -333,14 +333,18 @@ int main(void)
       /* The compact FPS line, and that it fits the 36 px Fit bar. */
       {
          char fb[12];
-         assert(batt_fps_compact("60(60) fps", fb, sizeof(fb)) == 3 &&
-                !strcmp(fb, "60F"));
-         assert(batt_fps_compact("59 fps", fb, sizeof(fb)) == 3 &&
-                !strcmp(fb, "59F"));
+         assert(batt_fps_compact("60(60) fps", fb, sizeof(fb)) == 2 &&
+                !strcmp(fb, "60"));
+         assert(batt_fps_compact("59 fps", fb, sizeof(fb)) == 2 &&
+                !strcmp(fb, "59"));
          assert(batt_fps_compact("44(21) fps", fb, sizeof(fb)) == 5 &&
                 !strcmp(fb, "44/21"));
+         assert(batt_fps_compact("59.7", fb, sizeof(fb)) == 2 &&
+                !strcmp(fb, "60"));
+         assert(batt_fps_compact("59.7 (29.9)", fb, sizeof(fb)) == 5 &&
+                !strcmp(fb, "60/30"));
          assert(batt_fps_compact("fps", fb, sizeof(fb)) == 0);
-         assert(batt_mini_w("60F") == 17);
+         assert(batt_mini_w("60") == 11);
          assert(batt_mini_w("44/21") == 28);
          assert(batt_osd_x(36, batt_mini_w("44/21")) >= 4);
          assert(batt_osd_x(36, batt_mini_w("44/21")) +
